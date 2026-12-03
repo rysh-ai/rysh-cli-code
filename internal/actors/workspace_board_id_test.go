@@ -56,6 +56,7 @@ func TestAPostGoesToThePostersOwnBoard(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	traffic.waitFor(t, 1)
 	settle(t, nc)
 
 	subjects, _ := traffic.seen()
@@ -82,6 +83,7 @@ func TestAPaneWithNoBoardMetaPostsToTheSessionBoard(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	traffic.waitFor(t, 1)
 	settle(t, nc)
 
 	subjects, _ := traffic.seen()
@@ -102,6 +104,7 @@ func TestAnExplicitBoardOverridesThePanesOwn(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	traffic.waitFor(t, 1)
 	settle(t, nc)
 
 	subjects, _ := traffic.seen()
@@ -157,6 +160,7 @@ func TestBoardMetaThatIsNotALegalIDFallsBackToTheSession(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	traffic.waitFor(t, 1)
 	settle(t, nc)
 
 	subjects, _ := traffic.seen()

@@ -30,6 +30,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/timeline"
 )
 
 const (
@@ -189,6 +190,11 @@ type paneAttention struct {
 	nativeID     string
 	nativeReason string
 	nativeSince  int64
+	nativeCallID string // the held request's tool call, for the timeline
+	// A usage limit (usage_limit.go) ranks last, and only when rysh will not
+	// resume the pane itself (limitQuiet).
+	limitSince int64
+	limitQuiet bool
 }
 
 // effective returns the reason and since of the pane's current attention.
@@ -198,6 +204,9 @@ func (a *paneAttention) effective() (reason string, since int64) {
 	}
 	if a.prompt {
 		return domain.AttentionReasonPrompt, a.promptSince
+	}
+	if a.limitSince != 0 && !a.limitQuiet {
+		return domain.AttentionReasonUsageLimit, a.limitSince
 	}
 	return "", 0
 }
@@ -220,8 +229,11 @@ func (p *PaneActor) noteApprovalRequest(m *msg.MsgApprovalRequest) {
 	if m == nil || m.RequestID == "" {
 		return
 	}
+	timeline.Daemon.Add(p.id, timeline.Event{Kind: timeline.KindApproval, Decision: "pending", By: "rysh",
+		CallID: m.ToolCallID, Summary: timeline.Summary(string(m.Type) + ": " + m.Description)})
 	before, _ := p.attn.effective()
 	p.attn.nativeID = m.RequestID
+	p.attn.nativeCallID = m.ToolCallID
 	p.attn.nativeReason = domain.AttentionReasonApproval
 	if m.Type == msg.ApprovalTypeQuestion {
 		p.attn.nativeReason = domain.AttentionReasonQuestion
@@ -235,9 +247,33 @@ func (p *PaneActor) noteApprovalResponse(m *msg.MsgApprovalResponse) {
 	if m == nil || m.RequestID == "" || m.RequestID != p.attn.nativeID {
 		return
 	}
+	timeline.Daemon.Add(p.id, timeline.Event{Kind: timeline.KindApproval, Decision: string(m.Decision),
+		By: timelineApprovalBy(m.Reason), CallID: p.attn.nativeCallID})
 	before, _ := p.attn.effective()
-	p.attn.nativeID, p.attn.nativeReason, p.attn.nativeSince = "", "", 0
+	p.attn.nativeID, p.attn.nativeReason, p.attn.nativeSince, p.attn.nativeCallID = "", "", 0, ""
 	p.attentionChanged(before)
+}
+
+// withdrawNativeApproval answers the held request with a refusal under its own
+// id (C6: an interrupt of the native turn). The orchestrator waiting on it
+// skips the tool (fail closed), every client holding that id sees it answered,
+// and the pane stops asking. A held request means the pane's own agent is
+// mid-turn, waiting on it, so that turn is cancelled too (pause semantics).
+// Only that request is cleared; nothing held, nothing sent.
+func (p *PaneActor) withdrawNativeApproval(reason string) {
+	id := p.attn.nativeID
+	if id == "" {
+		return
+	}
+	if reason == "" {
+		reason = "interrupted"
+	}
+	resp := &msg.MsgApprovalResponse{RequestID: id, Decision: msg.DecisionNo, Reason: "withdrawn: " + reason}
+	if p.pub != nil {
+		_ = p.pub.Send(msg.T("pane", p.id, "approval", "response"), resp)
+		_ = p.pub.Send(ansaTurnSubject(p.id), &msg.MsgAgenticCancel{})
+	}
+	p.noteApprovalResponse(resp)
 }
 
 // attentionChanged tells every frontend about a change of the effective state.
@@ -250,6 +286,7 @@ func (p *PaneActor) attentionChanged(before string) {
 	if after == before {
 		return
 	}
+	p.noteTimelineAttention(before, after)
 	p.noteAttentionEdge(before, after)
 	if p.pub == nil {
 		return
@@ -272,24 +309,28 @@ func (p *PaneActor) attentionChanged(before string) {
 // withAttentionMeta returns meta plus the attention keys, for a live snapshot.
 // It never modifies meta, and it adds nothing when the pane does not need you.
 func (p *PaneActor) withAttentionMeta(meta map[string]string) map[string]string {
+	p.syncLimitQuiet()
 	reason, since := p.attn.effective()
-	if reason == "" {
+	if reason == "" && !p.limit.active {
 		return meta
 	}
-	out := make(map[string]string, len(meta)+3)
+	out := make(map[string]string, len(meta)+6)
 	for k, v := range meta {
 		out[k] = v
 	}
-	out[domain.PaneMetaAttention] = domain.AttentionNeedsYou
-	out[domain.PaneMetaAttentionReason] = reason
-	out[domain.PaneMetaAttentionSince] = strconv.FormatInt(since, 10)
+	if reason != "" {
+		out[domain.PaneMetaAttention] = domain.AttentionNeedsYou
+		out[domain.PaneMetaAttentionReason] = reason
+		out[domain.PaneMetaAttentionSince] = strconv.FormatInt(since, 10)
+	}
+	p.addLimitMeta(out)
 	return out
 }
 
 // withoutAttentionMeta drops attention keys from restored meta.
 func withoutAttentionMeta(meta map[string]string) map[string]string {
 	for k := range meta {
-		if domain.IsAttentionMetaKey(k) {
+		if domain.IsAttentionMetaKey(k) || domain.IsUsageLimitLiveKey(k) {
 			delete(meta, k)
 		}
 	}
@@ -320,7 +361,13 @@ func (p *PaneActor) watchAttention(vt screenReader, stop <-chan struct{}) {
 			f(active)
 		}
 	}
+	sendLimit := func(st limitState) {
+		if f, ok := p.limitSend.Load().(func(limitState)); ok && f != nil {
+			f(st)
+		}
+	}
 	var tr attentionTracker
+	var lt limitTracker
 	tick := time.NewTicker(attentionTick)
 	defer tick.Stop()
 	nanos := func(n int64) time.Time {
@@ -335,17 +382,40 @@ func (p *PaneActor) watchAttention(vt screenReader, stop <-chan struct{}) {
 			if tr.active {
 				send(false)
 			}
+			if lt.st.active {
+				sendLimit(limitState{})
+			}
 			return
 		case now := <-tick.C:
+			// One screen read serves both verdicts: step reads it only when the
+			// screen is quiet and changed, and the limit scan rides that read.
+			var read []string
+			didRead := false
+			rows := func() []string {
+				if !didRead {
+					read, didRead = vt.Render(), true
+				}
+				return read
+			}
+			program := p.Program()
+			lastInput := nanos(p.lastInputNano.Load())
 			changed, active := tr.step(attentionInput{
 				now:        now,
 				lastOutput: nanos(p.lastOutputNano.Load()),
-				lastInput:  nanos(p.lastInputNano.Load()),
-				program:    p.Program(),
-				rows:       vt.Render,
+				lastInput:  lastInput,
+				program:    program,
+				rows:       rows,
 			})
 			if changed {
 				send(active)
+			}
+			if ch, st := lt.input(lastInput); ch {
+				sendLimit(st)
+			}
+			if didRead || program == "" {
+				if ch, st := lt.observe(program, read, now, time.Local); ch {
+					sendLimit(st)
+				}
 			}
 		}
 	}

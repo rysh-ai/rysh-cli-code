@@ -1,0 +1,20 @@
+worktree /fixture-home/src/shop
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /fixture-home/t3/worktrees/shop/beta
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/t3/beta
+
+worktree /fixture-home/t3/worktrees/shop/alpha
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/t3/alpha
+
+worktree /fixture-home/t3/worktrees/shop/gone
+HEAD 4444444444444444444444444444444444444444
+branch refs/heads/t3/gone
+prunable gitdir file points to non-existent location
+
+worktree /fixture-home/other/shop-hotfix
+HEAD 5555555555555555555555555555555555555555
+branch refs/heads/hotfix

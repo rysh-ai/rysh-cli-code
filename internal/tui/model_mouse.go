@@ -413,6 +413,13 @@ func (m Model) extractSelectedText() string {
 		return m.extractBoardSelectedText(*pane, *rect)
 	}
 
+	// A live interactive pane (claude, vim, a shared terminal) draws its VT
+	// screen, not its output buffer, so copy from the screen it shows.
+	if lines, ok := m.liveVTSelectionLines(*pane, rect.w, rect.h); ok {
+		startRow, startCol, endRow, endCol := m.selection.normalized()
+		return joinSelectedText(lines, startRow, startCol, endRow, endCol)
+	}
+
 	height := rect.h
 	textWidth := max(1, rect.w)
 	// Extract using each pane's OWN input mode (not only the active pane's), so

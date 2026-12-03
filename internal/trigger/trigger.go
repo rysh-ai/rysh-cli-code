@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/cron"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // MaxTriggers caps the number of triggers a session may hold.
@@ -28,6 +29,14 @@ type Trigger struct {
 	Mode    string `json:"mode"`   // prompt, or "" for an @agent input
 	Input   string `json:"input"`  // @agent <prompt> or a prompt
 	Enabled bool   `json:"enabled"`
+	// Spec binds the trigger to a ticket source (nil: a plain trigger). The
+	// handler reads the copy in <name>.source.json, never this field.
+	Spec *Spec `json:"spec,omitempty"`
+	// SecretFrom names the ##secret the signing secret was copied from
+	// (Linear makes its own); "" when rysh generated it.
+	SecretFrom string `json:"secret_from,omitempty"`
+	// Tickets are the last tickets this trigger fired for, newest last.
+	Tickets []TicketRef `json:"tickets,omitempty"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	LastRun    time.Time  `json:"last_run,omitempty"`
@@ -148,37 +157,27 @@ func SecretPath(dir, name string) string {
 // and never returned: callers point the user at the file instead of printing
 // it, because pane output is persisted.
 func WriteSecret(dir, name string) error {
-	if !ValidName(name) {
-		return fmt.Errorf("invalid trigger name %q", name)
-	}
 	secret, err := NewSecret()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return writePrivate(dir, name, SecretPath(dir, name), ".secret-*", append(secret, '\n'))
+}
+
+// writePrivate writes data to path (a file of trigger name in dir) through a
+// 0600 temp file and a rename, with dir at 0700 and its .gitignore in place.
+func writePrivate(dir, name, path, tmpPattern string, data []byte) error {
+	if !ValidName(name) {
+		return fmt.Errorf("invalid trigger name %q", name)
+	}
+	if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := privfile.TightenDir(dir); err != nil {
 		return err
 	}
 	ensureGitignore(dir)
-	tmp, err := os.CreateTemp(dir, "."+name+".secret-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(secret, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), SecretPath(dir, name))
+	return privfile.WriteFile(path, data)
 }
 
 // ensureGitignore writes a .gitignore into the secrets dir (best effort) so a

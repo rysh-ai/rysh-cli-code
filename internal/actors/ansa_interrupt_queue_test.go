@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // F-30: `stop all fleet` stops the TURN, and the fleet is working again seconds
@@ -50,6 +52,7 @@ func TestTheInterruptCautionSaysTheThreeThingsThatMatter(t *testing.T) {
 }
 
 func TestEveryInterruptReceiptStatesTheQueueLimit(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	const file = "workspace_ansa.go"
 	src, err := os.ReadFile(file)
 	if err != nil {

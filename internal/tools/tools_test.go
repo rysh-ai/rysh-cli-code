@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // =============================================================================
@@ -17,6 +19,7 @@ import (
 // =============================================================================
 
 func TestBashTool_ExecuteSimpleCommand(t *testing.T) {
+	wintest.NeedTool(t, "bash") // G10: the bash tool runs bash from PATH, and the Windows host has none
 	workDir := t.TempDir()
 	tool := NewBashTool(workDir, 5*time.Second, nil)
 
@@ -34,6 +37,7 @@ func TestBashTool_ExecuteSimpleCommand(t *testing.T) {
 }
 
 func TestBashTool_ExitCodeCaptured(t *testing.T) {
+	wintest.NeedTool(t, "bash") // G10: the bash tool runs bash from PATH, and the Windows host has none
 	workDir := t.TempDir()
 	tool := NewBashTool(workDir, 5*time.Second, nil)
 

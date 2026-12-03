@@ -75,6 +75,13 @@ func Dispatch(ctx context.Context, pub *msg.NATSPublisher, r Route, t Target, te
 			return fmt.Errorf("codex not found: %v", err)
 		}
 		return SendCodexQueue(ctx, bin, r.Address, text)
+	case RouteCodexSteer:
+		// A steer that times out after codex took it is queued as well: delivery
+		// is at least once, never lost.
+		return dispatchCodexSteer(ctx, r, text)
+	case RouteOpenCodeSteer:
+		server, session, _ := strings.Cut(r.Address, "|")
+		return SendOpenCodeSteer(ctx, server, session, OpenCodePassword(t.PaneID), text)
 	case RouteRyshNative:
 		// A delivery: it waits behind the agent's run in flight instead of
 		// cancelling it (QA-36).

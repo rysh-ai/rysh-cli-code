@@ -23,6 +23,7 @@ type SlackSend struct {
 	RawChannel string
 	Text       string
 	ThreadTS   string
+	TS         string // the ts the fake answered with
 }
 
 // Slack is a fake Slack for the Socket Mode adapter (channels, E33; qa coverage
@@ -125,6 +126,12 @@ func (f *Slack) PushDMThreadReply(userID, text string) string {
 	return f.push(f.DMChannel(userID), "im", userID, text, thread)
 }
 
+// PushDMReplyIn delivers a reply from userID in their DM, inside the thread
+// threadTS (e.g. under a message the bot posted).
+func (f *Slack) PushDMReplyIn(userID, threadTS, text string) string {
+	return f.push(f.DMChannel(userID), "im", userID, text, threadTS)
+}
+
 func (f *Slack) push(channel, channelType, userID, text, threadTS string) string {
 	f.mu.Lock()
 	f.nextTS++
@@ -225,9 +232,10 @@ func (f *Slack) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		s := SlackSend{Channel: delivered, RawChannel: raw, Text: r.Form.Get("text"), ThreadTS: r.Form.Get("thread_ts")}
 		f.mu.Lock()
-		f.sends = append(f.sends, s)
 		f.nextTS++
 		ts := fmt.Sprintf("%d.000200", f.nextTS)
+		s.TS = ts
+		f.sends = append(f.sends, s)
 		f.mu.Unlock()
 		writeJSON(rw, map[string]any{"ok": true, "channel": s.Channel, "ts": ts})
 	default:

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // sessionCheckTimeout bounds SessionLimitWarning. It runs on the workspace
@@ -27,6 +29,9 @@ const sessionCheckTimeout = 3 * time.Second
 // without the endpoint, an error, a timeout — yields "" and never an error:
 // a status command must not fail because a billing hint could not be fetched.
 func (c *Checker) SessionLimitWarning() string {
+	if localonly.Check("limits") != nil {
+		return ""
+	}
 	if !c.Enabled() {
 		return ""
 	}
@@ -49,11 +54,15 @@ func (c *Checker) SessionLimitWarning() string {
 		return ""
 	}
 
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if line, ok := RefusalLine(c.serverURL, raw); ok {
+		return line
+	}
 	var body struct {
 		Error      string `json:"error"`
 		UpgradeURL string `json:"upgrade_url"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		return ""
 	}
 	msg := strings.TrimSpace(body.Error)
@@ -63,9 +72,9 @@ func (c *Checker) SessionLimitWarning() string {
 	// The server already ends the sentence with " — upgrade at <upgrade_url>",
 	// relative to itself. Swap that for the resolved link rather than print the
 	// clause twice.
-	raw := strings.TrimSpace(body.UpgradeURL)
-	if raw != "" {
-		msg = strings.TrimSuffix(msg, " — upgrade at "+raw)
+	link := strings.TrimSpace(body.UpgradeURL)
+	if link != "" {
+		msg = strings.TrimSuffix(msg, " — upgrade at "+link)
 	}
-	return msg + c.upgradeHint(raw)
+	return msg + c.upgradeHint(link)
 }

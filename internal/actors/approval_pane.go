@@ -93,7 +93,7 @@ func (a *ApprovalPaneActor) buildDisplayOutput(title, description, diff, approva
 	}
 
 	out += "────────────────────────────────────────────────────────\n"
-	out += " y approve  Y approve-always  n reject  N reject+reason  esc reject\n"
+	out += " y approve  Y approve-always  n reject  N reject+reason\n"
 
 	_ = approvalType
 	_ = a.responseSubject

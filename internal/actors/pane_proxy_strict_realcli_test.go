@@ -724,7 +724,7 @@ func TestStrictStopsAnUnknownLongRunningProgram(t *testing.T) {
 // ANTHROPIC_BASE_URL, and offers a `##proxy check` that resolves.
 func TestStrictNamesAVersionNamedClaudeByItsRealName(t *testing.T) {
 	const version = "9.9.999"
-	root := t.TempDir()
+	root := keptFixtureDir(t) // outlives the test: syspolicyd may still scan it (keptFixtures)
 	versions := filepath.Join(root, ".local", "share", "claude", "versions")
 	binDir := filepath.Join(root, "bin")
 	for _, d := range []string{versions, binDir} {
@@ -749,9 +749,12 @@ func TestStrictNamesAVersionNamedClaudeByItsRealName(t *testing.T) {
 
 	started := time.Now()
 	lastFg := -1
+	// Leave only once BOTH happened: the stop notice arrived (it is published
+	// asynchronously) and the group is gone. Breaking on the death alone read
+	// the notices before strict's own notice had arrived, under load.
 	for time.Since(started) < proxy.GraceWindow+15*time.Second {
 		rig.tick(&lastFg)
-		if !processGroupAlive(pgid) {
+		if strings.Contains(rig.notices(), "strict: stopping") && !processGroupAlive(pgid) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)

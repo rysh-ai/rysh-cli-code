@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/asynkron/protoactor-go/actor"
 	"github.com/nats-io/nats.go"
@@ -22,7 +23,9 @@ import (
 // `company:` block. It keeps one snapshot of the bound AI-native company fresh
 // (REST + live NATS hints + a poll), pushes it on company.snapshot, and answers
 // company.query with the latest one so a TUI that attaches later does not wait
-// for the next poll. company.refresh asks it to fetch now.
+// for the next poll. company.refresh asks it to fetch now. company.write
+// (CC2-1, the desktop app's Enquiries and Orders controls) makes one write on
+// the key's existing grants and then fetches.
 //
 // It is a daemon-side actor for the same reason ABLA is: the data must be
 // gathered whether or not a front-end is looking, so the desktop app and the
@@ -36,6 +39,7 @@ type CompanyActor struct {
 	mu       sync.Mutex
 	latest   msg.CompanySnapshot
 	follower *company.Follower
+	writer   company.WriteClient
 	cancel   context.CancelFunc
 	subs     []*nats.Subscription
 }
@@ -69,6 +73,7 @@ func (a *CompanyActor) start() {
 	a.mu.Unlock()
 
 	client := company.NewClient(server, a.upstream.APIKey)
+	a.writer = client
 	a.follower = company.New(client, a.cfg.ID, a.upstream.WorkspaceName(), a.upstream, a.publish)
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
@@ -80,6 +85,11 @@ func (a *CompanyActor) start() {
 	}
 	if sub, err := a.nc.Subscribe(msg.CompanyRefreshSubject(), func(*nats.Msg) { a.follower.Refresh() }); err == nil {
 		a.subs = append(a.subs, sub)
+	}
+	if sub, err := a.nc.Subscribe(msg.CompanyWriteSubject(), a.handleWrite); err == nil {
+		a.subs = append(a.subs, sub)
+	} else {
+		slog.Warn("company: write subscription failed", "err", err)
 	}
 	go a.follower.Run(ctx)
 	slog.Info("company: following", "company", a.cfg.Slug, "server", server)
@@ -130,6 +140,43 @@ func (a *CompanyActor) handleQuery(m *nats.Msg) {
 	if err := a.nc.Publish(reply, data); err != nil {
 		slog.Warn("company: query reply failed", "err", err)
 	}
+}
+
+// handleWrite answers company.write: one write through company.Write, then a
+// fetch so every view shows the new state. It runs off the NATS callback.
+func (a *CompanyActor) handleWrite(m *nats.Msg) {
+	var env msg.NATSEnvelope
+	if json.Unmarshal(m.Data, &env) != nil {
+		return
+	}
+	reply := env.ReplyTo
+	if reply == "" {
+		reply = m.Reply
+	}
+	var req msg.MsgCompanyWrite
+	if reply == "" || json.Unmarshal(env.Payload, &req) != nil {
+		return
+	}
+	go func() {
+		// company.WriteBudget: the permissions read and the write together
+		// (web's companyWriteTimeoutFor waits 5 s longer).
+		ctx, cancel := context.WithTimeout(context.Background(), company.WriteBudget(req.Kind))
+		defer cancel()
+		res := company.Write(ctx, a.writer, a.cfg.ID, req, time.Now())
+		if res.Error == "" {
+			a.follower.Refresh()
+		}
+		// Never a receipt's bytes or an entry's note: kind, id and size only.
+		slog.Info("company: app write", "kind", req.Kind, "id", req.ID, "status", req.Status, "size", len(req.Data), "error", res.Error)
+		data, err := encodeReply(a.pub.Codecs(), &res)
+		if err != nil {
+			slog.Warn("company: encode write reply failed", "err", err)
+			return
+		}
+		if err := a.nc.Publish(reply, data); err != nil {
+			slog.Warn("company: write reply failed", "err", err)
+		}
+	}()
 }
 
 // encodeReply wraps a registered message in the envelope NATSPublisher.Request

@@ -138,7 +138,7 @@ func TestToken_RealUpgradeAnswersPlainSubprotocol(t *testing.T) {
 	t.Cleanup(func() { _ = s.Stop() })
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", port))
 
-	tok, err := signJWT(creds.SigningKey(), "halil", time.Now(), time.Hour)
+	tok, err := deviceJWT(s, creds, time.Now(), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

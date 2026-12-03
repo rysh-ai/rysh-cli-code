@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
 
@@ -28,6 +29,9 @@ func (e *EmailAdapter) startRelay(ctx context.Context) error {
 	}
 	if cfg.RelayURL == "" || cfg.RelayAPIKey == "" {
 		return fmt.Errorf("email relay: upstream url and api key are required")
+	}
+	if err := localonly.Check("upstream"); err != nil {
+		return fmt.Errorf("email relay: %w", err)
 	}
 	if cfg.RelayWorkspaceID == "" || cfg.RelayConnectionID == "" {
 		return fmt.Errorf("email relay: workspace and connection id are required")

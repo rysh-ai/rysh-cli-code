@@ -9,6 +9,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/fleet"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // `rysh fleet` rendering (design 028 §6.5, `E-40`).
@@ -100,6 +101,7 @@ func TestAnUncheckedRosterSaysSo(t *testing.T) {
 //
 // A verb nobody can find is a verb nobody has.
 func TestTheFleetVerbIsDocumented(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	// SOURCE-READ, the idiom this repo already uses for properties of CALL SITES
 	// (TestEveryInterruptReceiptStatesTheQueueLimit, TestEveryBusNewPassesA
 	// SessionName): usageLine prints straight to stdout, and what matters is

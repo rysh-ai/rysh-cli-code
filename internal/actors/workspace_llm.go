@@ -540,6 +540,10 @@ func (w *WorkspaceActor) cmdLLMUse(out *strings.Builder, store *llms.Store, ref 
 		fmt.Fprintf(out, "\n[llm] %s is disabled — re-enable it first: ##llm enable %s\n", ref, ref)
 		return
 	}
+	if !managedModelAllowed(w.managed.rules, providerName, spec.Name, spec.Model) {
+		w.managedRefuses(out, "the model ("+ref+" is not in managed.models_allowed)")
+		return
+	}
 	if !spec.Executable() {
 		fmt.Fprintf(out, "\n[llm] %s is declared but NOT activatable: rysh has no executor for provider %q (runnable: %s). Registry entry kept.\n",
 			ref, providerName, strings.Join(llms.ExecutableProviders, ", "))

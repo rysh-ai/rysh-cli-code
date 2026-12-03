@@ -286,6 +286,34 @@ else
   bad "NOT RUN: key drift check (pass --release-key <root scripts/oss-assets key file>)"
 fi
 
+# 19. packages.rysh.ai is the one download place (sprint 0.2.18 G5, rr-order-167 A):
+# no GitHub release page in a code line; the archive, checksums and signature come
+# from packages.rysh.ai/oss/releases/<tag>/; the latest version is
+# oss/releases/latest.txt (bare X.Y.Z, as G3 writes it), and a value that is not a
+# version is refused before it reaches a URL
+if grep -q -E 'github\.com/[^[:space:]]*/releases' <<<"$code"; then
+  bad "a code line still names a GitHub release page" "$(grep -n -E 'github\.com/[^[:space:]]*/releases' <<<"$code")"
+else ok "no code line names a GitHub release page (latest or download)"; fi
+grep -q -F 'https://packages.rysh.ai/oss/releases' <<<"$code" \
+  && grep -q -E '^BASE="\$\{OSS_BASE\}/\$\{TAG\}"$' <<<"$code" \
+  && ok "downloads come from https://packages.rysh.ai/oss/releases/<tag>/" \
+  || bad "the download base is not https://packages.rysh.ai/oss/releases/<tag>/" "$(grep -n -E '^(BASE|OSS_BASE)=' <<<"$code")"
+run_latest() {   # run_latest <script> <release dir> <latest.txt content|none>: no RYSH_VERSION
+  local s="$1" r="$2"
+  rm -f "$r/latest.txt"; [[ "$3" != none ]] && printf '%s\n' "$3" >"$r/latest.txt"
+  BIN="$(mktemp -d "$TMP/bin.XXXX")"; RC=0
+  OUT="$(env -u RYSH_VERSION RYSH_INSTALL_DIR="$BIN" RYSH_INSTALL_TEST_HARNESS="$H" \
+             RYSH_INSTALL_TEST_BASE="file://$r" ${SANDBOX[@]+"${SANDBOX[@]}"} sh "$s" 2>&1)" || RC=$?
+}
+REL="$(mkrelease latest "$A")"
+run_latest "$DA" "$REL" "$VER"
+[[ "$RC" -eq 0 ]] && installed && grep -q "Latest version: $TAG" <<<"$OUT" \
+  && ok "the version comes from oss/releases/latest.txt when none is pinned" \
+  || bad "latest.txt resolution: exit $RC, installed: $(installed && echo yes || echo no)" "$OUT"
+run_latest "$DA" "$REL" none; refused "no latest.txt is refused, naming the pin" 'Could not determine the latest'
+run_latest "$DA" "$REL" "../../evil"; refused "a latest.txt that is not a version is refused" 'Could not determine the latest'
+run_latest "$DA" "$REL" "<html>"; refused "a latest.txt holding a page is refused" 'Could not determine the latest'
+
 echo
 echo "install-rysh-test: $pass passed, $failn failed"
 [[ "$failn" -eq 0 ]]

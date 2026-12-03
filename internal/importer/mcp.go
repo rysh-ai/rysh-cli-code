@@ -201,7 +201,9 @@ func sortedQueryKeys(q url.Values) []string {
 func (p *Plan) mcpStore() []byte {
 	entries := append([]json.RawMessage{}, p.mcpExisting...)
 	for _, e := range p.MCP {
-		def := mcp.ServerDef{Name: e.Name, Transport: e.Transport, Command: e.Command, Args: e.Args, URL: e.URL, RequiresApproval: true}
+		// MC-1: written NOT approved — never started until ##mcp approve.
+		def := mcp.ServerDef{Name: e.Name, Transport: e.Transport, Command: e.Command, Args: e.Args, URL: e.URL,
+			RequiresApproval: true, Source: mcp.SourceImport}
 		data, err := json.Marshal(def)
 		if err != nil {
 			continue // a ServerDef of strings always marshals

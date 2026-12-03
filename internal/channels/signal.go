@@ -38,6 +38,7 @@ import (
 	"log/slog"
 	"net"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -268,6 +269,11 @@ func (s *SignalAdapter) Start(ctx context.Context) error {
 	var child *exec.Cmd
 	dialAttempts := 3
 	if cmdline := strings.TrimSpace(s.config.SidecarCmd); cmdline != "" {
+		// WT-3: sidecar_cmd comes from a project file (a humanoid SKILL.md).
+		if WorkspaceUntrusted() {
+			cancel()
+			return fmt.Errorf("signal: sidecar_cmd %s", UntrustedRefusal)
+		}
 		fields := strings.Fields(cmdline)
 		child = exec.Command(fields[0], fields[1:]...)
 		if err := child.Start(); err != nil {
@@ -422,14 +428,17 @@ func (s *SignalAdapter) SetReplyMode(mode string) {
 // --- connection management -------------------------------------------------
 
 // signalDialTarget resolves SidecarAddr into a dial network + address:
-// a path starting with "/" or containing no ":" is a UNIX socket, anything
-// else is host:port TCP.
+// a POSIX or Windows absolute path, or anything without a ":", is a UNIX
+// socket (AF_UNIX on Windows 10 1803+); anything else is host:port TCP.
 func signalDialTarget(addr string) (network, address string) {
-	if strings.HasPrefix(addr, "/") || !strings.Contains(addr, ":") {
+	if strings.HasPrefix(addr, "/") || windowsAbsPathRE.MatchString(addr) || !strings.Contains(addr, ":") {
 		return "unix", addr
 	}
 	return "tcp", addr
 }
+
+// windowsAbsPathRE is a drive path (C:\ or C:/) or a \\ path (UNC, \\?\).
+var windowsAbsPathRE = regexp.MustCompile(`^([A-Za-z]:[\\/]|\\\\)`)
 
 // dialRetry dials the sidecar endpoint, retrying a few times (a freshly
 // spawned daemon needs a moment to create its socket).

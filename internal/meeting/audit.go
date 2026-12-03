@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 	"strings"
 	"sync"
 	"time"
@@ -100,7 +101,7 @@ func (s *Service) recordTool(e AuditEntry) {
 	}
 	auditFileMu.Lock()
 	defer auditFileMu.Unlock()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+	if privfile.MkdirAllOwnerOnly(filepath.Dir(path)) != nil {
 		return
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

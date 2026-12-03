@@ -18,6 +18,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 	"github.com/rysh-ai/rysh-cli-code/internal/vterm"
@@ -204,7 +205,9 @@ type MirrorTabListenerActor struct {
 	pub          *msg.NATSPublisher
 	workspacePID *actor.PID // WorkspaceActor that owns the mirror tab
 	remoteNC     *nats.Conn
-	remoteSub    *nats.Subscription // layout doc subscription
+	remoteSub    *nats.Subscription   // layout doc subscription
+	signalSubs   []*nats.Subscription // SC-C4 part C: .focus and .presence
+	following    bool                 // SC-C4 part C: this viewer follows the sharer (under mu)
 	// outputSubs holds one per-pane raw/mode/scrollback subscription per source pane
 	// the subscriber is currently WATCHING (Phase 2: subscribe-only-watched), keyed
 	// by source pane id. Touched only on the actor thread.
@@ -294,6 +297,10 @@ type msgMirrorWatchSet struct {
 	FocusPaneIDs []string
 }
 
+// msgMirrorFollow turns following on or off (SC-C4 part C); the next watch
+// heartbeat says so.
+type msgMirrorFollow struct{ On bool }
+
 // watchHeartbeatMsg is an internal tick routed from the heartbeat goroutine to
 // the actor mailbox so the upstream watch announcement is published from the
 // actor thread (which owns remoteNC).
@@ -339,6 +346,7 @@ func (r *MirrorTabListenerActor) Receive(ctx actor.Context) {
 		r.connectRemote()
 		if r.connected {
 			r.subscribeLayout()
+			r.subscribeShareSignals()
 			// Per-pane output subscriptions are established lazily when the watch set
 			// arrives (msgMirrorWatchSet → applyWatchSet → reconcilePaneSubs).
 			r.publishSubscriberJoin()
@@ -371,6 +379,12 @@ func (r *MirrorTabListenerActor) Receive(ctx actor.Context) {
 		// displaying (and which is focused). Update the render gating and tell the source.
 		r.applyWatchSet(m.PaneIDs, m.FocusPaneIDs)
 
+	case *msgMirrorFollow:
+		r.mu.Lock()
+		r.following = m.On
+		r.mu.Unlock()
+		r.publishWatchSet()
+
 	case *watchHeartbeatMsg:
 		// Periodic re-announcement so the source's per-subscriber watch entry
 		// does not expire while the watch set is stable.
@@ -381,6 +395,7 @@ func (r *MirrorTabListenerActor) Receive(ctx actor.Context) {
 		if r.remoteSub != nil {
 			_ = r.remoteSub.Unsubscribe()
 			r.remoteSub = nil
+			r.dropShareSignals()
 		}
 		r.outputSubs = nil // subs are on the closing conn; drop the refs
 		if r.remoteNC != nil {
@@ -393,6 +408,7 @@ func (r *MirrorTabListenerActor) Receive(ctx actor.Context) {
 		r.connectRemote()
 		if r.connected {
 			r.subscribeLayout()
+			r.subscribeShareSignals()
 			// Fresh connection: re-establish per-pane subscriptions for the panes we
 			// are currently watching (the previous subs were on a now-dead conn).
 			r.resubscribeWatchedPanes()
@@ -582,6 +598,11 @@ func (r *MirrorTabListenerActor) connectRemote() {
 	opts = append(opts, nats.ReconnectWait(reconnectInterval))
 
 	r.readOnlyKey.Store(false)
+	if err := localonly.Check("upstream"); err != nil {
+		slog.Warn("mirror-tab-listener: not connecting", "err", err)
+		r.connected = false
+		return
+	}
 	nc, err := nats.Connect(wsURL, opts...)
 	if err != nil {
 		slog.Error("mirror-tab-listener: connect failed",
@@ -599,6 +620,7 @@ func (r *MirrorTabListenerActor) disconnectRemote() {
 	if r.remoteSub != nil {
 		_ = r.remoteSub.Unsubscribe()
 		r.remoteSub = nil
+		r.dropShareSignals()
 	}
 	r.unsubscribeAllPaneOutputs()
 	if r.remoteNC != nil {
@@ -1019,17 +1041,12 @@ func (r *MirrorTabListenerActor) publishWatchSet() {
 	for id := range r.focused {
 		focus = append(focus, id)
 	}
+	following := r.following
 	r.mu.Unlock()
 	sort.Strings(ids)
 	sort.Strings(focus)
 	subject := fmt.Sprintf("ws.%s.share.%s.subscriber", r.workspace, r.shareID)
-	payload, _ := json.Marshal(map[string]interface{}{
-		"action":         "watch",
-		"share_id":       r.shareID,
-		"subscriber_id":  r.subscriberID,
-		"pane_ids":       ids,
-		"focus_pane_ids": focus,
-	})
+	payload, _ := json.Marshal(buildWatchPayload(r.shareID, r.subscriberID, ids, focus, following))
 	_ = r.remoteNC.Publish(subject, payload)
 	_ = r.remoteNC.Flush()
 }
@@ -1154,4 +1171,35 @@ func (r *MirrorTabListenerActor) publishSubscriberJoin() {
 	})
 	_ = r.remoteNC.Publish(subject, payload)
 	_ = r.remoteNC.Flush()
+}
+
+// subscribeShareSignals subscribes the share's .focus (the sharer's focus,
+// for following) and .presence (who watches; server-only publisher). Both go
+// to the WorkspaceActor, which owns the mirror tab. SC-C4 part C.
+func (r *MirrorTabListenerActor) subscribeShareSignals() {
+	if r.remoteNC == nil || r.actorSystem == nil || r.workspacePID == nil {
+		return
+	}
+	r.dropShareSignals()
+	_ = myUserID(r.config) // start learning our own user id before presence arrives
+	base := fmt.Sprintf("ws.%s.share.%s.", r.workspace, r.shareID)
+	if sub, err := r.remoteNC.Subscribe(base+"focus", func(m *nats.Msg) {
+		if id, ok := decodeShareFocus(m.Data); ok {
+			r.actorSystem.Root.Send(r.workspacePID, &MsgMirrorFollowFocus{ShareID: r.shareID, PaneID: id})
+		}
+	}); err == nil {
+		r.signalSubs = append(r.signalSubs, sub)
+	}
+	if sub, err := r.remoteNC.Subscribe(base+"presence", func(m *nats.Msg) {
+		r.actorSystem.Root.Send(r.workspacePID, &MsgMirrorPresence{ShareID: r.shareID, Data: append([]byte(nil), m.Data...), MeUserID: myUserID(r.config)})
+	}); err == nil {
+		r.signalSubs = append(r.signalSubs, sub)
+	}
+}
+
+func (r *MirrorTabListenerActor) dropShareSignals() {
+	for _, sub := range r.signalSubs {
+		_ = sub.Unsubscribe()
+	}
+	r.signalSubs = nil
 }

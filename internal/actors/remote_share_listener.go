@@ -18,6 +18,7 @@ import (
 	sharedtools "github.com/rysh-ai/rysh-cli-shared/tools"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 	"github.com/rysh-ai/rysh-cli-code/internal/vterm"
@@ -424,6 +425,11 @@ func (r *RemoteShareListenerActor) connectRemote() {
 	opts = append(opts, nats.ReconnectWait(reconnectInterval))
 
 	r.readOnlyKey.Store(false)
+	if err := localonly.Check("upstream"); err != nil {
+		slog.Warn("remote-share-listener: not connecting", "err", err)
+		r.connected = false
+		return
+	}
 	nc, err := nats.Connect(wsURL, opts...)
 	if err != nil {
 		slog.Error("remote-share-listener: connect failed",

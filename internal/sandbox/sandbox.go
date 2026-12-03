@@ -53,6 +53,11 @@ type Spec struct {
 	// profiles themselves, so it is hidden even when it sits inside Workspace —
 	// an agent that could edit sandbox.yaml could widen its own next sandbox.
 	RyshDir string
+	// BusDataDirs are the session buses' JetStream stores (pane snapshots,
+	// durable meta, usage aggregates) from the daemons' session records
+	// (BusDataDirs below). One inside RyshDir (the default <RyshDir>/nats) adds
+	// nothing; one elsewhere is hidden exactly like RyshDir (design 101 PM-3b).
+	BusDataDirs []string
 	// GitCommonDir, when Workspace is a linked git worktree, is the repository's
 	// shared .git directory, which the worktree cannot commit without.
 	GitCommonDir string
@@ -240,6 +245,22 @@ func envNames(env []string) []string {
 	return names
 }
 
+// stateDirs are the rysh-owned directories a sandbox never exposes: the rysh
+// dir and, when nats.data_dir puts it elsewhere, the bus's JetStream store
+// (design 101 PM-3b). A store inside the rysh dir adds nothing.
+func (s Spec) stateDirs() []string {
+	var out []string
+	if s.RyshDir != "" {
+		out = append(out, s.RyshDir)
+	}
+	for _, d := range s.BusDataDirs {
+		if d != "" && !within(d, s.RyshDir) && !isAnyOf(d, out) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // within reports whether p is base or below it.
 func within(p, base string) bool {
 	if base == "" {
@@ -350,6 +371,16 @@ func CheckSpec(s Spec) error {
 	if s.RyshDir != "" && within(s.Workspace, s.RyshDir) {
 		return fmt.Errorf("sandbox: workspace %s is inside the rysh directory %s", s.Workspace, s.RyshDir)
 	}
+	for _, d := range s.BusDataDirs {
+		if d != "" && s.Home != "" && within(d, s.Home) {
+			// The home is allowed read+write after the state dirs' deny, and a
+			// store inside RyshDir is not a separate state dir: it would be open.
+			return fmt.Errorf("sandbox: the session bus data directory %s is inside the sandbox home %s", d, s.Home)
+		}
+		if d != "" && within(s.Workspace, d) {
+			return fmt.Errorf("sandbox: workspace %s is inside the session bus data directory %s", s.Workspace, d)
+		}
+	}
 	if s.RyshDir != "" && !within(s.Home, s.RyshDir) && within(s.Home, s.Workspace) {
 		return fmt.Errorf("sandbox: sandbox home %s must not be inside the workspace", s.Home)
 	}
@@ -359,6 +390,13 @@ func CheckSpec(s Spec) error {
 // HomeDir is the sandbox home for profile under ryshDir.
 func HomeDir(ryshDir, profile string) string {
 	return filepath.Join(ryshDir, "sandbox", "homes", profile)
+}
+
+// ACPHomeDir is the sandbox home of one ACP agent under a profile (T3 (b1)):
+// apart from HomeDir, which a sandboxed claude or codex keeps its config and
+// conversations in, and apart from every other ACP agent's.
+func ACPHomeDir(ryshDir, profile, agent string) string {
+	return filepath.Join(ryshDir, "sandbox", "acp-homes", profile, agent)
 }
 
 // PrepareHome creates the sandbox home (0700) and copies the profile's
@@ -753,6 +791,9 @@ func gitDirOf(ws string) string {
 // exactly that port inside a network-on sandbox; nothing else on loopback.
 var providerURLNames = []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"}
 
+// ProviderURLNames returns a copy of providerURLNames.
+func ProviderURLNames() []string { return append([]string(nil), providerURLNames...) }
+
 // loopbackURL is a provider URL's loopback host and explicit port.
 type loopbackURL struct {
 	host string
@@ -837,6 +878,11 @@ func SessionProxyPort(ryshDir string, env []string) int {
 		return 0
 	}
 	name = strings.ReplaceAll(name, string(filepath.Separator), "-")
+	if filepath.Separator != '/' {
+		// Windows takes "/" as a separator too: "../x" must not leave
+		// sessions/ (G10). No change on unix, where Separator is "/".
+		name = strings.ReplaceAll(name, "/", "-")
+	}
 	if ryshDir == "" || name == "." || name == ".." {
 		return 0
 	}
@@ -856,6 +902,34 @@ func SessionProxyPort(ryshDir string, env []string) int {
 // defaultBusPort is the session bus port when nothing configures another
 // (config's NATS default, nats://localhost:4222).
 const defaultBusPort = 4222
+
+// BusDataDirs returns the session buses' JetStream store directories: every
+// absolute nats_data_dir in <ryshDir>/sessions/*.json, written by the daemon
+// itself (never the agent's env). Relative, empty or unreadable entries are
+// skipped: the list only ever ADDS hidden paths (design 101 PM-3b).
+func BusDataDirs(ryshDir string) []string {
+	if ryshDir == "" {
+		return nil
+	}
+	var out []string
+	files, _ := filepath.Glob(filepath.Join(ryshDir, "sessions", "*.json"))
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var rec struct {
+			NATSDataDir string `json:"nats_data_dir"`
+		}
+		if json.Unmarshal(data, &rec) != nil || !filepath.IsAbs(rec.NATSDataDir) {
+			continue
+		}
+		if d := filepath.Clean(rec.NATSDataDir); !isAnyOf(d, out) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
 
 // BusPorts returns the session bus ports a sandbox must never be let through
 // to: every nats_port in <ryshDir>/sessions/*.json, RYSH_NATS_PORT from env,

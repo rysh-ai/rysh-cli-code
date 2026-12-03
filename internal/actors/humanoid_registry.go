@@ -25,29 +25,35 @@ import (
 // A former dedicated EmailGovernance field was written nowhere and read
 // nowhere — removed rather than left as a decoy.
 type humanoidKV struct {
-	Name            string                       `json:"name"`
-	SystemPrompt    string                       `json:"system_prompt"`
-	Active          bool                         `json:"active"`
-	RegisteredPanes map[string]string            `json:"registered_panes"`
-	Contacts        map[string]msg.ChannelConfig `json:"contacts"`
-	Provider        string                       `json:"provider,omitempty"`
-	Model           string                       `json:"model,omitempty"`
-	Profile         string                       `json:"profile,omitempty"`
-	AutoApprove     *bool                        `json:"auto_approve,omitempty"`
+	Name                string                       `json:"name"`
+	SystemPrompt        string                       `json:"system_prompt"`
+	Active              bool                         `json:"active"`
+	RegisteredPanes     map[string]string            `json:"registered_panes"`
+	Contacts            map[string]msg.ChannelConfig `json:"contacts"`
+	Provider            string                       `json:"provider,omitempty"`
+	Model               string                       `json:"model,omitempty"`
+	Profile             string                       `json:"profile,omitempty"`
+	AutoApprove         *bool                        `json:"auto_approve,omitempty"`
+	PaneTail            bool                         `json:"pane_tail,omitempty"`
+	ContactsRunCommands bool                         `json:"contacts_run_commands,omitempty"` // HF-1
+	Role                *msg.HumanoidRole            `json:"role,omitempty"`
 }
 
 // humanoidEntry tracks a single humanoid in the registry.
 type humanoidEntry struct {
-	name            string
-	systemPrompt    string
-	active          bool
-	pid             *actor.PID
-	registeredPanes map[string]string // paneID -> paneName
-	contacts        map[string]msg.ChannelConfig
-	provider        string // skill-file provider selection (design 006 MP2)
-	model           string // model pin for that provider (R4)
-	profile         string // humanoid profile marker (design 007 PM1/PM3)
-	autoApprove     *bool  // skill-file auto_approve:; nil = default (true)
+	name                string
+	systemPrompt        string
+	active              bool
+	pid                 *actor.PID
+	registeredPanes     map[string]string // paneID -> paneName
+	contacts            map[string]msg.ChannelConfig
+	provider            string // skill-file provider selection (design 006 MP2)
+	model               string // model pin for that provider (R4)
+	profile             string // humanoid profile marker (design 007 PM1/PM3)
+	autoApprove         *bool  // skill-file auto_approve:; nil = default (true)
+	paneTail            bool   // skill-file pane_tail: (N3a); false = off
+	contactsRunCommands bool   // skill-file contacts_run_commands: (HF-1); false = gated
+	role                *msg.HumanoidRole
 	// channelStatus holds the last state each channel reported. The registry
 	// cannot observe adapters directly, so this is the only accurate source.
 	channelStatus map[string]msg.ChannelStatus
@@ -119,7 +125,11 @@ func (r *HumanoidRegistryActor) Receive(ctx actor.Context) {
 		slog.Debug("humanoid-registry: received MsgHumanoidCreate",
 			"name", m.Name, "contacts", len(m.Contacts),
 			"prompt_len", len(m.SystemPrompt))
-		r.createHumanoid(ctx, m.Name, m.SystemPrompt, m.Contacts, m.Provider, m.Model, m.Profile, m.AutoApprove)
+		r.createHumanoid(ctx, m.Name, m.SystemPrompt, m.Contacts, humanoidOpts{
+			provider: m.Provider, model: m.Model, profile: m.Profile,
+			autoApprove: m.AutoApprove, paneTail: m.PaneTail, role: m.Role,
+			contactsRunCommands: m.ContactsRunCommands,
+		})
 		r.persistToKV()
 
 	case *msg.MsgHumanoidDelete:
@@ -252,8 +262,7 @@ func (r *HumanoidRegistryActor) createHumanoid(
 	ctx actor.Context,
 	name, systemPrompt string,
 	contacts map[string]msg.ChannelConfig,
-	providerName, model, profile string,
-	autoApprove *bool,
+	opts humanoidOpts,
 ) {
 	if existing, exists := r.humanoids[name]; exists {
 		slog.Info("humanoid-registry: replacing existing humanoid", "name", name)
@@ -265,7 +274,7 @@ func (r *HumanoidRegistryActor) createHumanoid(
 
 	slog.Debug("humanoid-registry: spawning HumanoidActor", "name", name,
 		"prompt_len", len(systemPrompt), "contacts", len(contacts),
-		"provider", providerName, "model", model, "profile", profile)
+		"provider", opts.provider, "model", opts.model, "profile", opts.profile)
 
 	// The actor gets its OWN copy of the contact map. The registry mutates its
 	// copy on runtime governance/reply-mode flips (then persists it to KV)
@@ -275,24 +284,11 @@ func (r *HumanoidRegistryActor) createHumanoid(
 		name, systemPrompt, cloneContacts(contacts),
 		r.cfg, r.pub, r.nc, r.agSetup, r.secrets,
 	)
-	humanoidActor.provider = providerName
-	humanoidActor.providerModel = model
-	humanoidActor.profile = profile
-	humanoidActor.autoApprove = autoApprove
+	opts.applyTo(humanoidActor)
 	props := actor.PropsFromProducer(func() actor.Actor { return humanoidActor })
 	pid := ctx.Spawn(props)
 
-	r.humanoids[name] = &humanoidEntry{
-		name:            name,
-		systemPrompt:    systemPrompt,
-		active:          true,
-		pid:             pid,
-		registeredPanes: make(map[string]string),
-		contacts:        contacts,
-		provider:        providerName,
-		model:           model,
-		profile:         profile,
-	}
+	r.humanoids[name] = newHumanoidEntry(name, systemPrompt, contacts, opts, pid)
 
 	slog.Info("humanoid-registry: created humanoid", "name", name,
 		"channels", len(contacts))
@@ -472,17 +468,7 @@ func (r *HumanoidRegistryActor) persistToKV() {
 	}
 	entries := make(map[string]humanoidKV, len(r.humanoids))
 	for name, entry := range r.humanoids {
-		entries[name] = humanoidKV{
-			Name:            entry.name,
-			SystemPrompt:    entry.systemPrompt,
-			Active:          entry.active,
-			RegisteredPanes: entry.registeredPanes,
-			Contacts:        entry.contacts,
-			Provider:        entry.provider,
-			Model:           entry.model,
-			Profile:         entry.profile,
-			AutoApprove:     entry.autoApprove,
-		}
+		entries[name] = entry.kv()
 	}
 	data, err := json.Marshal(entries)
 	if err != nil {
@@ -505,7 +491,7 @@ func (r *HumanoidRegistryActor) restoreFromKV(ctx actor.Context) {
 		return
 	}
 	for _, hkv := range entries {
-		r.createHumanoid(ctx, hkv.Name, hkv.SystemPrompt, hkv.Contacts, hkv.Provider, hkv.Model, hkv.Profile, hkv.AutoApprove)
+		r.createHumanoid(ctx, hkv.Name, hkv.SystemPrompt, hkv.Contacts, hkv.opts())
 		if ent, ok := r.humanoids[hkv.Name]; ok {
 			ent.active = hkv.Active
 			ent.registeredPanes = hkv.RegisteredPanes
@@ -522,4 +508,74 @@ func (r *HumanoidRegistryActor) restoreFromKV(ctx actor.Context) {
 		}
 	}
 	slog.Info("humanoid-registry: restored from KV", "count", len(entries))
+}
+
+// humanoidOpts are a humanoid's skill-file options. The registry entry keeps
+// all of them, the KV record is written from the entry, and a restore reads
+// them back: one value end to end, so no option is dropped on a restart.
+// (auto_approve was: createHumanoid set it on the actor only, and a humanoid
+// with `auto_approve: false` came back from a restart with the default, true.)
+type humanoidOpts struct {
+	provider    string            // skill-file provider selection (design 006 MP2)
+	model       string            // model pin for that provider (R4)
+	profile     string            // humanoid profile marker (design 007 PM1/PM3)
+	autoApprove *bool             // nil = default (true)
+	paneTail    bool              // N3a; false = off
+	role        *msg.HumanoidRole // G15a; nil = not a role agent
+	// contactsRunCommands is HF-1's opt-in; false = host tools gated.
+	contactsRunCommands bool
+}
+
+// newHumanoidEntry is the registry's record of a created humanoid.
+func newHumanoidEntry(name, systemPrompt string, contacts map[string]msg.ChannelConfig, o humanoidOpts, pid *actor.PID) *humanoidEntry {
+	return &humanoidEntry{
+		name:                name,
+		systemPrompt:        systemPrompt,
+		active:              true,
+		pid:                 pid,
+		registeredPanes:     make(map[string]string),
+		contacts:            contacts,
+		provider:            o.provider,
+		model:               o.model,
+		profile:             o.profile,
+		autoApprove:         o.autoApprove,
+		paneTail:            o.paneTail,
+		role:                o.role,
+		contactsRunCommands: o.contactsRunCommands,
+	}
+}
+
+// kv is the record persistToKV writes for the entry.
+func (entry *humanoidEntry) kv() humanoidKV {
+	return humanoidKV{
+		Name:                entry.name,
+		SystemPrompt:        entry.systemPrompt,
+		Active:              entry.active,
+		RegisteredPanes:     entry.registeredPanes,
+		Contacts:            entry.contacts,
+		Provider:            entry.provider,
+		Model:               entry.model,
+		Profile:             entry.profile,
+		AutoApprove:         entry.autoApprove,
+		PaneTail:            entry.paneTail,
+		Role:                entry.role,
+		ContactsRunCommands: entry.contactsRunCommands,
+	}
+}
+
+// opts are the options a persisted record restores.
+func (k humanoidKV) opts() humanoidOpts {
+	return humanoidOpts{provider: k.Provider, model: k.Model, profile: k.Profile, autoApprove: k.AutoApprove, paneTail: k.PaneTail, role: k.Role,
+		contactsRunCommands: k.ContactsRunCommands}
+}
+
+// applyTo sets the options on a new actor before it is spawned.
+func (o humanoidOpts) applyTo(h *HumanoidActor) {
+	h.provider = o.provider
+	h.providerModel = o.model
+	h.profile = o.profile
+	h.autoApprove = o.autoApprove
+	h.paneTail = o.paneTail
+	h.role = o.role
+	h.contactsRunCommands = o.contactsRunCommands
 }

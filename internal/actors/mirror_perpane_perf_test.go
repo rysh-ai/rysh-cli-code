@@ -60,6 +60,10 @@ func TestMirrorListenerRawFrameThrottle(t *testing.T) {
 	}
 
 	// The trailing flush emits the final frame and clears the pending flag.
+	// Back-date the leading emit first: Windows' clock can give the flush the
+	// same instant, and "advanced" must not hang on clock resolution (G10).
+	pv.lastEmit = firstEmit.Add(-time.Second)
+	firstEmit = pv.lastEmit
 	r.trailingFlushPane("p1")
 	if pv.flushPending {
 		t.Fatalf("trailing flush should clear flushPending")

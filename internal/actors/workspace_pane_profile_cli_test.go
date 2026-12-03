@@ -14,6 +14,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // MsgCLIPaneProfile — `rysh family apply`'s profile door (design 093 H2): the
@@ -55,7 +56,7 @@ func TestCLIPaneProfile_SetWritesTheTextToTheExactPath(t *testing.T) {
 	if err != nil || string(b) != "You are Ada.\n## not a command" {
 		t.Fatalf("stored = %q, %v", b, err)
 	}
-	if fi, _ := os.Stat(stored); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(stored); wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("mode = %v", fi.Mode().Perm())
 	}
 }

@@ -218,6 +218,9 @@ func (f *Discord) gateway(rw http.ResponseWriter, r *http.Request) {
 			m["s"] = f.nextSeq()
 			raw, _ := json.Marshal(m)
 			if write(raw) != nil {
+				// The connection died under this event: keep it for the
+				// adapter's next connection instead of losing it.
+				f.events <- ev
 				return
 			}
 		}

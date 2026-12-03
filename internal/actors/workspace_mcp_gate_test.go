@@ -9,9 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func mcpGateWorkspace(t *testing.T, policyYAML string) (*WorkspaceActor, string) {
@@ -111,7 +113,7 @@ func TestMCPGateAllowedIsAuditedWithoutTheBody(t *testing.T) {
 	if len(es) != 1 || es[0].Status != "allowed" || es[0].Target != "p1" {
 		t.Fatalf("audit = %+v", es)
 	}
-	if info, err := os.Stat(audit); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(audit); err != nil || wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Fatalf("audit file mode: %v %v", info.Mode(), err)
 	}
 }
@@ -123,3 +125,45 @@ func TestMCPGateUnwritableAuditRefuses(t *testing.T) {
 		t.Fatal("an MCP write that cannot be audited must not run")
 	}
 }
+
+// Design 120 B-3 (r4): the daemon refuses an MCP browser tool for a pane that
+// has no pane browser, audits it, and still applies the policy to one that
+// has. The pane is the MCP server's bound pane (Target), never an argument.
+func TestMCPGateRefusesBrowserToolsWithoutAPaneBrowser(t *testing.T) {
+	w, audit := mcpGateWorkspace(t, "")
+	w.browserReg = browserpane.New()
+	nav := &msg.MsgCLIMCPGate{Tool: "browser_navigate", Args: json.RawMessage(`{"url":"https://example.test/"}`), Target: "p1", Caller: "mcp"}
+
+	resp := w.handleCLIMCPGate(nav)
+	if resp.OK || !strings.Contains(resp.Error, "no pane browser") {
+		t.Fatalf("browser tool on a pane without a browser = %+v, want a refusal", resp)
+	}
+	if es := readMCPAudit(t, audit); len(es) != 1 || es[0].Status != "refused" || es[0].Rule != "browser.pane" {
+		t.Fatalf("audit = %+v, want one refused browser.pane line", es)
+	}
+
+	lease, err := w.browserReg.Acquire("p1", "default", func() (browserpane.Browser, error) { return nopPaneBrowser{}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if resp := w.handleCLIMCPGate(nav); !resp.OK {
+		t.Fatalf("browser tool on a pane with a browser refused: %s", resp.Error)
+	}
+	if resp := w.handleCLIMCPGate(&msg.MsgCLIMCPGate{Tool: "browser_navigate", Target: "p2", Caller: "mcp"}); resp.OK {
+		t.Fatal("another pane's browser satisfied the check")
+	}
+
+	w2, _ := mcpGateWorkspace(t, "approval:\n  always_gate: [\"mcp_browser_*\"]\n")
+	w2.browserReg = w.browserReg
+	if resp := w2.handleCLIMCPGate(nav); resp.OK || !strings.Contains(resp.Error, "never auto-approved") {
+		t.Fatalf("policy-gated browser tool = %+v, want the policy refusal", resp)
+	}
+}
+
+type nopPaneBrowser struct{}
+
+func (nopPaneBrowser) Do(string, json.RawMessage) (json.RawMessage, string, error) {
+	return nil, "", nil
+}
+func (nopPaneBrowser) Close() {}

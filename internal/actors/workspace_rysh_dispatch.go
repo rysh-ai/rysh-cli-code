@@ -193,6 +193,15 @@ func init() {
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleCmdBroadcast(c.ctx, c.out, c.paneID, c.args) },
 		},
 		{
+			name: "limit",
+			help: []string{
+				"  ##limit [list]               panes where claude/codex stopped at a usage limit, and when it resets\n",
+				"  ##limit resume on|off <pane> [--text T]  type T (default: continue) into that pane once, after the reset\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleLimit(c.out, c.args) },
+		},
+		{
 			name: "prompt",
 			help: []string{
 				"  ##prompt <text>              (rysh script only) send a prompt and WAIT for the turn\n",
@@ -240,6 +249,8 @@ func init() {
 			help: []string{
 				"  ##ws, ##workspace            list workspaces (default: list)\n",
 				"  ##ws create <name> <api_key> create a workspace (working_directory ~/, upstream key) + persist it\n",
+				"  ##ws trust                   show what this workspace's config files ask for and trust them here\n",
+				"  ##ws trust status            is this workspace's config trusted on this machine\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleWorkspaceCommand(c.ctx, c.out, c.paneID, c.args) },
@@ -328,6 +339,7 @@ func init() {
 				"  ##upstream list-remote        list all shares in the workspace (from server)\n",
 				"  ##upstream subscribe <id>     subscribe to a remote share\n",
 				"  ##upstream unsubscribe        stop subscribing to remote share\n",
+				"  ##upstream follow on|off      move your own view with the sharer's focus\n",
 				"  ##upstream send <text>        send command to active remote share\n",
 				"  ####<command>                 run ##<command> on the shared source pane (control subscriber)\n",
 			},
@@ -346,9 +358,25 @@ func init() {
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleRemoteCommand(c.out, c.args) },
 		},
 		{
+			name: "boat",
+			help: []string{
+				"  ##boat move [<pane>] [--yes]  move an agent pane's repo + session into a Boat sandbox (shows what leaves first)\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleBoatCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			name: "task",
+			help: []string{
+				"  ##task add|list|show|claim|release|handoff|done  the session's task board (atomic claim, @mention hand-off)\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleTaskCommand(c.out, c.paneID, c.args) },
+		},
+		{
 			name: "hosted",
 			help: []string{
-				"  ##hosted [--llm anthropic|gemini|openai[/model]] [--name N]  start a run on rysh.ai's hosted runner and attach (uses upstream: from rysh.config.yaml)\n",
+				"  ##hosted [--llm anthropic|gemini|openai[/model]] [--name N]  start a run on rysh.ai's hosted runner and attach (uses upstream: from rysh.config.yaml); with --llm your model key is passed into the run, where programs in it can read it\n",
 				"  ##hosted list                 your hosted runs\n",
 				"  ##hosted attach [run-id]      show a running hosted run's tabs here\n",
 				"  ##hosted stop [run-id]        end a run and delete its key from this machine\n",
@@ -455,7 +483,9 @@ func init() {
 		{
 			name: "rysh",
 			help: []string{
-				"  ##rysh restart               restart the session on the rebuilt rysh binary (--upgrade --force)\n",
+				"  ##rysh restart               restart the session on the rebuilt rysh binary (--upgrade --force; snapshots first)\n",
+				"  ##rysh snapshot              save names, pane meta, claude sessions, cron + layout to a file\n",
+				"  ##rysh restore [latest|<file>] [--dry-run] [--force]  put a snapshot back onto this session\n",
 				"  ##rysh meeting …             alias of ##meeting … (e.g. ##rysh meeting new --title Standup)\n",
 				"  ##rysh web start [--bind <addr>] [--port <n>] [--username <u> --password <p>] [--ngrok]  start the web UI server (parameters are saved and reused on restart)\n",
 				"  ##rysh web stop              stop the web UI server\n",
@@ -636,6 +666,7 @@ func init() {
 			help: []string{
 				"  ##proxy [status]              governance proxy: route wrapped agent CLIs through rysh\n",
 				"  ##proxy on|off                enable/disable the proxy for this session (default: off)\n",
+				"  ##proxy switch [<account>]    list claude accounts, or move every proxied claude to <account> (no restart)\n",
 				"  ##proxy audit                 show the proxied-request audit log\n",
 				"  ##proxy check <cli>           run a CLI once and report whether its traffic was governed\n",
 			},
@@ -648,6 +679,9 @@ func init() {
 				"  ##cost                        token + dollar spend for this session\n",
 				"  ##cost week|7d                spend over the last 7 days\n",
 				"  ##cost budget <n>             set a spend ceiling (e.g. ##cost budget 500k)\n",
+				"  ##cost csv [week]             cost per pane, agent and task as CSV in <rysh dir>/reports\n",
+				"  ##cost history [7|30|90] [by model|workspace|day] [csv]\n"+
+				"                                this machine's Claude Code / Codex usage (list-price equivalent)\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleCostCommand(c.out, c.paneID, c.args) },
@@ -663,6 +697,16 @@ func init() {
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleMemoryCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			name: "search",
+			help: []string{
+				"  ##search <query>              search what was said: pane output, claude/codex transcripts, shell history\n",
+				"                               (this session; --all-sessions or --session <name> for others; --pane <id>;\n",
+				"                               --regex for RE2; --json). Secrets are redacted before matching.\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleSearchCommand(c.out, c.args) },
 		},
 		{
 			name: "policy",
@@ -699,6 +743,23 @@ func init() {
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleWorktreeCommand(c.out, c.paneID, c.args) },
 		},
 		{
+			name: "review",
+			help: []string{
+				"  ##review diff [--pane P] [--base REF]   what an agent pane's worktree changed against its base\n",
+				"  ##review file <path> [--cursor N]       one changed file's hunks, a page at a time\n",
+				"  ##review comment --pane P <file>:<line> <text>  attach a review comment (sent only by ##review send)\n",
+				"  ##review comments [--pane P] [--all]    read a pane's review comments\n",
+				"  ##review resolve|reopen|delete --pane P <id>  change a comment\n",
+				"  ##review send --pane P [<id>…]          send the open comments to the pane's agent (inbox, never typed)\n",
+				"  ##review approve --pane P <title>       show the approve plan; with --plan-token T commit exactly it, push, open the PR\n",
+				"  ##review status [--pane P]              the pane's last approve and its PR\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				w.handleReviewCommand(c.out, c.paneID, c.args)
+			},
+		},
+		{
 			name: "checkpoint",
 			help: []string{
 				"  ##checkpoint [list]           this pane's file checkpoints (1 = newest)\n",
@@ -713,10 +774,22 @@ func init() {
 			},
 		},
 		{
+			name: "artifact",
+			help: []string{
+				"  ##artifact [list] [--json]    HTML artifacts this pane's agent wrote in .rysh/artifacts/\n",
+				"  ##artifact open <name>.html   open one in the panel beside the pane (desktop and web)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleArtifactCommand(c.out, c.paneID, c.args)
+			},
+		},
+		{
 			name: "hooks",
 			help: []string{
 				"  ##hooks [list]                lifecycle hooks from .rysh/hooks.yaml (pre-tool gates)\n",
 				"  ##hooks reload                re-read .rysh/hooks.yaml\n",
+				"  ##hooks approve               show every run: line and approve them on this machine\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleHooksCommand(c.out, c.args) },
@@ -833,6 +906,151 @@ func init() {
 			statusAware: true,
 			run: func(w *WorkspaceActor, c *ryshCmd) {
 				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentCodex, c.args)
+			},
+		},
+		{
+			name: "opencode",
+			help: []string{
+				"  ##opencode [new] [args]      run OpenCode in THIS pane, started again in its\n",
+				"                               directory after a session stop/start (SC-E1)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentOpenCode, c.args)
+			},
+		},
+		{
+			name: "cursor",
+			help: []string{
+				"  ##cursor [new] [args]        run Cursor's agent (cursor-agent) in THIS pane,\n",
+				"                               continued after a session stop/start; runs with\n",
+				"                               --force unless you pass --mode / --plan / -f\n",
+				"                               (the rysh proxy cannot govern it: rysh agents)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentCursor, c.args)
+			},
+		},
+		{
+			name: "grok",
+			help: []string{
+				"  ##grok [new] [args]          run Grok Build (grok) in THIS pane, continued after a\n",
+				"                               session stop/start; grok asks before its tools run\n",
+				"                               (rysh adds no --always-approve; the rysh proxy cannot\n",
+				"                               govern it yet: rysh agents) (T3-1)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentGrok, c.args)
+			},
+		},
+		{
+			name: "kiro",
+			help: []string{
+				"  ##kiro [new] [args]          run Kiro CLI (kiro-cli) in THIS pane, resumed after a\n",
+				"                               session stop/start; kiro asks before its tools run\n",
+				"                               (rysh adds no --trust-all-tools; the rysh proxy cannot\n",
+				"                               govern it: rysh agents) (T3-1)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentKiro, c.args)
+			},
+		},
+		{
+			name: "antigravity",
+			help: []string{
+				"  ##antigravity [new] [args]   run the Antigravity CLI (agy) in THIS pane, continued\n",
+				"                               after a session stop/start; agy asks before its tools\n",
+				"                               run (not governed by the rysh proxy: rysh agents)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentAntigravity, c.args)
+			},
+		},
+		{
+			name: "pi",
+			help: []string{
+				"  ##pi [new] [args]            run Pi (pi) in THIS pane, continued after a session\n",
+				"                               stop/start; pi has NO approval step and no sandbox: it\n",
+				"                               runs its tools as you without asking (to confine it,\n",
+				"                               use a rysh Sandbox); the rysh proxy cannot govern it:\n",
+				"                               rysh agents (T3-1b)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentPi, c.args)
+			},
+		},
+		{
+			name: "muse",
+			help: []string{
+				"  ##muse [new] [args]          run Meta's Muse Code (muse) in THIS pane, started again\n",
+				"                               in its directory after a session stop/start; muse asks\n",
+				"                               by its own permission profile (rysh adds no --yolo; the\n",
+				"                               rysh proxy cannot govern it: rysh agents) (T3-1b)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentMuse, c.args)
+			},
+		},
+		{
+			name: "fx",
+			help: []string{
+				"  ##fx [new] [args]            run fx (fx.sh) in THIS pane, continued after a session\n",
+				"                               stop/start; fx uses its own permission mode (rysh adds\n",
+				"                               no --full-access; the rysh proxy cannot govern it: rysh\n",
+				"                               agents) (T3-1b)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentFx, c.args)
+			},
+		},
+		{
+			name: "acp",
+			help: []string{
+				"  ##acp <command> [args]       run any ACP agent in THIS pane through rysh's own ACP\n",
+				"                               client, e.g. ##acp kiro-cli acp, ##acp agy acp,\n",
+				"                               ##acp grok agent stdio; every tool permission is asked\n",
+				"                               here (Enter = reject); rysh grants no file or terminal\n",
+				"                               access of its own, but the agent runs as you and its\n",
+				"                               tools can still touch files: it is NOT sandboxed (to\n",
+				"                               confine it, use a rysh Sandbox: rysh sandbox create);\n",
+				"                               no shell keys pass (##pane secret-env) (T3-1)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleNativeAgentCommand(c.out, c.paneID, nativeAgentACP, c.args)
+			},
+		},
+		{
+			name: "agents",
+			help: []string{
+				"  ##agents [tree]              every agent pane: kind, running or not, the pane that\n",
+				"                               started it (as reported by the caller), fleet role\n",
+				"  ##agents stop-all            hard-stop EVERY agent pane in this session, verified\n",
+				"                               by process state (the issuing pane last); limits:\n",
+				"                               agents: max_agent_panes / max_children in the config\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleAgentsCommand(c.out, c.paneID, c.args)
+			},
+		},
+		{
+			name: "action",
+			help: []string{
+				"  ##action <name> [@pane|id]   send a repository action prompt to an agent pane:\n",
+				"                               review | create-pr | fix-errors | resolve-conflicts\n",
+				"  ##action list | path <name>  the prompt files (.rysh/actions/<name>.md; edit them)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handleActionCommand(c.out, c.paneID, c.args)
 			},
 		},
 		{

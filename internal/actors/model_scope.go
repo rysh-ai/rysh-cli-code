@@ -215,6 +215,10 @@ func (w *WorkspaceActor) resolveModelRef(out *strings.Builder, ref string) (mode
 		w.failRysh("%s is disabled — re-enable it with ##llm enable", ref)
 		return modelBinding{}, false
 	}
+	if !managedModelAllowed(w.managed.rules, providerName, spec.Name, spec.Model) {
+		w.managedRefuses(out, "the model ("+ref+" is not in managed.models_allowed)")
+		return modelBinding{}, false
+	}
 	family := providerFamily(providerName)
 	if !provider.IsKnownProviderName(family) {
 		fmt.Fprintf(out, "\n[rysh] provider %q has no rysh adapter — valid: %s\n",

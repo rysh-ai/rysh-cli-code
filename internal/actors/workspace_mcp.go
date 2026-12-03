@@ -21,6 +21,7 @@ import (
 //	##mcp add <name> stdio <command> [args...] [--env K=V] [--approve] [--prefix P]
 //	##mcp list
 //	##mcp tools <name>
+//	##mcp approve <name>     approve (on this machine, MC-4) and start a server
 //	##mcp reconnect <name>
 //	##mcp remove <name>
 func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string, args []string) {
@@ -57,6 +58,9 @@ func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string
 			return
 		}
 		def, err := mcp.ParseAddArgs(rest)
+		// The user typed this server: AddServerScoped records the approval in
+		// the user's state (MC-4).
+		def.Source = mcp.SourceManual
 		if err != nil {
 			w.failRysh("%v", err)
 			fmt.Fprintf(out, "\n[mcp] %v\n", err)
@@ -78,6 +82,31 @@ func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string
 				return
 			}
 			emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q connected — registered %d tool(s) at scope %s. Visible to AI executing in that scope on its next prompt.\n", def.Name, n, kind))
+		}()
+
+	case "approve":
+		// ##mcp approve <name> — MC-1/MC-4: record the user's approval of the
+		// server as it is now (in ~/.rysh, not the project) and start it,
+		// showing exactly what it runs.
+		if len(args) != 2 {
+			ryshWriter(out).UsageLineIn("mcp", "##mcp approve <name>")
+			w.failRyshUsage("usage: %s", "##mcp approve <name>")
+			return
+		}
+		name := args[1]
+		pub := w.pub
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			def, n, err := mgr.Approve(ctx, name)
+			if def.Name != "" {
+				emitMCP(pub, paneID, fmt.Sprintf("[mcp] approved %q — it starts: %s %s\n[mcp] if that command runs files from the project, it runs what they contain at each start; this approval does not cover their content\n", name, def.Transport, def.Detail()))
+			}
+			if err != nil {
+				emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q: %v\n", name, err))
+				return
+			}
+			emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q connected — %d tool(s).\n", name, n))
 		}()
 
 	case "reconnect":
@@ -170,6 +199,7 @@ func (w *WorkspaceActor) mcpHelp(out *strings.Builder) {
 	fmt.Fprintf(out, "  ##mcp add <name> stdio <cmd> [args]    spawn a stdio MCP server\n")
 	fmt.Fprintf(out, "  ##mcp list                             list configured servers + status\n")
 	fmt.Fprintf(out, "  ##mcp tools <name>                     list a server's registered tools\n")
+	fmt.Fprintf(out, "  ##mcp approve <name>                   approve a server on this machine and start it (shows its command)\n")
 	fmt.Fprintf(out, "  ##mcp reconnect <name>                 reconnect a server\n")
 	fmt.Fprintf(out, "  ##mcp remove <name>                    disconnect + forget a server\n")
 	fmt.Fprintf(out, "  flags: --scope pane|panegroup|lane|tab (default tab) --approve --prefix P --max-tools N\n")

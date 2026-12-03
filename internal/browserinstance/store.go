@@ -151,3 +151,11 @@ func saveRegistry(workDir string, regs []Profile) error {
 	}
 	return os.Rename(tmpName, registryPath(workDir))
 }
+
+// PaneBrowserDir is the profile directory of a pane's one browser (design 120
+// S1), shared by the web pane and the headless agent executor. It is the
+// headless executor's long-standing auth dir, so `##web headless login`
+// sessions keep working.
+func PaneBrowserDir(workDir, profile string) string {
+	return filepath.Join(ProfileDir(workDir, SanitizeProfile(profile)), "headless")
+}

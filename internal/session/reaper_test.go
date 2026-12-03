@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fixedProbe returns a probe func that always reports the given reachability:
@@ -50,7 +52,7 @@ func TestReap_LeavesHealthyDaemon(t *testing.T) {
 func TestReap_KillsWedgedDaemon(t *testing.T) {
 	st := newTestStore(t)
 
-	cmd := exec.Command("sleep", "30")
+	cmd := exec.Command(wintest.NeedTool(t, "sleep"), "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep: %v", err)
 	}

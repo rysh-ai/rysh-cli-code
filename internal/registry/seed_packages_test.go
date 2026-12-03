@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // seedPackagesDir is the checked-in first-party package source (design 005
@@ -20,6 +22,7 @@ const seedPackagesDir = "../../packages"
 // seedPackageDirs returns the package directories under packages/ (sorted).
 func seedPackageDirs(t *testing.T) []string {
 	t.Helper()
+	wintest.NeedSourceTree(t) // reads repository files
 	entries, err := os.ReadDir(seedPackagesDir)
 	if err != nil {
 		t.Fatalf("read %s: %v", seedPackagesDir, err)
@@ -110,6 +113,7 @@ var envRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 //   - recipes drive the browser, so they must declare browser_action;
 //   - every declared tool must name a real rysh tool.
 func TestSeedPackagesDeclareTruthfully(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	for _, name := range seedPackageDirs(t) {
 		src := filepath.Join(seedPackagesDir, name)
 		manData, err := os.ReadFile(filepath.Join(src, ManifestFile))

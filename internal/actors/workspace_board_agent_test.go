@@ -97,18 +97,18 @@ func TestBoardClaudeIsLaunchedAutonomous(t *testing.T) {
 	if boardAgentClaudeArgs == "" {
 		t.Fatal("the board claude launches with no extra flags — it will come up in manual mode and can never act on the fleet")
 	}
-	cmd := claudeLaunchCommand("sid-1", "/tmp/p.txt", boardAgentClaudeArgs)
+	cmd := claudeLaunchCommand("11111111-1111-4111-8111-111111111111", "/tmp/p.txt", boardAgentClaudeArgs)
 	if !strings.Contains(cmd, boardAgentClaudeArgs) {
 		t.Fatalf("launch command drops the board claude's flags: %q", cmd)
 	}
-	if !strings.Contains(cmd, "--session-id sid-1") {
+	if !strings.Contains(cmd, "--session-id 11111111-1111-4111-8111-111111111111") {
 		t.Fatalf("launch command lost the pinned session id: %q", cmd)
 	}
 }
 
 // The default stays manual for a pane a human opened and is watching.
 func TestAPlainClaudePaneIsNotGivenTheBoardClaudesFlags(t *testing.T) {
-	cmd := claudeLaunchCommand("sid-2", "", "")
+	cmd := claudeLaunchCommand("22222222-2222-4222-8222-222222222222", "", "")
 	if strings.Contains(cmd, "--dangerously-skip-permissions") {
 		t.Fatalf("`##pane new --claude` inherited the board claude's autonomy: %q", cmd)
 	}

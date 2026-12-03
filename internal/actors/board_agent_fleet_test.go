@@ -173,7 +173,7 @@ func TestABoardClaudeIsResumedAfterADaemonRestart(t *testing.T) {
 		t.Fatalf("the board claude was not resumed: %+v", deliveries)
 	}
 	cmd := deliveries[0].Command
-	for _, needle := range []string{"--resume " + sid, boardAgentClaudeArgs, "cd '/work/datalake'"} {
+	for _, needle := range []string{"--resume " + sid, boardAgentClaudeArgs, "cd -- '/work/datalake'"} {
 		if !strings.Contains(cmd, needle) {
 			t.Errorf("resume command is missing %q: %s", needle, cmd)
 		}

@@ -54,6 +54,12 @@ type DetachMsg struct{}
 
 // approvalRequestMsg is sent to the Bubble Tea program when the orchestrator
 // needs user approval for a tool action (file edit, destructive command, etc.).
+// approvalResolvedMsg: a request was answered or withdrawn somewhere (C6: an
+// interrupt withdraws a held request as a refusal under its id).
+type approvalResolvedMsg struct {
+	PaneID, RequestID, Reason string
+}
+
 type approvalRequestMsg struct {
 	PaneID  string
 	Request *msgpkg.MsgApprovalRequest
@@ -255,10 +261,11 @@ type Model struct {
 
 	// approval mode: pending approval request from the orchestrator
 	pendingApproval         *msgpkg.MsgApprovalRequest
-	approvalPaneID          string                  // pane that owns the pending approval
-	approvalResponseSubject string                  // override subject for approval pane responses (empty = derive from approvalPaneID)
-	rejectInput             textinput.Model         // text input for rejection reason (N + reason)
-	approvalCh              chan approvalRequestMsg // shared channel for approval subscription
+	approvalPaneID          string                   // pane that owns the pending approval
+	approvalResponseSubject string                   // override subject for approval pane responses (empty = derive from approvalPaneID)
+	rejectInput             textinput.Model          // text input for rejection reason (N + reason)
+	approvalCh              chan approvalRequestMsg  // shared channel for approval subscription
+	approvalResolvedCh      chan approvalResolvedMsg // answers/withdrawals seen on pane.*.approval.response
 
 	// `##llm select` picker (llm_picker.go). Non-nil only while it is open;
 	// the mode and the state are set and cleared together.
@@ -321,6 +328,11 @@ type Model struct {
 	// per-change fetches, so idle raw panes incur zero TUI work.
 	rawDirtyCh    chan string
 	dirtyRawPanes map[string]struct{}
+	// TUI-ACT (stack_activity.go): when each pane last printed, the shared
+	// animation step, and whether its ticker is running.
+	paneLastOutput map[string]time.Time
+	actFrame       int
+	actTicking     bool
 	// Raw render-rate cap (see scheduleRawFetch / rawCoalesceFlushMsg).
 	// lastRawFetch is when the TUI last issued a raw-pane VT fetch; rawFetchPending
 	// guards against scheduling more than one trailing flush per coalesce window.
@@ -501,6 +513,33 @@ func NewModel(cfg config.Config, logger *slog.Logger, b *bus.Bus) (Model, error)
 		}
 	})
 
+	// Answers and withdrawals of approval requests (C6): an open dialog whose
+	// request was answered elsewhere closes. Its own channel: the request
+	// channel is not read while a dialog is open.
+	approvalResolvedCh := make(chan approvalResolvedMsg, 8)
+	_, _ = b.Conn().Subscribe(msgpkg.T("pane", "*", "approval", "response"), func(natMsg *nats.Msg) {
+		var env msgpkg.NATSEnvelope
+		if err := json.Unmarshal(natMsg.Data, &env); err != nil {
+			return
+		}
+		decoded, err := codecs.Decode(env.TypeTag, env.Payload)
+		if err != nil {
+			return
+		}
+		resp, ok := decoded.(*msgpkg.MsgApprovalResponse)
+		if !ok || resp.RequestID == "" {
+			return
+		}
+		paneID := ""
+		if parts := strings.Split(natMsg.Subject, "."); len(parts) >= 3 {
+			paneID = parts[2]
+		}
+		select {
+		case approvalResolvedCh <- approvalResolvedMsg{PaneID: paneID, RequestID: resp.RequestID, Reason: resp.Reason}:
+		default:
+		}
+	})
+
 	// Set up a persistent NATS subscription for pipeline output.
 	pipelineCh := make(chan pipelineOutputMsg, 16)
 	_, _ = b.Conn().Subscribe(msgpkg.T("tab", "*", "pipelineOutput"), func(natMsg *nats.Msg) {
@@ -632,6 +671,7 @@ func NewModel(cfg config.Config, logger *slog.Logger, b *bus.Bus) (Model, error)
 		renameInput:        renameIn,
 		rejectInput:        rejectIn,
 		approvalCh:         approvalCh,
+		approvalResolvedCh: approvalResolvedCh,
 		pipelineCh:         pipelineCh,
 		pipelineOutputs:    make(map[string]string),
 		attentionCh:        attentionCh,
@@ -675,6 +715,10 @@ func NewModel(cfg config.Config, logger *slog.Logger, b *bus.Bus) (Model, error)
 	// Seed content from the full bootstrap snapshot so the first paint after the
 	// first layout-only refresh still has content (subsequent updates stream in).
 	m.seedPaneContent(snapshot)
+	// WT-3: one line at start while the workspace's config is untrusted.
+	if notice := config.UntrustedNotice(cfg); notice != "" {
+		m.flashMsg, m.flashExpires = notice+" Review it: ##ws trust", time.Now().Add(60*time.Second)
+	}
 	return m, nil
 }
 
@@ -759,7 +803,7 @@ func (m Model) activePaneIsAgenticInFlight() bool {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.refreshCmd(), tickCmd(), m.reconcileWorkspacesCmd(), m.listenApprovalRequests(), m.listenPipelineOutput(), m.listenAttentionEvents(), m.listenPeerFeedCmd(), m.listenFleetBoardCmd(), m.listenMirrorDirty(), m.listenRemoteFullscreen(), m.listenContentCmd(), m.listenLayoutDirty(), m.listenRawDirtyCmd(), m.listenVTFrameCmd(), m.listenMCPStatusCmd(), m.listenEmailEventCmd(), m.listenActivateModeCmd(), m.listenCompanyEventCmd(), m.companyQueryCmd(), m.listenLLMPickerCmd(), m.listenBoardEventCmd(), m.askRecorderCmd(), m.listenClipboardFlashCmd(), reconcileTickCmd())
+	return tea.Batch(m.refreshCmd(), tickCmd(), m.reconcileWorkspacesCmd(), m.listenApprovalRequests(), m.listenApprovalResolved(), m.listenPipelineOutput(), m.listenAttentionEvents(), m.listenPeerFeedCmd(), m.listenFleetBoardCmd(), m.listenMirrorDirty(), m.listenRemoteFullscreen(), m.listenContentCmd(), m.listenLayoutDirty(), m.listenRawDirtyCmd(), m.listenVTFrameCmd(), m.listenMCPStatusCmd(), m.listenEmailEventCmd(), m.listenActivateModeCmd(), m.listenCompanyEventCmd(), m.companyQueryCmd(), m.listenLLMPickerCmd(), m.listenBoardEventCmd(), m.askRecorderCmd(), m.listenClipboardFlashCmd(), reconcileTickCmd())
 }
 
 // reconcileWorkspacesCmd asks the daemon (once, at startup/attach) to reconcile
@@ -788,6 +832,18 @@ func (m Model) listenPipelineOutput() tea.Cmd {
 // instance of this command is started to wait for the next request.
 func (m Model) listenApprovalRequests() tea.Cmd {
 	ch := m.approvalCh
+	return func() tea.Msg {
+		return <-ch
+	}
+}
+
+// listenApprovalResolved blocks until an approval is answered or withdrawn
+// anywhere (C6); it is re-armed after every message.
+func (m Model) listenApprovalResolved() tea.Cmd {
+	ch := m.approvalResolvedCh
+	if ch == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		return <-ch
 	}

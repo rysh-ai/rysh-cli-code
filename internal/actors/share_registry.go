@@ -47,6 +47,12 @@ type ShareRegistryActor struct {
 	// registry, only one may own that shared subject; the rest are driven
 	// purely in-process by their WorkspaceActor.
 	subscribeWebInbox bool
+	// paneShares is told which panes are shared and how (T1b team
+	// approvals); nil when the workspace keeps none.
+	paneShares *paneShareIndex
+
+	// ryshDir holds the remote-reach audit a session share writes (design 119 S3).
+	ryshDir string
 }
 
 // NewShareRegistryActor creates a new ShareRegistryActor. subscribeWebInbox
@@ -102,6 +108,9 @@ func (s *ShareRegistryActor) Receive(ctx actor.Context) {
 				slog.Info("share-registry: stopped child share actor",
 					"entityID", entityID, "shareID", entry.ShareID)
 			}
+		}
+		for entityID := range s.shares {
+			s.paneShares.forget(entityID)
 		}
 		s.shares = make(map[string]*ShareEntry)
 
@@ -200,8 +209,14 @@ func (s *ShareRegistryActor) startShare(ctx actor.Context, entityType, entityID,
 		shareID = uuid.NewString()
 	}
 
+	sys, wsPID := ctx.ActorSystem(), ctx.Parent() // the registry's parent is its workspace
 	props := actor.PropsFromProducer(func() actor.Actor {
-		return NewUpstreamShareActor(shareID, entityType, entityID, entityAlias, mode, s.sessionName, s.config, s.pub, s.nc, paneIDs, sharedRootFolder, shareAPI, forgedOps, redact, s.forge)
+		a := NewUpstreamShareActor(shareID, entityType, entityID, entityAlias, mode, s.sessionName, s.config, s.pub, s.nc, paneIDs, sharedRootFolder, shareAPI, forgedOps, redact, s.forge)
+		a.ryshDir = s.ryshDir
+		if entityType == selfShareEntityType {
+			a.selfShareNotify = func(ev *selfShareEvent) { sys.Root.Send(wsPID, ev) }
+		}
+		return a
 	})
 	pid := ctx.Spawn(props)
 
@@ -217,6 +232,7 @@ func (s *ShareRegistryActor) startShare(ctx actor.Context, entityType, entityID,
 		SharedRootFolder: sharedRootFolder,
 	}
 	s.shares[entityID] = entry
+	s.paneShares.record(entityType, entityID, mode)
 
 	slog.Info("share-registry: share started",
 		"shareID", shareID, "entityType", entityType,
@@ -237,6 +253,7 @@ func (s *ShareRegistryActor) stopShare(ctx actor.Context, entityID string) {
 	}
 
 	delete(s.shares, entityID)
+	s.paneShares.forget(entityID)
 
 	slog.Info("share-registry: share stopped",
 		"shareID", entry.ShareID, "entityID", entityID)

@@ -85,6 +85,27 @@ type WorkspaceSnapshot struct {
 	// round-trip per frame.
 	SpendMicroUSD int64 `json:"spend_micro_usd,omitempty"`
 	SpendWarn     bool  `json:"spend_warn,omitempty"`
+	// WorkspaceUntrusted is set while the workspace's config files are not
+	// trusted on this machine (WT-3); WorkspaceTrustWhy is the reason
+	// `##ws trust status` prints. Both are omitted once it is trusted, so
+	// every client (the app's banner) learns it on connect.
+	WorkspaceUntrusted bool   `json:"workspace_untrusted,omitempty"`
+	WorkspaceTrustWhy  string `json:"workspace_trust_why,omitempty"`
+	// RelayControl is the SS-2 notice (design 119 S3) while a relay
+	// controller holds control of this session by ##share session: who,
+	// where, since when, and how to end it. Omitted otherwise.
+	RelayControl string `json:"relay_control,omitempty"`
+	// LLMModels lists the session's model registry (.rysh/llms) by name only,
+	// no API id or key, so a client can offer `##pane model <provider>/<name>`
+	// (C5-REMOTE W3, the phone's model picker). Omitted with no registry.
+	LLMModels []LLMModelEntry `json:"llm_models,omitempty"`
+}
+
+// LLMModelEntry is one registry model as the snapshot names it.
+type LLMModelEntry struct {
+	Provider string `json:"provider"`
+	Name     string `json:"name"`
+	Disabled bool   `json:"disabled,omitempty"`
 }
 
 // TabSnapshot carries the state of a single tab.
@@ -267,27 +288,37 @@ type PaneSnapshot struct {
 	// Meta is free-form per-pane metadata owned by whoever is driving the pane
 	// (`##pane meta`). rysh never interprets it; it persists it, so a
 	// supervisor's notes about a pane outlive the supervisor.
-	Meta         map[string]string `json:"meta,omitempty"`
-	ProviderName string            `json:"provider_name"`
+	Meta map[string]string `json:"meta,omitempty"`
+	// StateUnread is set while the pane's stored state could not be read at
+	// restore (session-persist RC-1): its name and meta are not yet the real
+	// ones, so nothing should copy them as if they were.
+	StateUnread  bool   `json:"state_unread,omitempty"`
+	ProviderName string `json:"provider_name"`
 	// ProviderOverride / ProviderOverrideModel persist the `##pane provider`
 	// runtime selection (design 002 §3.4) so it survives detach/attach.
 	// ProviderName above stays the EFFECTIVE provider (the override when set,
 	// otherwise the session provider).
-	ProviderOverride      string   `json:"provider_override,omitempty"`
-	ProviderOverrideModel string   `json:"provider_override_model,omitempty"`
-	GivenName             string   `json:"given_name,omitempty"`
-	RegisteredHumanoid    string   `json:"registered_humanoid,omitempty"`
-	MergedHistory         []string `json:"merged_history,omitempty"`
-	ShellHistory          []string `json:"shell_history,omitempty"`
-	PromptHistory         []string `json:"prompt_history,omitempty"`
-	RyshHistory           []string `json:"rysh_history,omitempty"`
-	ChatHistory           []string `json:"chat_history,omitempty"`
-	ExternalHistory       []string `json:"external_history,omitempty"`
-	ShellOutput           string   `json:"shell_output,omitempty"`
-	AIOutput              string   `json:"ai_output,omitempty"`
-	RyshOutput            string   `json:"rysh_output,omitempty"`
-	ChatOutput            string   `json:"chat_output,omitempty"`
-	ExternalOutput        string   `json:"external_output,omitempty"`
+	ProviderOverride      string `json:"provider_override,omitempty"`
+	ProviderOverrideModel string `json:"provider_override_model,omitempty"`
+	// Model / ModelRef are the pane's EFFECTIVE model (C5-REMOTE W3), filled by
+	// the WorkspaceActor: its own ##pane model, else the nearest bound scope,
+	// else the session's ##llm. ModelRef is the registry "<provider>/<name>"
+	// when one entry matches, and Model its name (else the API id).
+	Model              string   `json:"model,omitempty"`
+	ModelRef           string   `json:"model_ref,omitempty"`
+	GivenName          string   `json:"given_name,omitempty"`
+	RegisteredHumanoid string   `json:"registered_humanoid,omitempty"`
+	MergedHistory      []string `json:"merged_history,omitempty"`
+	ShellHistory       []string `json:"shell_history,omitempty"`
+	PromptHistory      []string `json:"prompt_history,omitempty"`
+	RyshHistory        []string `json:"rysh_history,omitempty"`
+	ChatHistory        []string `json:"chat_history,omitempty"`
+	ExternalHistory    []string `json:"external_history,omitempty"`
+	ShellOutput        string   `json:"shell_output,omitempty"`
+	AIOutput           string   `json:"ai_output,omitempty"`
+	RyshOutput         string   `json:"rysh_output,omitempty"`
+	ChatOutput         string   `json:"chat_output,omitempty"`
+	ExternalOutput     string   `json:"external_output,omitempty"`
 	// ModeOutputs holds output for dynamic per-humanoid modes, keyed by mode name
 	// (the humanoid's name). Rendered when the active input mode matches a key.
 	ModeOutputs map[string]string `json:"mode_outputs,omitempty"`

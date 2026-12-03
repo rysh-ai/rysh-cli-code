@@ -116,6 +116,9 @@ type Server struct {
 	// atomic because it is written by the workspace actor and read from pane
 	// goroutines, exactly like the endpoint globals.
 	strict atomic.Value // bool
+	// claudeAccount is the active-claude-account source (account.go); nil ⇒
+	// claude OAuth bearers pass through untouched.
+	claudeAccount atomic.Value // *ClaudeAccountSource
 
 	client  *http.Client
 	httpSrv *http.Server
@@ -228,6 +231,11 @@ func (s *Server) Stop() {
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Close()
 	}
+	// Close only reaches a listener Serve has already taken; a Stop right
+	// after Start would leak the socket and keep the port from being reused.
+	if s.ln != nil {
+		_ = s.ln.Close()
+	}
 }
 
 // BaseURL returns the running base URL ("" if not started).
@@ -309,6 +317,14 @@ func (s *Server) ForgetPane(paneID string) {
 // The proxy holds the flag rather than each pane re-deriving it, because it can
 // come from either config or policy and the two must not drift.
 func (s *Server) SetStrict(v bool) { s.strict.Store(v) }
+
+// SetBudgetFailClosed makes the budget check refuse when the usage ledger
+// cannot answer (SC-E6). Call before Start.
+func (s *Server) SetBudgetFailClosed(v bool) {
+	if s.budget != nil {
+		s.budget.failClosed.Store(v)
+	}
+}
 
 // Strict reports whether an ungoverned CLI should be stopped rather than warned
 // about.
@@ -723,6 +739,12 @@ func (s *Server) applyAuth(d Dialect, req *http.Request, targetKey, tenant strin
 	}
 
 	d.ApplyAuth(req, key)
+
+	if key == "" && d.Name() == "anthropic" {
+		// A claude on a subscription follows the active claude account, so
+		// switching accounts needs no claude restart (account.go).
+		s.applyClaudeAccount(req)
+	}
 
 	if key == "" {
 		// No key for this dialect: the caller's own credentials pass through

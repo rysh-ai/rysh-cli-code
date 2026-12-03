@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 	"sort"
 )
 
@@ -87,7 +88,7 @@ func (f *Flat) Save(path, embedder string) error {
 	}
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".vecindex-*.tmp")

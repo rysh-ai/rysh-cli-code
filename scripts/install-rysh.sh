@@ -2,8 +2,8 @@
 # rysh one-line installer — THE OPEN-SOURCE BUILD
 # Usage: curl -fsSL https://packages.rysh.ai/install-rysh.sh | sh
 #
-# Installs the Apache-2.0 `rysh` binary from the PUBLIC repository's GitHub
-# Releases: https://github.com/rysh-ai/rysh-cli-code
+# Installs the Apache-2.0 `rysh` binary built from the PUBLIC repository
+# https://github.com/rysh-ai/rysh-cli-code, downloaded from packages.rysh.ai.
 #
 # This is not the same program as `ry`. `install.sh` beside this file installs
 # `ry`, the proprietary build, from packages.rysh.ai. The two are different
@@ -11,15 +11,18 @@
 #   /usr/bin/rysh   open source, this script
 #   /usr/bin/ry     proprietary, install.sh
 #
-# Artifacts come from GitHub Releases here, not from packages.rysh.ai, because
-# rysh-cli-code is public and its releases are reachable without a token — the
-# reason install.sh cannot use them is that ITS repository is private.
+# Artifacts come from packages.rysh.ai/oss/releases/<tag>/ and the latest
+# version from packages.rysh.ai/oss/releases/latest.txt (sprint 0.2.18 G5:
+# packages.rysh.ai is the one download place, no GitHub release page or API).
+# Releases up to v0.2.17 were published only as GitHub releases of rysh-cli-code;
+# take those from there by hand.
 #
 # Supports: macOS (darwin/arm64, darwin/amd64), Linux (linux/amd64, linux/arm64)
 #
 # Environment overrides:
 #   RYSH_VERSION      pin a version (e.g. "0.2.7" or "v0.2.7")
-#   RYSH_REPO         source repository (default: rysh-ai/rysh-cli-code)
+#   RYSH_REPO         source repository named in the closing message
+#                     (default: rysh-ai/rysh-cli-code); downloads never use it
 #   RYSH_INSTALL_DIR  install target (default: /usr/local/bin, else ~/.local/bin)
 #   RYSH_INSTALL_INSECURE_SKIP_VERIFY=1
 #                     skip ONLY the signature check, for a host without gpg or
@@ -47,6 +50,7 @@ set -e
 RYSH_REPO="${RYSH_REPO:-rysh-ai/rysh-cli-code}"
 RYSH_INSTALL_DIR="${RYSH_INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="rysh"
+OSS_BASE="https://packages.rysh.ai/oss/releases"
 
 fail() {
   echo "ERROR: $1" >&2
@@ -173,8 +177,9 @@ case "$OS" in
   darwin|linux) ;;
   mingw*|msys*|cygwin*)
     fail "Native Windows is not supported by this installer." \
-         "Run it under WSL2 (the tested path), or take the Windows zip from
-    https://github.com/${RYSH_REPO}/releases/latest (native panes, not yet tested on real Windows)" ;;
+         "Run it under WSL2 (the tested path), or take rysh_windows_amd64_cli-only.zip from
+    ${OSS_BASE}/v<version>/, the version being ${OSS_BASE}/latest.txt
+    (native panes, not yet tested on real Windows)" ;;
   *) fail "Unsupported OS: $OS" ;;
 esac
 
@@ -197,20 +202,24 @@ if [ "$OS" = "darwin" ] && [ "$ARCH" = "amd64" ]; then
 fi
 
 # ── Resolve the version ──────────────────────────────────────────────────────
-# The /releases/latest redirect rather than the API: it needs no token and has
-# no rate limit, so a shared IP cannot turn the installer into a 403.
+# oss/releases/latest.txt holds the bare version (X.Y.Z), written last by the
+# release. Anything that is not a version is refused before it reaches a URL.
 resolve_version() {
   if [ -n "$RYSH_VERSION" ]; then
     echo "$RYSH_VERSION"
     return 0
   fi
-  [ -z "$TEST_BASE_DIR" ] || return 1
-  url=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' \
-        "https://github.com/${RYSH_REPO}/releases/latest" 2>/dev/null) || return 1
-  case "$url" in
-    */tag/*) echo "${url##*/tag/}" ;;
-    *) return 1 ;;
+  if [ -n "$TEST_BASE_DIR" ]; then
+    v=$(cat "${TEST_BASE_DIR}/latest.txt" 2>/dev/null) || return 1
+  else
+    v=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${OSS_BASE}/latest.txt" 2>/dev/null) || return 1
+  fi
+  v=$(printf '%s' "$v" | tr -d ' \t\r\n')
+  v="${v#v}"
+  case "$v" in
+    ''|.*|*.|*..*|*[!0-9.]*) return 1 ;;
   esac
+  echo "$v"
 }
 
 echo "Resolving latest rysh release..."
@@ -224,7 +233,7 @@ TAG="v${VERSION}"
 echo "Latest version: ${TAG}"
 
 ARCHIVE="${BINARY_NAME}_${OS}_${ARCH}.tar.gz"
-BASE="https://github.com/${RYSH_REPO}/releases/download/${TAG}"
+BASE="${OSS_BASE}/${TAG}"
 
 SKIP_SIG=0
 [ "${RYSH_INSTALL_INSECURE_SKIP_VERIFY:-}" = "1" ] && SKIP_SIG=1

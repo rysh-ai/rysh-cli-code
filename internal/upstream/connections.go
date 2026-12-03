@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // ConnectionCredentials carries decrypted secrets plus public config for an
@@ -43,6 +45,9 @@ func (e *CredentialsForbiddenError) Error() string {
 // Returns an error if upstream is not configured, the request fails, or the
 // workspace has no enabled connection of that type.
 func FetchConnectionCredentials(cfg config.Config, connType string) (*ConnectionCredentials, error) {
+	if err := localonly.Check("upstream"); err != nil {
+		return nil, err
+	}
 	if !cfg.Upstream.Enabled || cfg.Upstream.URL == "" {
 		return nil, fmt.Errorf("upstream not configured")
 	}
@@ -77,6 +82,11 @@ func FetchConnectionCredentials(cfg config.Config, connType string) (*Connection
 			msg = refusal.Error
 		}
 		return nil, &CredentialsForbiddenError{Message: msg}
+	}
+	if resp.StatusCode == http.StatusPaymentRequired {
+		if line, ok := limits.RefusalLine(cfg.Upstream.URL, body); ok {
+			return nil, &limits.PlanRefusal{Line: "fetch credentials: " + line}
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("fetch credentials: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Auth holds the bearer tokens a Client sends. It is shared between the REST
@@ -57,7 +59,12 @@ func (a *Auth) canRefresh() bool {
 	return a.refresh != ""
 }
 
-// Client talks to one rysh-server's /api/family routes.
+// apiPrefix is where the heymates routes live: /api/mates since hm-order-010
+// M2 (on prod 11-26 16:23Z). The server keeps /api/family as an alias path for
+// older clients; this one calls /api/mates only.
+const apiPrefix = "/api/mates"
+
+// Client talks to one rysh-server's /api/mates routes.
 type Client struct {
 	BaseURL string // e.g. https://dev.rysh.ai (no trailing slash needed)
 	HTTP    *http.Client
@@ -98,6 +105,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 }
 
 func (c *Client) doOnce(ctx context.Context, method, path, token string, in, out any) (int, error) {
+	if err := localonly.Check("family"); err != nil {
+		return 0, err
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -216,21 +226,21 @@ func (c *Client) Login(ctx context.Context, email, password string) (Tokens, err
 // Families lists the signed-in user's families (GET /api/family/families).
 func (c *Client) Families(ctx context.Context) ([]Family, error) {
 	var out []Family
-	err := c.do(ctx, http.MethodGet, "/api/family/families", nil, &out)
+	err := c.do(ctx, http.MethodGet, apiPrefix+"/families", nil, &out)
 	return out, err
 }
 
 // Family fetches one family with its avatars.
 func (c *Client) Family(ctx context.Context, fid string) (Family, error) {
 	var out Family
-	err := c.do(ctx, http.MethodGet, "/api/family/families/"+url.PathEscape(fid), nil, &out)
+	err := c.do(ctx, http.MethodGet, apiPrefix+"/families/"+url.PathEscape(fid), nil, &out)
 	return out, err
 }
 
 // Tasks lists a family's tasks.
 func (c *Client) Tasks(ctx context.Context, fid string) ([]Task, error) {
 	var out []Task
-	err := c.do(ctx, http.MethodGet, "/api/family/families/"+url.PathEscape(fid)+"/tasks", nil, &out)
+	err := c.do(ctx, http.MethodGet, apiPrefix+"/families/"+url.PathEscape(fid)+"/tasks", nil, &out)
 	return out, err
 }
 
@@ -244,7 +254,7 @@ func (c *Client) Messages(ctx context.Context, fid, aid, before string, limit in
 	if limit > 0 {
 		q.Set("limit", fmt.Sprint(limit))
 	}
-	p := "/api/family/families/" + url.PathEscape(fid) + "/avatars/" + url.PathEscape(aid) + "/messages"
+	p := apiPrefix + "/families/" + url.PathEscape(fid) + "/avatars/" + url.PathEscape(aid) + "/messages"
 	if len(q) > 0 {
 		p += "?" + q.Encode()
 	}
@@ -261,7 +271,7 @@ func (c *Client) SendMessage(ctx context.Context, fid, aid, body string) (Messag
 	var out struct {
 		Message Message `json:"message"`
 	}
-	p := "/api/family/families/" + url.PathEscape(fid) + "/avatars/" + url.PathEscape(aid) + "/messages"
+	p := apiPrefix + "/families/" + url.PathEscape(fid) + "/avatars/" + url.PathEscape(aid) + "/messages"
 	err := c.do(ctx, http.MethodPost, p, map[string]string{"body": body}, &out)
 	return out.Message, err
 }

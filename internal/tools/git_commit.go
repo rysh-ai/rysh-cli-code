@@ -10,11 +10,16 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // GitCommitTool stages files and creates a commit.
 type GitCommitTool struct {
 	workDir string
+	// trusted reports whether the workspace is trusted now (WT-3). Only then
+	// do the repository's commit hooks run (GT-1a); nil means untrusted.
+	trusted func() bool
 }
 
 // GitCommitParams holds the parameters for git commit.
@@ -27,6 +32,22 @@ type GitCommitParams struct {
 // NewGitCommitTool creates a GitCommitTool with the given working directory.
 func NewGitCommitTool(workDir string) *GitCommitTool {
 	return &GitCommitTool{workDir: workDir}
+}
+
+// WithWorkspaceTrust sets the trust check that lets the repository's own
+// commit hooks (the user's pre-commit checks) run (GT-1a).
+func (t *GitCommitTool) WithWorkspaceTrust(trusted func() bool) *GitCommitTool {
+	t.trusted = trusted
+	return t
+}
+
+// git is safegit.Command, with the repository's hooks only in a trusted
+// workspace.
+func (t *GitCommitTool) git(ctx context.Context, args ...string) *exec.Cmd {
+	if t.trusted != nil && t.trusted() {
+		return safegit.CommandWithHooks(ctx, args...)
+	}
+	return safegit.Command(ctx, args...)
 }
 
 // Spec returns the tool specification for the LLM.
@@ -74,7 +95,7 @@ func (t *GitCommitTool) Execute(ctx context.Context, params json.RawMessage) (*T
 	// Stage files if specified.
 	if len(p.Files) > 0 {
 		addArgs := append([]string{"add", "--"}, p.Files...)
-		addCmd := exec.CommandContext(execCtx, "git", addArgs...)
+		addCmd := t.git(execCtx, addArgs...)
 		addCmd.Dir = t.workDir
 		var addErr bytes.Buffer
 		addCmd.Stderr = &addErr
@@ -90,7 +111,7 @@ func (t *GitCommitTool) Execute(ctx context.Context, params json.RawMessage) (*T
 	}
 	commitArgs = append(commitArgs, "-m", p.Message)
 
-	cmd := exec.CommandContext(execCtx, "git", commitArgs...)
+	cmd := t.git(execCtx, commitArgs...)
 	cmd.Dir = t.workDir
 
 	var stdout, stderr bytes.Buffer
@@ -107,7 +128,7 @@ func (t *GitCommitTool) Execute(ctx context.Context, params json.RawMessage) (*T
 	}
 
 	// Get the commit hash.
-	hashCmd := exec.CommandContext(execCtx, "git", "rev-parse", "--short", "HEAD")
+	hashCmd := safegit.Command(execCtx, "rev-parse", "--short", "HEAD")
 	hashCmd.Dir = t.workDir
 	hashOut, _ := hashCmd.Output()
 	hash := strings.TrimSpace(string(hashOut))

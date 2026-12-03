@@ -20,6 +20,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/cron"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/trigger"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // newTriggerWorkspace is newCronFireWorkspace plus a loaded trigger service
@@ -77,7 +78,7 @@ func TestTriggerAddWritesSecretFileAndNeverPrintsIt(t *testing.T) {
 	}
 	path := trigger.SecretPath(w.triggerDir(), "gh-push")
 	st, err := os.Stat(path)
-	if err != nil || st.Mode().Perm() != 0o600 {
+	if err != nil || wintest.PermDiffers(t, st.Mode(), 0o600) {
 		t.Fatalf("secret file %v mode %v, want 0600", err, st)
 	}
 	secret, ok := trigger.ReadSecret(w.triggerDir(), "gh-push")

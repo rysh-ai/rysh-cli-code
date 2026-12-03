@@ -14,6 +14,7 @@ type MsgUsageCheckReply = sharedmsg.MsgUsageCheckReply
 type MsgUsageSnapshotRequest = sharedmsg.MsgUsageSnapshotRequest
 type MsgUsageSnapshotReply = sharedmsg.MsgUsageSnapshotReply
 type MsgUsageBudgetSet = sharedmsg.MsgUsageBudgetSet
+type MsgUsagePaneLabels = sharedmsg.MsgUsagePaneLabels
 type UsageAgg = sharedmsg.UsageAgg
 type UsageCeiling = sharedmsg.UsageCeiling
 
@@ -24,17 +25,25 @@ const (
 	TagUsageSnapshotRequest = sharedmsg.TagUsageSnapshotRequest
 	TagUsageSnapshotReply   = sharedmsg.TagUsageSnapshotReply
 	TagUsageBudgetSet       = sharedmsg.TagUsageBudgetSet
+	TagUsagePaneLabels      = sharedmsg.TagUsagePaneLabels
 
 	UsageSourceAgent = sharedmsg.UsageSourceAgent
 	UsageSourceProxy = sharedmsg.UsageSourceProxy
 	UsageSourceEval  = sharedmsg.UsageSourceEval
 	UsageSourceCI    = sharedmsg.UsageSourceCI
 
-	UsageScopePane   = sharedmsg.UsageScopePane
-	UsageScopeTenant = sharedmsg.UsageScopeTenant
+	UsageScopePane    = sharedmsg.UsageScopePane
+	UsageScopeTenant  = sharedmsg.UsageScopeTenant
+	UsageScopePaneUSD = sharedmsg.UsageScopePaneUSD
+
+	// Seats inside a task (G14 planner/worker routing).
+	SeatPlanner = sharedmsg.SeatPlanner
+	SeatWorker  = sharedmsg.SeatWorker
+	SeatJudge   = sharedmsg.SeatJudge
 )
 
 var (
+	ValidUsageSeat       = sharedmsg.ValidUsageSeat
 	UsageSubject         = sharedmsg.UsageSubject
 	UsageWildcardSubject = sharedmsg.UsageWildcardSubject
 	UsageCheckSubject    = sharedmsg.UsageCheckSubject

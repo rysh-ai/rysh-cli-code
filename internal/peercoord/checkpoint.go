@@ -13,6 +13,7 @@ import (
 	"time"
 
 	pc "github.com/rysh-ai/rysh-cli-shared/peercoord"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // checkpointTask is a narrow daemon capability, not arbitrary git/shell access.
@@ -100,12 +101,14 @@ func checkpointGit(ctx context.Context, dir string, extra []string, args ...stri
 	base := []string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"}
 	base = append(base, extra...)
 	base = append(base, args...)
-	cmd := exec.CommandContext(ctx, "git", base...)
+	cmd := safegit.Command(ctx, base...)
+	cmd.Env = nil
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}
+	cmd.Env = safegit.Environ(cmd.Env)
 	data, err := cmd.CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(data)), fmt.Errorf("task checkpoint git %s: %s: %w", args[0], strings.TrimSpace(string(data)), err)

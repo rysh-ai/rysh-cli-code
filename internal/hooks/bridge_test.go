@@ -127,11 +127,11 @@ func TestEmit_NotifyEventsRunHooks(t *testing.T) {
 	ryshDir := writeConfig(t, `
 hooks:
   on-finish:
-    - run: 'cat >> `+seen+`'
+    - run: 'cat >> `+bashPath(seen)+`'
   on-needs-you:
-    - run: 'cat >> `+seen+`; exit 7'
+    - run: 'cat >> `+bashPath(seen)+`; exit 7'
   post-tool:
-    - run: 'cat >> `+seen+`'
+    - run: 'cat >> `+bashPath(seen)+`'
 `)
 	var out, errb bytes.Buffer
 	for _, ev := range []string{"Stop", "Notification", "PostToolUse"} {

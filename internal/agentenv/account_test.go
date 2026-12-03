@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fakeAccountToken is a fixture, not credential-shaped.
@@ -37,11 +40,30 @@ func runMain(t *testing.T, kind, home string, extra ...string) (env []string, ar
 	in := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "CLAUDE_CODE_OAUTH_TOKEN=FAKE-OLD", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=9", "RYSH_PANE=p"}
 	var errb bytes.Buffer
 	args := append([]string{"--agent", kind}, extra...)
-	args = append(args, "--", "/bin/echo", "hi")
+	args = append(args, "--", fakeProgram(t, "/bin/echo"), "hi")
 	if rc := Main(args, in, &bytes.Buffer{}, &errb, fake); rc != 0 {
 		t.Fatalf("rc=%d stderr=%q", rc, errb.String())
 	}
 	return env, argv, errb.String()
+}
+
+// fakeProgram is the program a fake-exec test hands exec-clean: unixProg on
+// unix, exactly as before. Windows has no /bin/echo or true, and exec-clean
+// takes a name holding a "/" as a path, so there it is an empty file in a temp
+// dir named with forward slashes (the form the typed line uses on Windows).
+// The fake exec never runs it: these tests check the env and argv exec-clean
+// hands over; the lookup of unixProg itself is not checked there.
+func fakeProgram(t *testing.T, unixProg string) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return unixProg
+	}
+	p := filepath.Join(t.TempDir(), filepath.Base(unixProg))
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: exec-clean's lookup of %s (a stand-in file the fake exec never runs)", wintest.NotChecked, unixProg)
+	return filepath.ToSlash(p)
 }
 
 func countName(env []string, name string) (string, int) {
@@ -87,6 +109,9 @@ func TestExecCleanWithoutAccountLeavesEnvAlone(t *testing.T) {
 
 // A token file others can read is refused, with a line that says why.
 func TestExecCleanRefusesAWorldReadableAccount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows: TestExecCleanRefusesAnEveryoneReadableAccountDACL covers it")
+	}
 	home := homeWithAccount(t, 0o644)
 	env, _, stderr := runMain(t, "claude", home)
 	if v, _ := countName(env, ClaudeOAuthTokenEnv); v != "FAKE-OLD" {
@@ -143,6 +168,7 @@ func TestClaudeAccountDirNeedsHome(t *testing.T) {
 // The real exec: the agent process sees the account token (verdicts only,
 // never a value) and no descriptor variable.
 func TestRealExecCarriesTheAccount(t *testing.T) {
+	wintest.NeedScriptExec(t) // the probe is a #!/bin/sh script
 	home := homeWithAccount(t, 0o600)
 	probe := filepath.Join(t.TempDir(), "account-env-probe")
 	script := "#!/bin/sh\n" +

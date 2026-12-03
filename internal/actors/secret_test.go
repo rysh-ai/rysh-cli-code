@@ -5,6 +5,7 @@ package actors
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -351,5 +352,41 @@ func TestSecretStoreTrimsSurroundingWhitespace(t *testing.T) {
 	}
 	if v, src, ok := s.Get(testScope, envName); !ok || v != "env-secret" || src != secretSourceEnv {
 		t.Fatalf("env tier: got (%q,%q,%v), want (env-secret,env,true)", v, src, ok)
+	}
+}
+
+// CL-1 (security-lead ledger 541): a web-login password given on any ## command
+// line is masked in the echo and history, in every form the web parsers accept
+// (workspace_web_args.go); the rest of the line stays readable.
+func TestMaskWebLoginPasswordEcho(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"##rysh web auth username=me password=hunter2", "##rysh web auth username=me password=****"},
+		{"##rysh web auth username=me pass=hunter2", "##rysh web auth username=me pass=****"},
+		{"##rysh web start --username me --password hunter2 --port 9000", "##rysh web start --username me --password **** --port 9000"},
+		{"##rysh web start --user me --pass hunter2", "##rysh web start --user me --pass ****"},
+		{"##rysh web start --password=hunter2 --port=9000", "##rysh web start --password=**** --port=9000"},
+		{"##rysh web start --pass=hunter2", "##rysh web start --pass=****"},
+		{"##web start 9000 --password hunter2", "##web start 9000 --password ****"},
+		{"##rysh  web auth   password=hunter2", "##rysh web auth password=****"},
+		// The flag with no value has nothing to hide.
+		{"##rysh web start --password", "##rysh web start --password"},
+		// Lines with no password form are returned byte for byte.
+		{"##rysh web start   --port 9000", "##rysh web start   --port 9000"},
+		{"##pane info", "##pane info"},
+		{"##variable new PASSWORD_HINT x", "##variable new PASSWORD_HINT x"},
+		// CL1-R1: rysh mode submits the line without "##" (implicit prefix).
+		{"rysh web auth username=me password=hunter2", "rysh web auth username=me password=****"},
+		{"web start --pass hunter2 --port 9000", "web start --pass **** --port 9000"},
+		{"web start --password=hunter2", "web start --password=****"},
+		{"web start   --port 9000", "web start   --port 9000"},
+	}
+	for _, c := range cases {
+		got := maskSecretCommandEcho(c.in)
+		if got != c.want {
+			t.Errorf("maskSecretCommandEcho(%q) = %q, want %q", c.in, got, c.want)
+		}
+		if strings.Contains(got, "hunter2") {
+			t.Errorf("maskSecretCommandEcho(%q) leaks the password: %q", c.in, got)
+		}
 	}
 }

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "iconPath": "assets/logo.svg",
+  "defaultThreadEnvMode": "worktree",
+  "worktreeSubmodules": "top-level",
+  "worktreeSparsePatternsPath": ".t3/sparse-checkout",
+  "ignoreRepositories": ["vendor/big"],
+  "worktreeLayout": { "create": "./scripts/wt-create.sh", "remove": "./scripts/wt-remove.sh" },
+  "futureTopLevelKey": { "anything": true },
+  "scripts": [
+    { "name": "Setup", "command": "pnpm install", "icon": "configure", "runOnWorktreeCreate": true, "async": false },
+    { "name": "Env file", "command": "cp -n .env.example .env", "runOnWorktreeCreate": true },
+    { "name": "Dev", "command": "pnpm dev", "icon": "play", "previewUrl": "http://localhost:3000", "autoOpenPreview": true, "stopOnSettle": true },
+    { "name": "Test", "command": "pnpm test -- --watch", "icon": "test", "color": "green" },
+    { "name": "Clean", "command": "cargo clean", "icon": "build", "runOnSettle": true }
+  ]
+}

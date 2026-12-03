@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package familyclient is the terminal's client for rysh-family (design 093):
-// a typed REST client for rysh-server's /api/family routes, a socket client
+// a typed REST client for rysh-server's /api/mates routes, a socket client
 // that follows one family's event stream (with reconnect), name/prefix
 // resolution, and the plain-text formatting `rysh family …` prints.
 //
@@ -176,9 +176,9 @@ func (e *APIError) Error() string {
 	}
 	switch e.Status {
 	case 401:
-		return "not signed in, or the session expired (HTTP 401: " + s + "); run `rysh family login`"
+		return "not signed in, or the session expired (HTTP 401: " + s + "); run `rysh mates login`"
 	case 402:
-		return "a family subscription is required (HTTP 402: " + s + ")"
+		return "a heymates subscription is required (HTTP 402: " + s + ")"
 	case 404:
 		return "not found (HTTP 404: " + s + ")"
 	}

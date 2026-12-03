@@ -128,9 +128,32 @@ func Run(ctx context.Context, c SessionClient, o Options) error {
 func deliver(ctx context.Context, log *slog.Logger, s Sink, a Alert) {
 	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
-	if err := s.Send(ctx, a); err != nil {
+	var d *Deliveries
+	var err error
+	if cs, ok := s.(countingSink); ok {
+		d, err = cs.sendCounted(ctx, a)
+	} else {
+		err = s.Send(ctx, a)
+	}
+	if silent(err) {
+		return
+	}
+	if err != nil {
 		log.Warn("needs-you notifier: alert not delivered", "sink", s.Name(), "pane", a.PaneID, "err", err)
 		return
 	}
-	log.Info("needs-you notifier: alert sent", "sink", s.Name(), "event", a.event(), "pane", a.PaneID, "reason", a.Reason)
+	attrs := []any{"sink", s.Name(), "event", a.event(), "pane", a.PaneID, "reason", a.Reason}
+	if d != nil {
+		attrs = append(attrs, "sent", d.Sent, "gone", d.Gone, "failed", d.Failed)
+	}
+	log.Info("needs-you notifier: alert sent", attrs...)
 }
+
+// countingSink is a sink whose server says how many devices took an alert.
+type countingSink interface {
+	sendCounted(ctx context.Context, a Alert) (*Deliveries, error)
+}
+
+// errQuiet is a sink that has stopped sending on purpose (said so once):
+// nothing was posted, so nothing is logged.
+var errQuiet = errors.New("sink is quiet")

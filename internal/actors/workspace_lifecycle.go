@@ -46,6 +46,7 @@ func (w *WorkspaceActor) attachWS() {
 	if w.br == nil {
 		return
 	}
+	w.setBrowserEgress() // design 120 S3b: the active workspace's pane browsers
 	_ = w.br.AddSubject(msg.T("ws", "inbox"))
 	_ = w.br.AddSubject(msg.T("ws", "snapshot"))
 }

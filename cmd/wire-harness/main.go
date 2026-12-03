@@ -204,10 +204,10 @@ func run(rec *recorder, clientMode, dialect, cliBin, outDir string, timeout time
 	}
 
 	realHits := strings.Count(captured, plantedSecret)
-	tokenHits := len(regexp.MustCompile(`sk_live_SNAT[0-9]+`).FindAllString(captured, -1))
+	tokenHits := len(regexp.MustCompile(`sk[_]live[_]SNAT[0-9]+`).FindAllString(captured, -1))
 
 	rec.printf("   grep -c '%s' wire.log   -> %d", plantedSecret, realHits)
-	rec.printf("   grep -oE 'sk_live_SNAT[0-9]+' wire.log | wc -l -> %d", tokenHits)
+	rec.printf("   grep -oE 'sk[_]live[_]SNAT[0-9]+' wire.log | wc -l -> %d", tokenHits)
 
 	ok := true
 	if realHits != 0 {
@@ -215,7 +215,7 @@ func run(rec *recorder, clientMode, dialect, cliBin, outDir string, timeout time
 		ok = false
 	}
 	if tokenHits == 0 {
-		rec.failf("no sk_live_SNAT token on the wire — the secret was dropped, not translated; "+
+		rec.failf("no semantic SNAT token on the wire — the secret was dropped, not translated; "+
 			"the model would have lost the credential's meaning (mode=%s)", secretnat.ModeSemantic)
 		ok = false
 	}

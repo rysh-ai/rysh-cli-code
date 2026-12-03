@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -462,7 +463,7 @@ func (m Model) keyHelp() string {
 		return "mode: resize | h/l width  j/k height  arrows resize  esc|. pane-mode  ctrl+p normal"
 	}
 	if m.mode == modeStack {
-		return "mode: stack | j/k navigate stack  1-9 jump to [n/N]  esc|. exit"
+		return "mode: stack | j/k navigate stack  1-9 jump to [n/N]  s previous  esc|. exit"
 	}
 	if m.mode == modeMovePane {
 		return "mode: move-pane (ctrl+y) | up/k move-up  down/j move-down (reorders within stack, else the group)  any-key exit"
@@ -494,7 +495,7 @@ func (m Model) keyHelp() string {
 				return fmt.Sprintf("QUESTION: %s | y yes  n decline  N type an answer  esc decline", desc)
 			}
 		}
-		return fmt.Sprintf("APPROVAL: %s | y approve  Y approve-always  n reject  N reject+reason  esc reject", desc)
+		return fmt.Sprintf("APPROVAL: %s | y approve  Y approve-always  n reject  N reject+reason", desc)
 	}
 	if m.mode == modeRejectReason {
 		return "type rejection reason, press enter to submit, esc to go back"
@@ -592,6 +593,9 @@ func (m Model) renderFooter() string {
 	}
 	if ss := m.spendStatus(); ss != "" {
 		help = ss + "  " + help
+	}
+	if rs := m.relayStatus(); rs != "" {
+		help = rs + "  " + help
 	}
 	return lipgloss.NewStyle().Padding(0, 1, 1, 1).Render(help)
 }
@@ -822,8 +826,13 @@ func numDigits(n int) int {
 // two spaces after "[N/M]", a two-digit index (matching a two-digit count) gets
 // one space, etc.
 func (m Model) paneBorderTitle(pane domain.PaneSnapshot) string {
+	return m.paneBorderTitleAuto(pane, fixedWidthAutoName(pane.Title))
+}
+
+// paneBorderTitleAuto is paneBorderTitle with the auto-name segment already
+// built, so a collapsed pane can animate exactly the runes it shows (TUI-ACT).
+func (m Model) paneBorderTitleAuto(pane domain.PaneSnapshot, autoName string) string {
 	modeLabel := fixedWidthDots(m.paneModeTitleLabel(pane.ID), modeNameWidth)
-	autoName := fixedWidthAutoName(pane.Title)
 	var base string
 	if pane.GivenName != "" {
 		base = fmt.Sprintf("%s | %s | %s", autoName, modeLabel, pane.GivenName)
@@ -849,7 +858,19 @@ func (m Model) paneBorderTitle(pane domain.PaneSnapshot) string {
 // single styled title line. This produces the Zellij-style stacked pane
 // appearance where inactive panes show only their title bar.
 func (m Model) renderCollapsedStackPane(pane domain.PaneSnapshot, colWidth int) string {
-	label := fmt.Sprintf(" %s ", m.paneBorderTitle(pane))
+	// TUI-ACT: a printing pane's system name animates over the runes the title
+	// shows; the given name and the real names are untouched.
+	autoName := fixedWidthAutoName(pane.Title)
+	letter := -1 // rune index of the moving capital in label, painted green
+	if m.paneShowsActivity(pane, time.Now()) {
+		letter = activityLetter(autoName, m.actFrame)
+		autoName = activityName(autoName, m.actFrame)
+	}
+	label := fmt.Sprintf(" %s ", m.paneBorderTitleAuto(pane, autoName))
+	if letter >= 0 {
+		// The auto-name is the first segment after the optional [N/M] prefix.
+		letter += len([]rune(label[:strings.Index(label, autoName)]))
+	}
 
 	inner := max(4, colWidth)
 	labelLen := ansi.StringWidth(label)
@@ -875,7 +896,14 @@ func (m Model) renderCollapsedStackPane(pane domain.PaneSnapshot, colWidth int) 
 	dashStyle := lipgloss.NewStyle().Foreground(borderColor)
 	titleStyle := lipgloss.NewStyle().Foreground(titleColor)
 
-	return dashStyle.Render("──") + titleStyle.Render(label) + dashStyle.Render(strings.Repeat("─", trailingDashes))
+	title := titleStyle.Render(label)
+	if r := []rune(label); letter >= 0 && letter < len(r) && unicode.IsUpper(r[letter]) {
+		// Truncation may have cut the capital off; only a shown one is painted.
+		title = titleStyle.Render(string(r[:letter])) +
+			lipgloss.NewStyle().Foreground(activityLetterColor).Render(string(r[letter])) +
+			titleStyle.Render(string(r[letter+1:]))
+	}
+	return dashStyle.Render("──") + title + dashStyle.Render(strings.Repeat("─", trailingDashes))
 }
 
 // paneMetaText builds the meta/header line shown at the top of a pane's text
@@ -952,6 +980,84 @@ func paneMetaFit(pane domain.PaneSnapshot, width int) string {
 func visibleRowWindow(rows []string, maxLines, scrollOffset int) []string {
 	start, end := visibleRowRange(len(rows), maxLines, scrollOffset)
 	return rows[start:end]
+}
+
+// approvalRowWindow is visibleRowWindow for an approval pane, whose text
+// (from an MCP client, say) is what a human approves (NC-1, design 067).
+// visibleRowWindow returns every row at the height floor and the terminal
+// drops the top of the screen, so the head of the write vanished unmarked.
+// Here the pane keeps its own row count, and when rows are cut above, the
+// first row says so and names the keys that show them. A window too small
+// to hold the decision rows still shows them under that marker: the digest
+// (what the human checks, two rows when it wraps) and the keys (how to
+// answer), so at the floor the pane prints a few rows, never the whole text.
+func approvalRowWindow(rows []string, maxLines, scrollOffset, width int) []string {
+	maxLines = max(1, maxLines)
+	start, end := visibleRowRange(len(rows), maxLines, scrollOffset)
+	win := append([]string(nil), rows[start:end]...)
+	if start == 0 {
+		return win
+	}
+	mark := ansi.Truncate(fmt.Sprintf("↑ %d more rows above: alt+p f full screen, home/pgup to read", start+1), width, "")
+	if scrollOffset == 0 {
+		decision := approvalDecisionRows(rows)
+		var keep []string
+		for _, i := range decision {
+			if i <= start {
+				keep = append(keep, rows[i])
+			}
+		}
+		if len(keep) > 0 {
+			// The marker, the decision rows the window would cut, then the
+			// window's own rows, giving up its top non-decision rows to
+			// make room for them.
+			isDecision := map[int]bool{}
+			for _, i := range decision {
+				isDecision[i] = true
+			}
+			out := append([]string{mark}, keep...)
+			drop := len(keep)
+			for i := start + 1; i < end; i++ {
+				if drop > 0 && !isDecision[i] {
+					drop--
+					continue
+				}
+				out = append(out, rows[i])
+			}
+			return out
+		}
+	}
+	win[0] = mark
+	return win
+}
+
+// approvalDecisionRows are the indexes of the approval pane's rows a human
+// needs to answer (actors.ApprovalPane): the digest to check, from its
+// "digest:" row through the rows it wrapped onto, and the keys to press. The
+// last such rows are the pane's own: a client's text that copies them comes
+// earlier.
+func approvalDecisionRows(rows []string) []int {
+	var out []int
+	if d := lastRowWith(rows, "digest:"); d >= 0 {
+		for i := d; i < len(rows) && (i == d || strings.TrimSpace(ansi.Strip(rows[i])) != ""); i++ {
+			out = append(out, i)
+		}
+	}
+	if k := lastRowWith(rows, "y approve"); k >= 0 && (len(out) == 0 || k > out[len(out)-1]) {
+		out = append(out, k)
+	}
+	return out
+}
+
+// lastRowWith is the index of the last row containing want (styles ignored),
+// or -1.
+func lastRowWith(rows []string, want string) int {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if strings.Contains(ansi.Strip(rows[i]), want) {
+			return i
+		}
+	}
+	return -1
 }
 
 // visibleRowRange is visibleRowWindow's index arithmetic, for callers that
@@ -1174,6 +1280,9 @@ func (m Model) buildPanePanel(pane domain.PaneSnapshot, tab domain.TabSnapshot, 
 	// from VTerm.RenderANSI(), so no rune-based truncation is applied (it
 	// would corrupt escape sequences). Width is correct because the VT
 	// emulator is sized to match the pane's column count.
+	if view, ok := m.liveVTSelectionView(pane, paneWidth, height); ok {
+		return view
+	}
 	if pane.RawMode && len(pane.VTScreen) > 0 && m.paneShowsLiveApp(&pane) {
 		maxLines := height - 1 // only meta line overhead
 		if maxLines < 0 {
@@ -1283,7 +1392,11 @@ func (m Model) buildPanePanel(pane domain.PaneSnapshot, tab domain.TabSnapshot, 
 	if maxLines < 0 {
 		maxLines = 0
 	}
-	outputLines = visibleRowWindow(outputLines, maxLines, m.scrollOffset(pane.ID))
+	if pane.PaneType == domain.PaneTypeApproval {
+		outputLines = approvalRowWindow(outputLines, maxLines, m.scrollOffset(pane.ID), contentWidth)
+	} else {
+		outputLines = visibleRowWindow(outputLines, maxLines, m.scrollOffset(pane.ID))
+	}
 
 	hasSelection := m.selection.active && m.selection.paneID == pane.ID
 
@@ -1334,6 +1447,67 @@ func (m Model) buildPanePanel(pane domain.PaneSnapshot, tab domain.TabSnapshot, 
 }
 
 // applyLineSelection highlights the selected portion of a single line.
+// liveVTSelectionLines returns the plain-text rows a live interactive pane
+// draws — its meta line, then its VT screen (local, or a remote share's) — each
+// padded or cut to width cells, height rows in all. ok is false when the pane
+// does not render its VT screen, so callers fall back to buildDisplayLines.
+//
+// The row layout mirrors buildPanePanel's raw and remote branches: no blank
+// line under the meta line, unlike the buffer view. Mouse copy and the drag
+// highlight both read these rows, so what is highlighted is what is copied.
+func (m Model) liveVTSelectionLines(pane domain.PaneSnapshot, width, height int) ([]string, bool) {
+	var vt []string
+	switch {
+	case pane.RawMode && len(pane.VTScreen) > 0 && m.paneShowsLiveApp(&pane):
+		vt = pane.VTScreen
+	case pane.RemoteInteractive && len(pane.RemoteVTScreen) > 0:
+		vt = pane.RemoteVTScreen
+	default:
+		return nil, false
+	}
+	width = max(1, width)
+	fit := func(line string) string {
+		line = ansi.Truncate(ansi.Strip(line), width, "")
+		if w := ansi.StringWidth(line); w < width {
+			line += strings.Repeat(" ", width-w)
+		}
+		return line
+	}
+	lines := make([]string, 0, max(height, 1))
+	lines = append(lines, fit(paneMetaFit(pane, width)))
+	for _, l := range vt {
+		if len(lines) >= height {
+			break
+		}
+		lines = append(lines, fit(l))
+	}
+	for len(lines) < height {
+		lines = append(lines, strings.Repeat(" ", width))
+	}
+	return lines, true
+}
+
+// liveVTSelectionView renders a live interactive pane with the mouse
+// selection highlighted, or returns ok=false when no selection is on it.
+// Colour is dropped while a selection is shown (as in scrollback mode): the
+// highlight is drawn over the same plain rows the copy is taken from.
+func (m Model) liveVTSelectionView(pane domain.PaneSnapshot, paneWidth, height int) (string, bool) {
+	if !m.selection.active || m.selection.paneID != pane.ID {
+		return "", false
+	}
+	lines, ok := m.liveVTSelectionLines(pane, paneWidth-2, height)
+	if !ok {
+		return "", false
+	}
+	startRow, startCol, endRow, endCol := m.selection.normalized()
+	for i, line := range lines {
+		if i >= startRow && i <= endRow {
+			lines[i] = applyLineSelection(line, i, startRow, startCol, endRow, endCol)
+		}
+	}
+	return strings.Join(lines, "\n"), true
+}
+
 func applyLineSelection(line string, lineIdx, startRow, startCol, endRow, endCol int) string {
 	runes := []rune(line)
 	lineLen := len(runes)

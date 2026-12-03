@@ -29,6 +29,10 @@ type ExecFunc func(path string, argv []string, env []string) error
 func Main(args, environ []string, stdout, stderr io.Writer, execFn ExecFunc) int {
 	kind := Claude
 	explain := false
+	managedFile, managedSum := "", ""
+	var secretNames []string
+	secretDir := ""
+	openCodeHandoff := ""
 	var sbx sandboxRequest
 	for len(args) > 0 {
 		a := args[0]
@@ -43,6 +47,28 @@ func Main(args, environ []string, stdout, stderr io.Writer, execFn ExecFunc) int
 				sbx.Workspace = args[1]
 			}
 			args = args[2:]
+		case a == "--managed-env" && len(args) > 1:
+			// SC-E8: the workspace policy's managed env, written by the daemon.
+			managedFile = args[1]
+			args = args[2:]
+		case a == "--secret-env" && len(args) > 1:
+			// E1-CX: an allow-listed key from the pane's one-shot file.
+			secretNames = append(secretNames, args[1])
+			args = args[2:]
+		case a == "--secret-dir" && len(args) > 1:
+			secretDir = args[1]
+			args = args[2:]
+		case a == "--opencode-server" && len(args) > 1:
+			// N3-CX: start opencode's private server here, in the pane's env,
+			// and hand its address to the daemon through this file.
+			openCodeHandoff = args[1]
+			args = args[2:]
+		case a == "--managed-env-sha256" && len(args) > 1:
+			managedSum = args[1]
+			args = args[2:]
+		case a == "--bus-data-dir" && len(args) > 1:
+			sbx.BusDataDirs = append(sbx.BusDataDirs, args[1])
+			args = args[2:]
 		case a == "--":
 			args = args[1:]
 			goto run
@@ -55,7 +81,7 @@ func Main(args, environ []string, stdout, stderr io.Writer, execFn ExecFunc) int
 		case a == "--agent" && len(args) > 1:
 			k, ok := ParseKind(args[1])
 			if !ok {
-				fmt.Fprintf(stderr, "exec-clean: unknown --agent %q (claude|codex)\n", args[1])
+				fmt.Fprintf(stderr, "exec-clean: unknown --agent %q (claude|codex|opencode|cursor|grok|kiro|antigravity|acp|pi|muse|fx)\n", args[1])
 				return 2
 			}
 			kind = k
@@ -63,7 +89,7 @@ func Main(args, environ []string, stdout, stderr io.Writer, execFn ExecFunc) int
 		case strings.HasPrefix(a, "--agent="):
 			k, ok := ParseKind(strings.TrimPrefix(a, "--agent="))
 			if !ok {
-				fmt.Fprintf(stderr, "exec-clean: unknown --agent %q (claude|codex)\n", strings.TrimPrefix(a, "--agent="))
+				fmt.Fprintf(stderr, "exec-clean: unknown --agent %q (claude|codex|opencode|cursor|grok|kiro|antigravity|acp|pi|muse|fx)\n", strings.TrimPrefix(a, "--agent="))
 				return 2
 			}
 			kind = k
@@ -74,18 +100,63 @@ func Main(args, environ []string, stdout, stderr io.Writer, execFn ExecFunc) int
 	}
 run:
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: exec-clean [--agent claude|codex] [--explain] -- <command> [args…]")
+		fmt.Fprintln(stderr, "usage: exec-clean [--agent claude|codex|opencode|cursor|grok|kiro|antigravity|acp|pi|muse|fx] [--explain] -- <command> [args…]")
 		return 2
 	}
 	env := Filter(environ, kind)
+	var fileManaged Managed
+	if managedFile != "" {
+		// Named but unreadable fails closed: the agent would otherwise run
+		// without the settings its workspace manages. Never a value in the
+		// message.
+		m, err := readManagedFile(managedFile, managedSum)
+		if err != nil {
+			fmt.Fprintln(stderr, "exec-clean: the workspace policy's managed environment could not be read (the agent was not started); run ##policy reload")
+			return 2
+		}
+		fileManaged = m
+		env = fileManaged.apply(env)
+	}
+	if len(secretNames) > 0 || secretDir != "" {
+		// Never a half-specified hand-over, never into a sandbox (its auth
+		// rules stay its own), never a value in a message.
+		if len(secretNames) == 0 || secretDir == "" {
+			fmt.Fprintln(stderr, "usage: exec-clean --secret-env <NAME> --secret-dir <dir> "+secretRefused)
+			return 2
+		}
+		if sbx.Profile != "" || sbx.RyshDir != "" || sbx.Workspace != "" || len(sbx.BusDataDirs) > 0 {
+			fmt.Fprintln(stderr, "exec-clean: --secret-env is refused with --sandbox "+secretRefused)
+			return 2
+		}
+		e, err := applySecretEnv(kind, secretNames, secretDir, env, fileManaged.denied)
+		if err != nil {
+			fmt.Fprintf(stderr, "exec-clean: secret-env: %v %s\n", err, secretRefused)
+			return 2
+		}
+		env = e
+	}
 	if explain {
+		for _, n := range secretNames {
+			fmt.Fprintln(stderr, "secret-env "+n)
+		}
 		for _, n := range Dropped(environ, kind) {
 			fmt.Fprintln(stderr, n)
 		}
+		for _, kv := range environ {
+			if name, _, _ := strings.Cut(kv, "="); fileManaged.denied(name) {
+				fmt.Fprintln(stderr, name)
+			}
+		}
 	}
-	if sbx != (sandboxRequest{}) {
+	if sbx.Profile != "" || sbx.RyshDir != "" || sbx.Workspace != "" || len(sbx.BusDataDirs) > 0 {
 		// --sandbox needs all three: a half-specified sandbox is a usage error,
 		// never a reason to run the agent without one.
+		for _, d := range sbx.BusDataDirs {
+			if !filepath.IsAbs(d) {
+				fmt.Fprintf(stderr, "exec-clean: --bus-data-dir %q must be an absolute path (the agent was not started)\n", d)
+				return 2
+			}
+		}
 		if sbx.Profile == "" || sbx.RyshDir == "" || sbx.Workspace == "" {
 			fmt.Fprintln(stderr, "usage: exec-clean [--agent claude] --sandbox <profile> --rysh-dir <dir> --workspace <dir> -- <command> [args…] (the agent was not started)")
 			return 2
@@ -101,6 +172,16 @@ run:
 	if err != nil {
 		fmt.Fprintf(stderr, "exec-clean: %v\n", err)
 		return 127
+	}
+	if openCodeHandoff != "" && kind == OpenCode {
+		// No private server is not a reason to keep opencode from starting:
+		// it then runs on its own server, and messages reach it next turn.
+		a, e, err := startOpenCodeForTUI(path, args, env, openCodeHandoff)
+		if err != nil {
+			fmt.Fprintf(stderr, "rysh: mid-turn delivery is off for this opencode (%v)\n", err)
+		} else {
+			args, env = a, e
+		}
 	}
 	if err := execFn(path, args, env); err != nil {
 		fmt.Fprintf(stderr, "exec-clean: exec %s: %v\n", args[0], err)
@@ -166,6 +247,19 @@ func Binary() string {
 	return binPath
 }
 
+// withOpenCodePassword sets OPENCODE_PASSWORD (opencode's client reads it, or
+// the legacy OPENCODE_SERVER_PASSWORD) once, dropping any inherited value.
+func withOpenCodePassword(env []string, pw string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "OPENCODE_PASSWORD=") || strings.HasPrefix(kv, "OPENCODE_SERVER_PASSWORD=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "OPENCODE_PASSWORD="+pw)
+}
+
 // SetBinaryForTest pins Binary (tests only).
 func SetBinaryForTest(p string) { binOnce.Do(func() {}); binPath = p }
 
@@ -178,14 +272,59 @@ func SetBinaryForTest(p string) { binOnce.Do(func() {}); binPath = p }
 // non-zero, `test -x BIN` is true and nothing is re-run. Only a host WITHOUT the
 // binary (a remote pane) takes the generated StaticPrefix fallback. No value can
 // appear in the line: it carries names and the command only.
-func TypedLine(kind Kind, cmd string) string {
+func TypedLine(kind Kind, cmd string) string { return TypedLineUnless(kind, "", cmd) }
+
+// TypedLineUnless is TypedLine whose static fallback also stops when stop (a
+// shell test, "" for none) succeeds:
+//
+//	test -x BIN && BIN exec-clean … -- CMD || test -x BIN || STOP || env -u … CMD
+//
+// A line that cds first passes `test "$PWD" != DIR`: the chain runs left to
+// right, so without it a failed cd fell through to the fallback and started
+// the agent in the wrong directory on a host without rysh (security-lead
+// ledger 450). Brace-free, so fish 3.x still parses it.
+func TypedLineUnless(kind Kind, stop, cmd string) string {
+	return TypedLineUnlessWith(kind, stop, cmd)
+}
+
+// TypedLineSecret is TypedLineUnlessWith whose exec-clean branch also carries
+// `--secret-env NAME … --secret-dir DIR` (E1-CX): names and a path, never a
+// value. The static fallback never gets them: a host without rysh starts the
+// agent with no key, which fails closed.
+func TypedLineSecret(kind Kind, stop, cmd string, names []string, dir string, flags ...string) string {
+	if len(names) > 0 && dir != "" {
+		var sf []string
+		for _, n := range names {
+			sf = append(sf, "--secret-env", n)
+		}
+		flags = append(append(sf, "--secret-dir", dir), flags...)
+	}
+	return TypedLineUnlessWith(kind, stop, cmd, flags...)
+}
+
+// TypedLineUnlessWith is TypedLineUnless with extra exec-clean flags given as
+// flag/value pairs (each value quoted), e.g. --opencode-server <handoff>.
+// The static fallback has no exec-clean, so it gets none of them.
+func TypedLineUnlessWith(kind Kind, stop, cmd string, flags ...string) string {
 	bin := Binary()
 	if bin == "" {
 		return StaticPrefix() + " " + cmd
 	}
-	q := quoteAnyShell(bin)
-	return "test -x " + q + " && " + q + " exec-clean --agent " + string(kind) + " -- " + cmd +
-		" || test -x " + q + " || " + StaticPrefix() + " " + cmd
+	q := quoteAnyShell(ShellSlashes(bin))
+	managedArg := ""
+	if m := currentManaged(); m.File != "" {
+		managedArg = " --managed-env " + quoteAnyShell(ShellSlashes(m.File)) + " --managed-env-sha256 " + quoteAnyShell(m.SHA256) // SC-E8, E8-4
+	}
+	guard := ""
+	if stop != "" {
+		guard = " || " + stop
+	}
+	extra := ""
+	for i := 0; i+1 < len(flags); i += 2 {
+		extra += " " + flags[i] + " " + quoteAnyShell(flags[i+1])
+	}
+	return "test -x " + q + " && " + q + " exec-clean --agent " + string(kind) + managedArg + extra + " -- " + cmd +
+		" || test -x " + q + guard + " || " + StaticPrefix() + " " + cmd
 }
 
 // quoteAnyShell single-quotes s for sh, bash, zsh and fish alike (the same rule

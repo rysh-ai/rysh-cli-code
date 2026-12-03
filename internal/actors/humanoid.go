@@ -20,6 +20,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/memory"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
@@ -98,6 +99,25 @@ type HumanoidActor struct {
 	// autoApprove is the skill-file `auto_approve:` field. nil = absent =
 	// the default, which is TRUE. See autoApproveTools.
 	autoApprove *bool
+	// paneTail is the skill-file `pane_tail:` field (N3a); false = off.
+	paneTail bool
+	// contactsRunCommands is the skill-file `contacts_run_commands:` field
+	// (HF-1); false = the host tools are gated. See configureToolApproval.
+	contactsRunCommands bool
+	// role is the skill-file role: block (G15a); nil = not a role agent.
+	role       *msg.HumanoidRole
+	roleMemory *memory.Store
+	roleSends  map[string]*roleSend // approval DM ts -> the draft it asks about
+	// roleSelf delivers a role message to the mailbox; handoffSend sends a
+	// hand-off to the registry. Both are replaced in tests.
+	roleSelf    func(any)
+	handoffSend func(*msg.MsgHumanoidPrompt) error
+	// companyFetch reads the session's company snapshot for a role on a
+	// company workspace (G15b); nil = ask the CompanyActor over NATS.
+	companyFetch func(context.Context) (msg.CompanySnapshot, error)
+	// companySeen is the role's company seen set, read from its file once
+	// and kept in memory (G15b).
+	companySeen *roleCompanySeenSet
 
 	// Child LLMPromptExecutionActor for LLM execution.
 	llmPromptExecPID   *actor.PID
@@ -131,6 +151,11 @@ type HumanoidActor struct {
 	// its turn (N1).
 	turnPin atomic.Value
 	pinLife turnPinLife
+	// tailGrant (a tailGrant) is what the running turn's pane_tail may read
+	// (N3a, humanoid_pane_tail.go); every prompt sent clears it first.
+	tailGrant atomic.Value
+	// tailAudit is the durable pane_tail audit (security-lead ledger 242).
+	tailAudit *paneTailAuditLog
 	// listPanes stands in for the workspace snapshot in tests.
 	listPanes func() ([]paneRef, error)
 	// uiFocus tracks which email the desktop email client currently has open (or
@@ -546,6 +571,9 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		// (design 006 MP2): empty/matching provider returns the shared Setup
 		// unchanged; a differing provider yields a shallow copy whose Provider
 		// is built for that name via the existing NewAgenticProvider seam.
+		if err := h.startRole(); err != nil {
+			slog.Error("humanoid: role not started", "name", h.name, "err", err)
+		}
 		agSetup := h.setupForProvider()
 		slog.Debug("humanoid: spawning LLMPromptExecutionActor child", "name", h.name,
 			"email_governance", h.emailGovernance,
@@ -580,25 +608,28 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		}
 		ct.SessionTools = humanoidSessionTools(profile, h.contacts)
 		ct.PinnedPane = h.currentTurnPin
+		if h.paneTail { // N3a: off unless the skill file turns it on
+			h.tailAudit = newPaneTailAuditLog(h.nc, h.cfg.SessionName)
+			ct.PaneTail = h.currentTailGrant
+			ct.PaneTailAudit = h.auditPaneTail
+		}
 		hasAdapters := ct.WhatsApp != nil || ct.Email != nil || ct.Slack != nil
 		if toolsOK && hasAdapters {
 			h.drafts = channels.NewDraftStore()
+			h.watchRoleDrafts()
 			ct.Drafts = h.drafts
 		} else {
 			// No channel toolset (none configured, or the provider cannot call
 			// tools): the adapter-less owner assistant keeps rysh_command.
-			ct = agentic.HumanoidChannelTools{SessionTools: ct.SessionTools, RyshCommand: ct.SessionTools, PinnedPane: ct.PinnedPane}
+			ct = agentic.HumanoidChannelTools{SessionTools: ct.SessionTools, RyshCommand: ct.SessionTools, PinnedPane: ct.PinnedPane,
+				PaneTail: ct.PaneTail, PaneTailAudit: ct.PaneTailAudit}
 		}
+		h.applyRoleTools(&ct) // G15a: own memory + hand-off; nothing for other humanoids
 		agActor := agSetup.CreateHumanoidLLMWithChannelTools(
 			h.name, h.cfg, h.pub, h.nc,
 			h.systemPrompt, h.activeChatPaneID, ct,
 		)
-		// Humanoids run headless (driven by external channels with no human at
-		// the keyboard), so tool calls are auto-approved by default — no
-		// approval pane, no waiting. `auto_approve: false` in the skill file
-		// opts back into gating, and then every consequential tool call raises
-		// an approval routed to the owner.
-		agActor.SetAutoApproveAll(h.autoApproveTools())
+		h.configureToolApproval(agActor)
 		if !h.autoApproveTools() {
 			slog.Info("humanoid: auto_approve: false — every consequential tool call will be gated on an owner approval",
 				"name", h.name)
@@ -907,6 +938,11 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		slog.Debug("humanoid: ui email focus", "name", h.name,
 			"uid", m.UID, "listing", m.Listing, "subject", m.Subject)
 
+	case *roleDraftMsg:
+		h.handleRoleMsg(m)
+	case *msg.MsgCompanySnapshot:
+		h.handleRoleCompanySnapshot(m.Snapshot) // G15b: company events to a role
+
 	case *msg.MsgHumanoidInboundMessage:
 		slog.Debug("humanoid: received MsgHumanoidInboundMessage", "name", h.name,
 			"channel", m.ChannelType, "sender", m.SenderName,
@@ -951,6 +987,7 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 			"buffer_len", h.outboundBuffer.Len())
 		if h.pinLife.status(m.OrchestratorID, m.Phase) {
 			h.turnPin.Store("")
+			h.setTailGrant(tailGrant{})
 		}
 		// Clear stale approval state on orchestrator completion — but only for
 		// the run that finished (X5). OrchestratorID is a per-run UUID, so an
@@ -1441,6 +1478,9 @@ func (h *HumanoidActor) handleInboundMessage(m *msg.MsgHumanoidInboundMessage) {
 		return
 	}
 	h.rememberOwnerDM(m)
+	if h.handleRoleSendReply(m) {
+		return
+	}
 
 	// Assistant profile (design 008 RA5): a trust command is control input, not
 	// a prompt and not an approval decision, so it is parsed BEFORE the
@@ -2049,8 +2089,16 @@ func (h *HumanoidActor) processInbound(m *msg.MsgHumanoidInboundMessage) {
 	// Build contextual prompt for the LLMPromptExecutionActor.
 	prompt := h.buildContextualPrompt(m, conv)
 	pinPane := ""
+	var grant tailGrant
 	if pin, ok := h.panePins[convKey]; ok {
-		prompt = pinnedPrompt(pin, prompt)
+		// N3a: pane_tail only when this humanoid has it on and the owner's own
+		// DM starts the turn (checked again on every turn, not only at /use).
+		if h.paneTail && h.paneTailOwnerTurn(m) {
+			prompt = pinnedPromptWithTail(pin, prompt)
+			grant = tailGrant{pane: pin.ID, channel: m.ChannelType}
+		} else {
+			prompt = pinnedPrompt(pin, prompt)
+		}
 		pinPane = pin.ID
 	}
 	// Human-governed Slack: replace the auto-reply prompt with a draft-only
@@ -2060,6 +2108,7 @@ func (h *HumanoidActor) processInbound(m *msg.MsgHumanoidInboundMessage) {
 	slackHumanGoverned := m.ChannelType == "slack" && h.slackGovernance == "human"
 	if slackHumanGoverned {
 		prompt = h.buildInboundSlackDraftPrompt(m)
+		grant = tailGrant{} // the draft prompt does not relay the pane
 	}
 	slog.Debug("humanoid: built contextual prompt", "name", h.name,
 		"prompt_len", len(prompt),
@@ -2103,6 +2152,7 @@ func (h *HumanoidActor) processInbound(m *msg.MsgHumanoidInboundMessage) {
 	slog.Debug("humanoid: sending prompt to LLM", "name", h.name,
 		"inbox", h.llmPromptExecInbox)
 	h.pinTurn(pinPane)
+	h.setTailGrant(grant)
 	_ = h.pub.Send(h.llmPromptExecInbox, &msg.MsgAgenticPrompt{
 		Prompt: prompt,
 	})
@@ -2265,6 +2315,47 @@ func (h *HumanoidActor) isAssistantProfile() bool {
 // axis. Policy `always_gate` / `bash.deny` (design 013) still overrides this
 // in OrchestratorActor.decideApproval: auto-approval can never un-gate what
 // policy gates, so the hard stops remain hard.
+// contactHostTools are the humanoid tools that run a command, write a file or
+// otherwise act on the host as the daemon's OS user (HF-1, security-lead
+// ledger 494). A humanoid's contacts drive it with nobody at the keyboard, so
+// these are gated by default. TestEveryHumanoidToolIsGatedOrReviewed fails on
+// a new tool until it is put here or reviewed as not reaching the host.
+var contactHostTools = []string{
+	"bash", "bash_background", "bash_session", "file_write", "edit",
+	"monitor", "test_run", // run a command
+	"git_commit",                             // writes the repo, runs its hooks
+	"memory", "memory_edit", "project_notes", // writes that later prompts read
+	"clipboard", "env_read", // the owner's clipboard and the daemon's environment
+	"pane_send", "rysh_command", "rysh_build_pipeline", // drive panes, ## commands (##cmd runs bash)
+}
+
+// toolApprover is the part of the humanoid's executor that decides approval.
+type toolApprover interface {
+	SetAutoApproveAll(bool)
+	SetGatedTools([]string)
+}
+
+// configureToolApproval sets the executor's approval rules. Humanoids run
+// headless (driven by external channels with no human at the keyboard), so
+// tool calls are auto-approved by default: no approval pane, no waiting.
+// `auto_approve: false` in the skill file opts back into gating, and then
+// every consequential tool call raises an approval routed to the owner.
+//
+// The host tools are gated either way (HF-1): auto_approve was never
+// documented as letting contacts run commands. Only `contacts_run_commands:
+// true` lets them run unattended. A gated call cites
+// sharedagentic.GatedToolRule, so handleApprovalRequest holds it.
+func (h *HumanoidActor) configureToolApproval(a toolApprover) {
+	a.SetAutoApproveAll(h.autoApproveTools())
+	if h.contactsRunCommands {
+		slog.Warn("humanoid: contacts_run_commands: true, so its channel contacts run tools unattended (bash in the contact sandbox)",
+			"name", h.name)
+		a.SetGatedTools(nil)
+		return
+	}
+	a.SetGatedTools(contactHostTools)
+}
+
 func (h *HumanoidActor) autoApproveTools() bool {
 	if h.autoApprove != nil {
 		return *h.autoApprove
@@ -2587,7 +2678,7 @@ func (h *HumanoidActor) buildInboundWhatsAppPrompt(userInstruction string) strin
 // captured value so `##humanoid governance <name> ai|human` takes effect on the
 // very next tool call.
 func (h *HumanoidActor) slackHumanGoverned() bool {
-	return h.govMode("slack") == "human"
+	return h.role != nil || h.govMode("slack") == "human" // a role agent always is (G15a)
 }
 
 // emailHumanGoverned / whatsappHumanGoverned are the email and WhatsApp
@@ -2606,6 +2697,12 @@ func (h *HumanoidActor) buildSlackGovernedPrompt(userInstruction string) string 
 	lower := strings.ToLower(strings.TrimSpace(userInstruction))
 	isSendCommand := lower == "send" || lower == "yes" || lower == "confirm" ||
 		lower == "send it" || lower == "go ahead" || lower == "ok" || lower == "do it"
+	if isSendCommand && h.role != nil {
+		// A role agent's drafts are approved only by its Slack approver, in
+		// the thread of the approval DM (G15a) — never by a prompt.
+		return "The human said: " + userInstruction + ". Your Slack drafts are approved only by your Slack approver " +
+			"answering yes in the approval thread; do not call slack_send."
+	}
 	if isSendCommand {
 		// THE approval. This is the owner's confirmation, and it is what flips
 		// the draft from pending to approved — slack_send refuses anything

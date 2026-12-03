@@ -312,6 +312,9 @@ func (p *PaneActor) executeAgentPromptAs(prompt string, contentBlocks []provider
 		_ = p.pub.SendPaneRyshOutput(p.id, policy.BlockedMessage(reason))
 		return
 	}
+	if p.agentRunNoted.CompareAndSwap(false, true) {
+		noteAgentRun(p.id) // A1: once per pane
+	}
 	p.setInputMode("prompt")
 	p.status = "querying provider"
 	p.lastCommand = prompt

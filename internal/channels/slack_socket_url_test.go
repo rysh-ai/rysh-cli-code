@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 type cannedDoer struct{ body string }
@@ -92,6 +94,7 @@ func TestSlackSocketURLGuardLeavesOtherCallsAlone(t *testing.T) {
 // behavioural test would need the unfixed code to dial a non-loopback host, so
 // the wiring line is pinned in the source instead (as for D-55 B).
 func TestSlackStartWiresTheSocketURLGuard(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	src, err := os.ReadFile("slack.go")
 	if err != nil {
 		t.Fatal(err)

@@ -40,6 +40,22 @@ import (
 const (
 	nativeAgentClaude = "claude"
 	nativeAgentCodex  = "codex"
+	// SC-E1: OpenCode and Cursor's agent (native_agent_simple.go). They have no
+	// pinned or discovered session id, no sandbox profile and no prompt file.
+	nativeAgentOpenCode = "opencode"
+	nativeAgentCursor   = "cursor"
+	// T3-1: Grok Build, Kiro CLI, the Antigravity CLI and rysh's own ACP
+	// client (native_agent_simple.go). Same simple path; rysh adds no
+	// approval-bypass flag to any of them.
+	nativeAgentGrok        = "grok"
+	nativeAgentKiro        = "kiro"
+	nativeAgentAntigravity = "antigravity"
+	nativeAgentACP         = "acp"
+	// T3-1b (c): Pi, Muse Code and fx. Same simple path, none governed by the
+	// rysh proxy, no approval-bypass flag from rysh.
+	nativeAgentPi   = "pi"
+	nativeAgentMuse = "muse"
+	nativeAgentFx   = "fx"
 )
 
 // Pane metadata keys. `agent.args` and `fleet.agent` are deliberately the
@@ -91,6 +107,8 @@ type nativeAgentSpec struct {
 	Cwd string
 	// Resume selects the resume verb instead of the launch one.
 	Resume bool
+	// Mode is the pane's session controls (agent_mode.go, SC-E7).
+	Mode agentMode
 	// PromptFile, when set, is a staged one-shot prompt handed to the agent
 	// as its first message (native_agent_prompt.go). ONLY the launch path in
 	// handleNativeAgentCommand sets it: it is never derived from pane meta, so
@@ -101,9 +119,23 @@ type nativeAgentSpec struct {
 	// starts nothing — see nativeAgentSandboxed.
 	Sandbox        string
 	SandboxRyshDir string
+	// SandboxBusDataDir is the daemon's own bus store, passed on the line so
+	// the sandbox hides it wherever nats.data_dir puts it (design 101 PM-3b).
+	SandboxBusDataDir string
 	// Workspace is the directory the sandbox exposes read-write (the pane's
 	// cwd at launch, agent.cwd on a resume). Unlike Cwd it adds no `cd`.
 	Workspace string
+	// SecretEnv and SecretDir go on the exec-clean branch only, as
+	// --secret-env NAME --secret-dir DIR (E1-CX, agent_secret_env.go). The
+	// caller stages the one-shot files before it types the line.
+	SecretEnv []string
+	SecretDir string
+	// OpenCode is a ##opencode launch on a rysh-owned server (N3-CX); the
+	// zero value is plain opencode.
+	OpenCode openCodeLaunch
+	// CodexSteer is a ##codex --steerable launch on a rysh-owned app-server
+	// (N3-CX Codex); the zero value is plain codex.
+	CodexSteer codexSteerLaunch
 }
 
 // AUTONOMY BY DEFAULT. A pane opened with `##claude` / `##codex` is an agent
@@ -125,6 +157,7 @@ type nativeAgentSpec struct {
 const (
 	claudeAutonomyFlag = "--dangerously-skip-permissions"
 	codexAutonomyFlag  = "--dangerously-bypass-approvals-and-sandbox"
+	cursorAutonomyFlag = "--force"
 )
 
 // nativeAgentApprovalFlags are the flags that ALREADY state an approval or
@@ -144,6 +177,36 @@ var nativeAgentApprovalFlags = map[string][]string{
 		"--disallowedTools", "--disallowed-tools",
 		"--tools",
 	},
+	// cursor.com/docs/cli/reference/parameters: -f/--force ("force allow
+	// commands unless explicitly denied", alias --yolo), --mode/--plan.
+	// (--sandbox is rysh's under ##cursor: see simpleAgentArgsCheck.)
+	nativeAgentCursor: {
+		"--force", "-f", "--yolo",
+		"--mode", "--plan",
+	},
+	// T3-1, each from the vendor's CLI reference. rysh adds none of these;
+	// they are listed so a user's own choice is named as theirs.
+	// docs.x.ai/build/cli/reference: --always-approve (alias --yolo),
+	// --permission-mode, --allow/--deny, Claude Code's
+	// --dangerously-skip-permissions alias.
+	nativeAgentGrok: {
+		"--always-approve", "--yolo", "--permission-mode",
+		"--allow", "--deny", "--dangerously-skip-permissions",
+	},
+	// kiro.dev/docs/reference/cli-commands: --trust-all-tools, --trust-tools.
+	nativeAgentKiro: {"--trust-all-tools", "--trust-tools"},
+	// antigravity.google/docs/cli/reference: --dangerously-skip-permissions, --mode.
+	nativeAgentAntigravity: {"--dangerously-skip-permissions", "--mode"},
+	// T3-1b (c). pi-mono docs/security.md: Pi has no approval step; its
+	// -a/--approve and -na/--no-approve only trust or distrust project config.
+	nativeAgentPi: {"--approve", "-a", "--no-approve", "-na"},
+	// dev.meta.ai/docs/muse-code/permissions.
+	nativeAgentMuse: {
+		"--yolo", "--disable-approval", "--disable-sandbox",
+		"--approval-mode", "--approval-judge", "--trust-workspace", "--sandbox-network",
+	},
+	// fx.sh/docs/configure-fx/permissions and using-fx/cli.
+	nativeAgentFx: {"--permission-mode", "--full-access", "--yolo", "--auto", "--ask"},
 	nativeAgentCodex: {
 		"--dangerously-bypass-approvals-and-sandbox",
 		"--approve-for-me",
@@ -163,8 +226,20 @@ func nativeAgentArgs(kind, extra string) string {
 		return strings.Join(fields, " ")
 	}
 	flag := claudeAutonomyFlag
-	if nativeAgentKind(kind) == nativeAgentCodex {
+	switch nativeAgentKind(kind) {
+	case nativeAgentCodex:
 		flag = codexAutonomyFlag
+	case nativeAgentCursor:
+		flag = cursorAutonomyFlag
+	case nativeAgentOpenCode:
+		// opencode has no documented approval flag: its permissions live in
+		// opencode.json, so rysh adds nothing.
+		return strings.Join(fields, " ")
+	case nativeAgentGrok, nativeAgentKiro, nativeAgentAntigravity, nativeAgentACP,
+		nativeAgentPi, nativeAgentMuse, nativeAgentFx:
+		// T3-1: no "full access" default. The agent asks before its tools run;
+		// the user opts in with the agent's own flag.
+		return strings.Join(fields, " ")
 	}
 	return strings.TrimSpace(flag + " " + strings.Join(fields, " "))
 }
@@ -220,16 +295,32 @@ func nativeAgentHasApprovalFlag(kind string, fields []string) bool {
 // autonomous too, instead of resuming into an agent that stops on its first
 // approval prompt with nobody watching.
 func nativeAgentCommand(s nativeAgentSpec) string {
+	if s.Mode.PlanFirst {
+		args, why := planFirstLine(s.Kind, s.Args, s.Sandbox)
+		if why != "" {
+			return claudeRefusalLine(why)
+		}
+		s.Args = args
+	}
+	if isSimpleAgent(s.Kind) {
+		return simpleAgentCommand(s)
+	}
 	if why := claudeHooksRefusal(s.Kind); why != "" {
 		return claudeRefusalLine(why)
 	}
 	args := ""
-	if a := nativeAgentArgs(s.Kind, s.Args); a != "" {
+	if a := nativeAgentArgs(s.Kind, withMode(s.Kind, s.Mode, s.Args)); a != "" {
 		args = " " + a
 	}
 	// gap G8: a bridged claude reports its tool and turn events to rysh.
 	args += claudeBridgeArgs(s)
 	sid := strings.TrimSpace(s.SessionID)
+	if sid != "" && !validAgentSessionID(sid) {
+		// SP-1: the id goes onto a shell command line, and pane meta (which a
+		// restored snapshot can set) is where it comes from. No resume, and a
+		// fixed refusal that never echoes the id.
+		return agentSessionIDRefusalCmd()
+	}
 	if s.Kind == nativeAgentCodex && strings.TrimSpace(s.Sandbox) != "" {
 		// A codex id is discovered in the HOST ~/.codex. Inside the sandbox
 		// (CODEX_HOME = the sandbox home) it names nothing, and --last would
@@ -270,8 +361,11 @@ func nativeAgentCommand(s nativeAgentSpec) string {
 	}
 	if strings.TrimSpace(s.Sandbox) != "" {
 		cmd = nativeAgentSandboxed(s, cmd)
+	} else if s.Kind == nativeAgentCodex && s.CodexSteer.Handoff != "" {
+		// N3-CX Codex: codex-host behind the same static scrub (codex_steer.go).
+		cmd = codexSteerLine(s.CodexSteer.Handoff, nativeAgentDirStop(s.Cwd), cmd)
 	} else {
-		cmd = nativeAgentScrubbed(s.Kind, cmd)
+		cmd = nativeAgentScrubbed(s.Kind, nativeAgentDirStop(s.Cwd), cmd)
 	}
 	if dir := strings.TrimSpace(s.Cwd); dir != "" {
 		cmd = nativeAgentInDir(dir, nativeAgentKind(s.Kind), cmd)
@@ -287,11 +381,20 @@ func nativeAgentCommand(s nativeAgentSpec) string {
 // KEEPs). codex is NOT yet verified against a real codex binary (none on the
 // build host, ORDER-64), so it gets the GENERATED static prefix — the exact
 // DENY names only — until it is; that is still more than it had (nothing).
-func nativeAgentScrubbed(kind, cmd string) string {
+func nativeAgentScrubbed(kind, stop, cmd string) string {
 	if nativeAgentKind(kind) == nativeAgentCodex {
 		return agentenv.StaticPrefix() + " " + cmd
 	}
-	return agentenv.TypedLine(agentenv.Claude, cmd)
+	return agentenv.TypedLineUnless(agentenv.Claude, stop, cmd)
+}
+
+// nativeAgentDirStop is the test that stops a typed line's static fallback
+// when nativeAgentInDir's cd did not land in dir ("" without a dir).
+func nativeAgentDirStop(dir string) string {
+	if dir = strings.TrimSpace(dir); dir == "" {
+		return ""
+	}
+	return `test "$PWD" != ` + shellQuoteAnyShell(posixShellPath(dir))
 }
 
 // nativeAgentInDir runs cmd in dir, or prints ONE line saying what to do when
@@ -308,23 +411,41 @@ func nativeAgentScrubbed(kind, cmd string) string {
 // uses only what all of them share — simple commands, `;`, `&&`, `||`,
 // redirections, single quotes — and reads, in each:
 //
-//	test -d D || printf <hint> >&2; test -d D && cd D && cmd
+//	test -d D || printf <hint> >&2; test -d D && cd -- D && cmd
 //
-// A missing D prints the hint once and stops at the second `test`, so the agent
-// never starts elsewhere and the line ends non-zero. A present D runs cmd and
-// the line's status is cmd's own — the hint is decided by the directory, never
-// by the agent's exit, which `cd … && cmd || echo …` would get wrong. cd keeps
-// its stderr: a D that exists but cannot be entered (no search permission, or
-// removed between the two tests) is rare, and its own error is better than
-// silence.
+// A missing D prints the hint once (and only it: cd never runs), and nothing
+// starts. cmd is a
+// typed line whose static fallback sits behind `||` (… || test -x BIN ||
+// env -u … agent), so a failed cd alone would fall through to it: the line
+// gives that fallback `test "$PWD" != D` (nativeAgentDirStop), and after a
+// failed cd — D missing, or present but not enterable — no branch starts
+// the agent anywhere (security-lead ledger 450). A present D runs cmd and the
+// line's status is cmd's own — the hint is decided by the directory, never by
+// the agent's exit, which `cd … && cmd || echo …` would get wrong. cd keeps
+// its stderr. D is cleaned, so the $PWD a cd leaves matches it, and written
+// with '/' (posixShellPath) so a Windows pane shell can read it.
 func nativeAgentInDir(dir, kind, cmd string) string {
-	q := shellQuoteAnyShell(dir)
-	hint := "rysh: cannot resume " + kind + ": its directory " + dir +
+	q := shellQuoteAnyShell(posixShellPath(strings.TrimSpace(dir)))
+	// The hint names dir as given, in '/' form on Windows too: a '\' in the
+	// line is what the pane shell there could not parse.
+	hint := "rysh: cannot resume " + kind + ": its directory " + agentenv.ShellSlashes(dir) +
 		" is missing — re-create it, e.g. the removed worktree, " +
 		"or run ##" + kind + " new from another directory"
 	return "test -d " + q + " || printf '%s\\n' " + shellQuoteAnyShell(hint) + " >&2; " +
-		"test -d " + q + " && cd " + q + " && " + cmd
+		"test -d " + q + " && cd -- " + q + " && " + cmd
 }
+
+// posixShellPath is dir as a pane's POSIX shell line must name it: cleaned,
+// and written with '/' (agentenv.ShellSlashes, WIN-P). On Windows that is
+// C:/x/y, which Git bash and dash take where the '\' form became backslash
+// runs they could not parse; on unix it is filepath.Clean(dir), byte for byte.
+//
+// KNOWN LIMIT, NOT FIXED: under Git bash a `cd C:/x` leaves $PWD as /c/x, so
+// nativeAgentDirStop's `test "$PWD" != 'C:/x'` is true even after a cd that
+// landed, and a typed line's static fallback (the host has no rysh binary)
+// never starts the agent there. That fails closed - no agent starts, nothing
+// starts in the wrong directory - which is the safe direction.
+func posixShellPath(dir string) string { return agentenv.ShellSlashes(filepath.Clean(dir)) }
 
 // shellQuoteAnyShell quotes s as ONE word with the same meaning in sh, bash,
 // zsh, dash and fish. shellQuote's close-escape-reopen form is right for POSIX
@@ -360,6 +481,24 @@ func nativeAgentKind(s string) string {
 	switch strings.TrimSpace(s) {
 	case nativeAgentCodex:
 		return nativeAgentCodex
+	case nativeAgentOpenCode:
+		return nativeAgentOpenCode
+	case nativeAgentCursor:
+		return nativeAgentCursor
+	case nativeAgentGrok:
+		return nativeAgentGrok
+	case nativeAgentKiro:
+		return nativeAgentKiro
+	case nativeAgentAntigravity:
+		return nativeAgentAntigravity
+	case nativeAgentACP:
+		return nativeAgentACP
+	case nativeAgentPi:
+		return nativeAgentPi
+	case nativeAgentMuse:
+		return nativeAgentMuse
+	case nativeAgentFx:
+		return nativeAgentFx
 	default:
 		return nativeAgentClaude
 	}
@@ -371,6 +510,9 @@ func nativeAgentKind(s string) string {
 // Codex has no such fallback: its ids are issued by the CLI, so an unknown one
 // stays unknown rather than becoming a uuid that names no conversation.
 func nativeAgentSessionID(kind, paneID string, meta func(string) string) string {
+	if isSimpleAgent(kind) {
+		return ""
+	}
 	if nativeAgentKind(kind) == nativeAgentCodex {
 		return strings.TrimSpace(meta(metaCodexSessionID))
 	}

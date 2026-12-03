@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // This file backs the secret-reference handling used by `rysh onboard` and
@@ -127,6 +129,11 @@ func readSecretFile(path string) (string, bool) {
 // so a reader never sees a half-written value and a symlink planted at the
 // path is replaced, not followed. Returns the written path, absolute.
 func WriteSecret(ryshDir, scope, name, value string) (string, error) {
+	// This may create .rysh: a brand-new workspace stays rysh's own (WT-3),
+	// and a trusted one stays trusted - judged with ITS config file, or the
+	// re-recorded trust would leave the config out and the next load would
+	// read "changed" (ledger 368).
+	defer KeepTrustAcrossOwnWrite(ryshDir, configBesideRyshDir(ryshDir))()
 	if !secretNameOK(name) {
 		return "", fmt.Errorf("invalid secret name %q (use letters, digits and underscore; must not start with a digit)", name)
 	}
@@ -146,7 +153,7 @@ func WriteSecret(ryshDir, scope, name, value string) (string, error) {
 			return "", err
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 		return "", fmt.Errorf("create %s: %w", dir, err)
 	}
 	// MkdirAll leaves an existing directory's mode alone: tighten both levels.
@@ -154,7 +161,7 @@ func WriteSecret(ryshDir, scope, name, value string) (string, error) {
 		if err := checkSecretsDir(d, false); err != nil {
 			return "", err
 		}
-		if err := os.Chmod(d, 0o700); err != nil {
+		if err := privfile.TightenDir(d); err != nil {
 			return "", fmt.Errorf("restrict %s: %w", d, err)
 		}
 	}
@@ -165,21 +172,9 @@ func WriteSecret(ryshDir, scope, name, value string) (string, error) {
 		_ = os.WriteFile(gi, []byte("# rysh secrets — never commit these\n*\n!.gitignore\n"), 0o600)
 	}
 	path := filepath.Join(dir, name)
-	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*") // created 0600
-	if err != nil {
+	// Owner-only temp file + rename (0600 on Unix, owner-only DACL on Windows).
+	if err := privfile.WriteFile(path, []byte(value)); err != nil {
 		return "", fmt.Errorf("write secret file: %w", err)
-	}
-	_, werr := tmp.Write([]byte(value))
-	cerr := tmp.Close()
-	if werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = os.Rename(tmp.Name(), path)
-	}
-	if werr != nil {
-		_ = os.Remove(tmp.Name())
-		return "", fmt.Errorf("write secret file: %w", werr)
 	}
 	return path, nil
 }

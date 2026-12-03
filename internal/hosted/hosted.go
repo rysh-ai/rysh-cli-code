@@ -28,10 +28,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // SSHUser is the unprivileged account inside every runner container.
@@ -86,7 +92,12 @@ func (c Conn) Validate() error {
 	if c.WorkspaceID == "" {
 		return errors.New("no workspace id (set upstream.workspace_id in rysh.config.yaml)")
 	}
-	u, err := url.Parse(c.URL)
+	return validateServerURL(c.URL)
+}
+
+// validateServerURL accepts https, or http to loopback only.
+func validateServerURL(raw string) error {
+	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return errors.New("no server url (set upstream.url in rysh.config.yaml)")
 	}
@@ -120,13 +131,149 @@ type StartOptions struct {
 type Client struct {
 	Conn
 	HTTP *http.Client
+	// Retry waits out a full sandbox host (503 + Retry-After); the zero value is the default.
+	Retry Retry503
+}
+
+// Retry503 is how a call waits out rysh-server's "no host has room" answer (BG go-live S4):
+// 503 with Retry-After in seconds, sent before anything was started. Each wait is what the
+// server asks, at least 1 s and at most MaxWait; after Max retries the 503 is the answer. A 503
+// without Retry-After (or with an HTTP date) is not retried.
+type Retry503 struct {
+	Max     int                                        // retries after the first try; 0 = 3, < 0 = none
+	MaxWait time.Duration                              // cap on one wait; 0 = 60 s
+	Sleep   func(context.Context, time.Duration) error // nil = a timer that ends with ctx
+	Notify  func(attempt, max int, wait time.Duration) // called before each wait
+}
+
+func (r Retry503) limit() int {
+	switch {
+	case r.Max < 0:
+		return 0
+	case r.Max == 0:
+		return 3
+	}
+	return r.Max
+}
+
+func (r Retry503) capWait(d time.Duration) time.Duration {
+	limit := r.MaxWait
+	if limit <= 0 {
+		limit = 60 * time.Second
+	}
+	return min(max(d, time.Second), limit)
+}
+
+func (r Retry503) sleep(ctx context.Context, d time.Duration) error {
+	if r.Sleep != nil {
+		return r.Sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// retryAfterSeconds reads a Retry-After in delta-seconds; an HTTP date or junk is not one.
+func retryAfterSeconds(h string) (time.Duration, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(h))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+// send does one call, building a fresh request for each try, and waits out a full host.
+func (c *Client) send(ctx context.Context, newReq func() (*http.Request, error)) (*http.Response, error) {
+	limit := c.Retry.limit()
+	for attempt := 1; ; attempt++ {
+		req, err := newReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpFor(ctx).Do(req)
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable || attempt > limit {
+			return resp, err
+		}
+		ra, ok := retryAfterSeconds(resp.Header.Get("Retry-After"))
+		if !ok {
+			return resp, nil
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		resp.Body.Close()
+		wait := c.Retry.capWait(ra)
+		if c.Retry.Notify != nil {
+			c.Retry.Notify(attempt, limit, wait)
+		}
+		if err := c.Retry.sleep(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 90 * time.Second}
+	return &http.Client{Timeout: defaultCallTimeout}
+}
+
+// defaultCallTimeout bounds one call; a call that needs longer says so in its
+// context (withCallTimeout).
+const defaultCallTimeout = 90 * time.Second
+
+type callTimeoutKey struct{}
+
+// withCallTimeout gives the calls made with ctx their own bound (a sandbox
+// create waits for the server's whole boot bound).
+func withCallTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, callTimeoutKey{}, d)
+}
+
+// httpFor is the client for a call made with ctx.
+func (c *Client) httpFor(ctx context.Context) *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	if d, ok := ctx.Value(callTimeoutKey{}).(time.Duration); ok && d > 0 {
+		return &http.Client{Timeout: d}
+	}
+	return c.http()
+}
+
+// reachError is a call that never got an answer; Timeout tells a client
+// timeout apart (its message is already scrubbed).
+type reachError struct {
+	msg     string
+	timeout bool
+	dropped bool // the connection closed with no answer (a restarted backend)
+}
+
+// droppedMidRequest is a connection the server closed before it answered.
+func droppedMidRequest(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	s := err.Error()
+	return strings.HasSuffix(s, ": EOF") || strings.Contains(s, "connection reset by peer")
+}
+
+// isDropped is a call whose connection closed with no answer.
+func isDropped(err error) bool {
+	var re *reachError
+	return errors.As(err, &re) && re.dropped
+}
+
+func (e *reachError) Error() string { return e.msg }
+
+// isTimeout is a call that timed out on the client side.
+func isTimeout(err error) bool {
+	var re *reachError
+	return errors.As(err, &re) && re.timeout
 }
 
 // APIError is a failed call, with a message that is safe to show.
@@ -136,6 +283,34 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Msg }
+
+// refused answers a non-2xx reply: a design-098 402 as its one line
+// (limits.RefusalLine, built from the body's fields, never its text), else
+// friendly's sentence for the status.
+func (c *Client) refused(status int, raw []byte, secrets []string) *APIError {
+	if status == http.StatusPaymentRequired {
+		if line, ok := limits.RefusalLine(c.URL, raw); ok {
+			return &APIError{status, scrub(line, append(secrets, c.APIKey))}
+		}
+	}
+	var e struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.Unmarshal(raw, &e)
+	// boat-api: a sandbox's first-boot install of the agent, and an agent that
+	// exits at start, by their code.
+	switch {
+	case status == http.StatusServiceUnavailable && e.Code == "agent_installing":
+		return &APIError{status, "the agent is still being installed in the sandbox (its first-boot install did not finish in time)"}
+	case status == http.StatusConflict && e.Code == "agent_install_failed":
+		return &APIError{status, "the agent could not be installed in the sandbox (its first-boot install failed)"}
+	case status == http.StatusBadGateway && e.Code == "agent_exited":
+		// boat-api AX-1: the agent exited at once or did not come up in 30 s.
+		return &APIError{status, "the agent exited in the sandbox right after it started (it could not reach its service, or failed at start); nothing was handed over"}
+	}
+	return friendly(status, scrub(e.Error, append(secrets, c.APIKey)))
+}
 
 func friendly(status int, serverMsg string) *APIError {
 	switch status {
@@ -147,6 +322,13 @@ func friendly(status int, serverMsg string) *APIError {
 		return &APIError{status, "the hosted runner is not enabled for this workspace (or that run does not exist)"}
 	case http.StatusTooManyRequests:
 		return &APIError{status, "run quota reached; stop a run first (##hosted list, ##hosted stop <id>)"}
+	case http.StatusServiceUnavailable:
+		// rysh-server's "no host has room" answer (BG go-live S4): its own sentence, so the
+		// wording has one source. Any other 503 stays generic.
+		if strings.Contains(serverMsg, "limited preview") {
+			return &APIError{status, clip(serverMsg, 200)}
+		}
+
 	case http.StatusBadRequest:
 		// The server's 400 text names the field that is wrong; it never holds a
 		// key. Drop it anyway if it echoes anything we sent.
@@ -155,55 +337,78 @@ func friendly(status int, serverMsg string) *APIError {
 	return &APIError{status, fmt.Sprintf("could not complete the request (HTTP %d)", status)}
 }
 
+// clip makes server text safe to print: every control character (C0, DEL, C1)
+// becomes a space, and the result is at most n bytes, cut on a rune boundary.
 func clip(s string, n int) string {
 	s = strings.Map(func(r rune) rune {
-		if r < 0x20 {
+		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, s)
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, extra http.Header, out any, secrets ...string) error {
+	if err := localonly.Check("sandboxes"); err != nil {
+		return err
+	}
 	if err := c.Conn.Validate(); err != nil {
 		return err
 	}
-	var rdr io.Reader
+	var b []byte
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if b, err = json.Marshal(body); err != nil {
 			return err
 		}
-		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.URL, "/")+path, rdr)
+	newReq := func() (*http.Request, error) {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.URL, "/")+path, rdr)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.APIKey) // the workspace routes read a rysh_ key from Authorization, not X-API-Key
+		req.Header.Set("Accept", "application/json")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range extra {
+			req.Header[k] = v
+		}
+		return req, nil
+	}
+	resp, err := c.send(ctx, newReq)
+	if err != nil && droppedMidRequest(err) && (method == http.MethodGet || method == http.MethodDelete) && ctx.Err() == nil {
+		// P3b: the backend restarted mid-request. A read or a delete is safe
+		// to send again, once.
+		resp, err = c.send(ctx, newReq)
+	}
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey) // the workspace routes read a rysh_ key from Authorization, not X-API-Key
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range extra {
-		req.Header[k] = v
-	}
-	resp, err := c.http().Do(req)
-	if err != nil {
-		return fmt.Errorf("could not reach the server: %s", scrub(err.Error(), append(secrets, c.APIKey)))
+		var ne net.Error
+		timeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+		msg := "could not reach the server: " + scrub(err.Error(), append(secrets, c.APIKey))
+		dropped := droppedMidRequest(err)
+		if dropped && method != http.MethodGet && method != http.MethodDelete {
+			// Never sent again: a second exec can run a command twice.
+			msg = "the server restarted mid-request; the command may or may not have run (" + msg + ")"
+		}
+		return &reachError{msg: msg, timeout: timeout, dropped: dropped}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		var e struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &e)
-		return friendly(resp.StatusCode, scrub(e.Error, append(secrets, c.APIKey)))
+		return c.refused(resp.StatusCode, raw, secrets)
 	}
 	if out == nil {
 		return nil

@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
@@ -244,6 +245,9 @@ func (f *Follower) tail(ctx context.Context) {
 	url := f.upstream.URL
 	if url == "" {
 		url = f.client.BaseURL
+	}
+	if localonly.Check("company") != nil {
+		return
 	}
 	if url == "" || f.workspaceID == "" {
 		return

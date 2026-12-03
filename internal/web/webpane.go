@@ -11,7 +11,7 @@
 //
 //	client → server: webpane_open {pane_id,url,profile} · webpane_navigate
 //	                 {pane_id,url} · webpane_back/forward/reload/close {pane_id}
-//	server → client: webpane_frame {pane_id,url,title,screenshot}   (~1 fps)
+//	server → client: webpane_frame {pane_id,url,title,screenshot,…} (while watched)
 //	                 webpane_error {pane_id,error}                  (fail visible)
 //
 // Availability is advertised in /api/env capabilities.web_pane (needs a
@@ -19,10 +19,14 @@
 // false, the renderer keeps its explicit "requires the desktop app" note —
 // the capability degrades visibly, never silently.
 //
-// Profiles: each rysh web profile maps to its own persistent user-data-dir
-// under <workspace>/.rysh/browser-instances/webpane/<profile> — deliberately
-// NOT the interactive-login profile dir (Chromium locks user-data-dirs, and a
-// headed login browser may hold that lock).
+// Frames (design 120 S1): while a pane is watched they come from the
+// browser's screencast (a frame when the page changes); a browser that cannot
+// cast gets a screenshot about once a second. Nothing is pushed unwatched.
+//
+// Profiles: the pane's browser is shared with the agent's headless executor
+// (internal/browserpane), so both use browserinstance.PaneBrowserDir —
+// <profile>/headless, NOT the interactive-login profile dir (Chromium locks
+// user-data-dirs, and a headed login browser may hold that lock).
 package web
 
 import (
@@ -30,11 +34,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/browserinstance"
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/cdp"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 )
@@ -49,8 +53,11 @@ type webPaneSession struct {
 	profile string
 
 	mu      sync.Mutex
-	browser *cdp.Browser
+	browser browserpane.Browser
 	cancel  context.CancelFunc
+	// lease is this session's share of the pane's one browser (design 120
+	// S1): the agent's headless executor may hold the same browser.
+	lease *browserpane.Lease
 
 	// dispatcher is the sink for forwarded input (webpane_input.go). It is
 	// the browser in production; tests inject a recorder.
@@ -58,7 +65,27 @@ type webPaneSession struct {
 	// srcW/srcH are the SOURCE (CSS-pixel) dimensions of the last frame
 	// published for this pane — the space input coordinates map into.
 	srcW, srcH float64
+
+	// Screencast while watched (design 120 S1). castStop stops the running
+	// cast; castFailed keeps the screenshot loop after a cast failed to start;
+	// castImg is the latest cast frame, castReady tells the frame loop one
+	// arrived (the cast callback runs on the cdp read loop and must not block).
+	// url/title are the last probed page, sent with cast frames.
+	castStop   func()
+	castFailed bool
+	castImg    string
+	castW      float64
+	castH      float64
+	castReady  chan struct{}
+	url, title string
 }
+
+// webPaneCaster is a pane browser that can screencast (*cdp.Browser).
+type webPaneCaster interface {
+	StartScreencast(onFrame func(jpegB64 string, cssW, cssH float64)) (func(), error)
+}
+
+var _ webPaneCaster = (*cdp.Browser)(nil)
 
 // dispatch returns the session's input sink, or nil if it has no live browser.
 func (w *webPaneSession) dispatch() webPaneDispatcher {
@@ -82,17 +109,34 @@ func (s *Server) webPaneAvailable() bool {
 
 // webPaneProfileDir is the persistent Chromium user-data-dir for a web-mode
 // pane profile.
+// webPaneProfileDir is the pane browser's profile: the same directory the
+// headless agent executor uses, because both drive ONE browser per pane
+// (design 120 S1) and the agent's logins live there.
 func webPaneProfileDir(workDir, profile string) string {
-	if profile == "" {
-		profile = "default"
+	return browserinstance.PaneBrowserDir(workDir, profile)
+}
+
+// browsers is the pane browser registry shared with the agent executor.
+func (s *Server) browsers() *browserpane.Registry {
+	if s.browserReg != nil {
+		return s.browserReg
 	}
-	return filepath.Join(browserinstance.RootDir(workDir), "webpane", browserinstance.SanitizeProfile(profile))
+	return browserpane.Default
+}
+
+// webPaneHolder names a ws client for the pane control lock and the watcher
+// list. Until devices exist (design 119 S1) it is the connection id.
+func webPaneHolder(c *wsClient) string {
+	if c == nil || c.sizeClientID == "" {
+		return "web"
+	}
+	return c.sizeClientID
 }
 
 // handleWebPaneCommand dispatches the webpane_* ws commands. All work that
 // can block (launching Chromium, navigation, screenshots) runs off the
 // readPump goroutine; results and errors are pushed as frames/error events.
-func (s *Server) handleWebPaneCommand(action string, data json.RawMessage) {
+func (s *Server) handleWebPaneCommand(c *wsClient, action string, data json.RawMessage) {
 	var cmd struct {
 		PaneID  string `json:"pane_id"`
 		URL     string `json:"url"`
@@ -102,38 +146,171 @@ func (s *Server) handleWebPaneCommand(action string, data json.RawMessage) {
 		return
 	}
 
+	holder := webPaneHolder(c)
 	switch action {
 	case "webpane_open":
+		s.webPaneWatch(c, cmd.PaneID)
 		go s.webPaneOpen(cmd.PaneID, cmd.URL, cmd.Profile)
 	case "webpane_close":
-		s.webPaneClose(cmd.PaneID)
+		s.webPaneUnwatch(c, cmd.PaneID)
+		s.webPaneCloseIfUnwatched(cmd.PaneID)
+	case "webpane_take_control":
+		if err := s.browsers().TakeControl(cmd.PaneID, holder); err != nil {
+			s.pushWebPaneError(cmd.PaneID, err.Error())
+			return
+		}
+		s.webPaneNoteControl(c, cmd.PaneID)
+		s.sendWebPaneControl(c, cmd.PaneID)
+		go s.webPanePushFrameFor(cmd.PaneID)
+	case "webpane_release":
+		s.browsers().ReleaseControl(cmd.PaneID, holder)
+		s.sendWebPaneControl(c, cmd.PaneID)
+		go s.webPanePushFrameFor(cmd.PaneID)
 	case "webpane_navigate":
-		go s.webPaneDo(cmd.PaneID, "navigate", cmd.URL)
+		go s.webPaneDo(holder, cmd.PaneID, "navigate", cmd.URL)
 	case "webpane_back":
-		go s.webPaneDo(cmd.PaneID, "back", "")
+		go s.webPaneDo(holder, cmd.PaneID, "back", "")
 	case "webpane_forward":
-		go s.webPaneDo(cmd.PaneID, "forward", "")
+		go s.webPaneDo(holder, cmd.PaneID, "forward", "")
 	case "webpane_reload":
-		go s.webPaneDo(cmd.PaneID, "reload", "")
+		go s.webPaneDo(holder, cmd.PaneID, "reload", "")
 	case "webpane_input":
 		var in webPaneInputCmd
 		if json.Unmarshal(data, &in) != nil {
 			s.pushWebPaneError(cmd.PaneID, "malformed webpane_input command")
 			return
 		}
-		go s.webPaneInput(in)
+		go s.webPaneInput(holder, in)
+	}
+}
+
+// webPaneWatch records c as watching paneID (B-7) until it closes the pane or
+// disconnects. Runs on c's read goroutine, like every touch of c's maps.
+func (s *Server) webPaneWatch(c *wsClient, paneID string) {
+	if c == nil {
+		return
+	}
+	if c.watchedPanes == nil {
+		c.watchedPanes = map[string]func(){}
+	}
+	if _, ok := c.watchedPanes[paneID]; ok {
+		return // a remount re-sends webpane_open
+	}
+	c.watchedPanes[paneID] = s.browsers().Watch(paneID, webPaneHolder(c))
+}
+
+func (s *Server) webPaneUnwatch(c *wsClient, paneID string) {
+	if c == nil {
+		return
+	}
+	if un := c.watchedPanes[paneID]; un != nil {
+		un()
+		delete(c.watchedPanes, paneID)
+	}
+}
+
+// webPaneNoteControl remembers that c took paneID's control lock, so its
+// disconnect hands control back to the agent.
+// sendWebPaneControl answers take_control / release to that connection only:
+// frames name the controller by holder id, which a client cannot know is its
+// own, so this is how the client learns it holds the lock (B-7).
+func (s *Server) sendWebPaneControl(c *wsClient, paneID string) {
+	if c == nil {
+		return
+	}
+	ctl := s.browsers().Controller(paneID)
+	data, err := json.Marshal(map[string]interface{}{
+		"type": "webpane_control",
+		"data": map[string]interface{}{
+			"pane_id":    paneID,
+			"controller": ctl,                             // as on webpane_frame
+			"yours":      ctl == "user:"+webPaneHolder(c), // this connection holds the lock
+		},
+	})
+	if err != nil {
+		return
+	}
+	c.trySend(data)
+}
+
+func (s *Server) webPaneNoteControl(c *wsClient, paneID string) {
+	if c == nil {
+		return
+	}
+	if c.controlPanes == nil {
+		c.controlPanes = map[string]bool{}
+	}
+	c.controlPanes[paneID] = true
+}
+
+// releaseWebPanes drops a closing connection's watches and control locks.
+func (s *Server) releaseWebPanes(c *wsClient) {
+	if c == nil {
+		return
+	}
+	holder := webPaneHolder(c)
+	for paneID, un := range c.watchedPanes {
+		un()
+		s.browsers().ReleaseControl(paneID, holder)
+	}
+	for paneID := range c.controlPanes {
+		s.browsers().ReleaseControl(paneID, holder)
+	}
+	c.watchedPanes, c.controlPanes = nil, nil
+}
+
+// webPaneCloseIfUnwatched closes the web pane's session once no viewer is
+// left; the browser itself stays open while the agent's executor holds it.
+func (s *Server) webPaneCloseIfUnwatched(paneID string) {
+	if len(s.browsers().Watchers(paneID)) == 0 {
+		s.webPaneClose(paneID)
+	}
+}
+
+func (s *Server) webPanePushFrameFor(paneID string) {
+	s.webPaneMu.Lock()
+	sess := s.webPanes[paneID]
+	s.webPaneMu.Unlock()
+	if sess != nil {
+		s.pushWebPaneFrame(sess)
+	}
+}
+
+// paneBrowserLaunch is the pane browser's launch: behind the pane's egress
+// proxy, or not at all (design 120 S3b).
+func paneBrowserLaunch(ctx context.Context, paneID string, start func(context.Context, cdp.LaunchOptions) (*cdp.Browser, error)) func(dir, url string) (browserpane.Browser, error) {
+	return func(dir, url string) (browserpane.Browser, error) {
+		return browserpane.LaunchPaneBrowser(paneID, func(proxyPort int, onDevToolsPort func(int)) (browserpane.Browser, error) {
+			launchCtx, launchDone := context.WithTimeout(ctx, 45*time.Second)
+			defer launchDone()
+			b, err := start(launchCtx, cdp.LaunchOptions{UserDataDir: dir, Headless: true, URL: url, ProxyPort: proxyPort, OnDevToolsPort: onDevToolsPort})
+			if err != nil {
+				return nil, err
+			}
+			return b, nil
+		})
 	}
 }
 
 // webPaneOpen creates (or reuses) the server-side browser for a pane and
 // starts its frame loop. Idempotent per pane+profile: reopening with the same
 // profile keeps the live page (mirrors the Electron manager's reattach).
+//
+// The pane's browser is shared with the agent's executor (design 120 S1):
+// opening a pane whose browser already runs attaches to it and only watches —
+// url is used only when this open launches the browser, so a remount never
+// navigates away from what the agent is doing.
 func (s *Server) webPaneOpen(paneID, url, profile string) {
 	wsPath, _ := s.workspaceInfo()
-	if wsPath == "" || cdp.FindChromium() == "" {
+	launch := s.webPaneLaunch
+	if launch == nil && cdp.FindChromium() == "" {
+		wsPath = ""
+	}
+	if wsPath == "" {
 		s.pushWebPaneError(paneID, "server-side web panes unavailable: this rysh server has no workspace/Chromium — use the desktop app for embedded pages")
 		return
 	}
+	profile = browserinstance.SanitizeProfile(profile)
 
 	s.webPaneMu.Lock()
 	if s.webPanes == nil {
@@ -141,9 +318,7 @@ func (s *Server) webPaneOpen(paneID, url, profile string) {
 	}
 	if sess, ok := s.webPanes[paneID]; ok && sess.profile == profile {
 		s.webPaneMu.Unlock()
-		if url != "" {
-			s.webPaneDo(paneID, "navigate", url)
-		}
+		s.pushWebPaneFrame(sess)
 		return
 	} else if ok {
 		// Profile changed: tear down and relaunch against the new partition.
@@ -157,13 +332,12 @@ func (s *Server) webPaneOpen(paneID, url, profile string) {
 	s.webPaneMu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	launchCtx, launchDone := context.WithTimeout(ctx, 45*time.Second)
-	b, err := cdp.Launch(launchCtx, cdp.LaunchOptions{
-		UserDataDir: webPaneProfileDir(wsPath, profile),
-		Headless:    true,
-		URL:         url,
+	if launch == nil {
+		launch = paneBrowserLaunch(ctx, paneID, cdp.Launch)
+	}
+	lease, err := s.browsers().Acquire(paneID, profile, func() (browserpane.Browser, error) {
+		return launch(webPaneProfileDir(wsPath, profile), url)
 	})
-	launchDone()
 	if err != nil {
 		cancel()
 		s.webPaneMu.Lock()
@@ -175,10 +349,12 @@ func (s *Server) webPaneOpen(paneID, url, profile string) {
 		return
 	}
 
+	b := lease.Browser()
 	sess.mu.Lock()
 	sess.browser = b
 	sess.dispatcher = b
 	sess.cancel = cancel
+	sess.lease = lease
 	sess.mu.Unlock()
 
 	s.pushWebPaneFrame(sess)
@@ -187,7 +363,7 @@ func (s *Server) webPaneOpen(paneID, url, profile string) {
 
 // webPaneDo runs a navigation action on a pane's browser and pushes a fresh
 // frame (or a visible error).
-func (s *Server) webPaneDo(paneID, action, url string) {
+func (s *Server) webPaneDo(holder, paneID, action, url string) {
 	s.webPaneMu.Lock()
 	sess := s.webPanes[paneID]
 	s.webPaneMu.Unlock()
@@ -199,6 +375,10 @@ func (s *Server) webPaneDo(paneID, action, url string) {
 	b := sess.browser
 	sess.mu.Unlock()
 	if b == nil {
+		return
+	}
+	if err := s.browsers().UserInput(paneID, holder); err != nil {
+		s.pushWebPaneError(paneID, err.Error())
 		return
 	}
 	var params json.RawMessage
@@ -239,18 +419,20 @@ func (s *Server) closeAllWebPanes() {
 }
 
 func (w *webPaneSession) close() {
+	w.stopCast()
 	w.mu.Lock()
-	b := w.browser
+	lease := w.lease
 	cancel := w.cancel
 	w.browser = nil
 	w.dispatcher = nil
 	w.cancel = nil
+	w.lease = nil
 	w.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if b != nil {
-		b.Close()
+	if lease != nil {
+		lease.Release() // closes the browser only if the agent does not hold it
 	}
 }
 
@@ -267,17 +449,27 @@ const (
 	webPaneCheckEvery  = 30 * time.Second
 )
 
-// webPaneFrameLoop pushes a frame roughly once a second while any stream
-// client is connected, until the session closes or is reaped.
+// webPaneFrameLoop pushes frames while the pane is watched — from the
+// browser's screencast, or a screenshot roughly once a second when there is
+// none — until the session closes or is reaped.
 func (s *Server) webPaneFrameLoop(ctx context.Context, sess *webPaneSession) {
 	ticker := time.NewTicker(webPaneFrameInterval)
 	defer ticker.Stop()
+	defer sess.stopCast()
 	lastViewer := time.Now()
 	lastCheck := time.Now()
+	sess.mu.Lock()
+	if sess.castReady == nil {
+		sess.castReady = make(chan struct{}, 1)
+	}
+	ready := sess.castReady
+	sess.mu.Unlock()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ready:
+			s.pushCastFrame(sess)
 		case now := <-ticker.C:
 			sess.mu.Lock()
 			gone := sess.browser == nil
@@ -293,12 +485,121 @@ func (s *Server) webPaneFrameLoop(ctx context.Context, sess *webPaneSession) {
 					return
 				}
 			}
-			if !s.hub.hasStream() {
+			if len(s.browsers().Watchers(sess.paneID)) == 0 {
+				sess.stopCast()
 				continue
 			}
 			lastViewer = now
+			if sess.ensureCast() {
+				s.refreshCastMeta(sess)
+				continue
+			}
 			s.pushWebPaneFrame(sess)
 		}
+	}
+}
+
+// ensureCast starts the session browser's screencast unless it runs, failed
+// before, or the browser cannot cast. It reports whether a cast now runs.
+func (w *webPaneSession) ensureCast() bool {
+	w.mu.Lock()
+	if w.castStop != nil {
+		w.mu.Unlock()
+		return true
+	}
+	c, ok := w.browser.(webPaneCaster)
+	if w.castFailed || !ok {
+		w.mu.Unlock()
+		return false
+	}
+	w.mu.Unlock()
+	stop, err := c.StartScreencast(w.onCastFrame)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err != nil {
+		w.castFailed = true
+		slog.Warn("webpane: screencast failed, using screenshots", "pane", w.paneID, "err", err)
+		return false
+	}
+	if w.browser == nil { // closed meanwhile
+		stop()
+		return false
+	}
+	w.castStop = stop
+	return true
+}
+
+// onCastFrame keeps the latest frame and wakes the frame loop. It runs on the
+// cdp read loop: no blocking, no browser calls.
+func (w *webPaneSession) onCastFrame(img string, cssW, cssH float64) {
+	w.mu.Lock()
+	w.castImg, w.castW, w.castH = img, cssW, cssH
+	ready := w.castReady
+	w.mu.Unlock()
+	if ready != nil {
+		select {
+		case ready <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// stopCast stops a running screencast (the last watcher left, or close).
+func (w *webPaneSession) stopCast() {
+	w.mu.Lock()
+	stop := w.castStop
+	w.castStop = nil
+	w.castImg = ""
+	w.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+// pushCastFrame sends the latest screencast frame with the last probed
+// url/title. Its CSS size becomes the input mapping space.
+func (s *Server) pushCastFrame(sess *webPaneSession) {
+	sess.mu.Lock()
+	img, w, h := sess.castImg, sess.castW, sess.castH
+	url, title := sess.url, sess.title
+	if img != "" && w > 0 && h > 0 {
+		sess.srcW, sess.srcH = w, h
+	}
+	casting := sess.castStop != nil
+	sess.mu.Unlock()
+	if img == "" || !casting {
+		return
+	}
+	if w <= 0 || h <= 0 {
+		w, h = sess.sourceSize()
+	}
+	s.sendWebPaneFrame(sess.paneID, url, title, img, w, h)
+}
+
+// refreshCastMeta probes url/title while a screencast runs (a static page
+// sends no cast frames) and re-sends the last frame when either changed; with
+// no cast frame yet it sends a screenshot frame so a viewer sees the page.
+func (s *Server) refreshCastMeta(sess *webPaneSession) {
+	sess.mu.Lock()
+	b := sess.browser
+	sess.mu.Unlock()
+	if b == nil {
+		return
+	}
+	url, title, _, _, ok := probeWebPane(b)
+	if !ok {
+		return
+	}
+	sess.mu.Lock()
+	changed := url != sess.url || title != sess.title
+	sess.url, sess.title = url, title
+	have := sess.castImg != ""
+	sess.mu.Unlock()
+	switch {
+	case !have:
+		s.pushWebPaneFrame(sess)
+	case changed:
+		s.pushCastFrame(sess)
 	}
 }
 
@@ -350,29 +651,16 @@ func (s *Server) pushWebPaneFrame(sess *webPaneSession) {
 	// space input coordinates must be mapped into (webpane_input.go), and the
 	// client needs them to hit-test against the frame's SOURCE size rather
 	// than whatever size it scaled the image to.
-	var url, title string
-	var srcW, srcH float64
-	if raw, _, err := b.Do("execute_js", json.RawMessage(`{"code":"JSON.stringify({url:location.href,title:document.title,w:window.innerWidth,h:window.innerHeight})"}`)); err == nil {
-		var wrap struct {
-			Result string `json:"result"`
-		}
-		if json.Unmarshal(raw, &wrap) == nil && wrap.Result != "" {
-			var pg struct {
-				URL   string  `json:"url"`
-				Title string  `json:"title"`
-				W     float64 `json:"w"`
-				H     float64 `json:"h"`
-			}
-			if json.Unmarshal([]byte(wrap.Result), &pg) == nil {
-				url, title = pg.URL, pg.Title
-				srcW, srcH = pg.W, pg.H
-			}
-		}
-	}
+	url, title, srcW, srcH, probed := probeWebPane(b)
 
 	_, shot, err := b.Do("screenshot", json.RawMessage(`{"format":"jpeg","quality":55}`))
 	if err != nil {
 		return
+	}
+	if probed {
+		sess.mu.Lock()
+		sess.url, sess.title = url, title
+		sess.mu.Unlock()
 	}
 
 	// Remember the source size so forwarded input can be mapped into it. Keep
@@ -385,16 +673,46 @@ func (s *Server) pushWebPaneFrame(sess *webPaneSession) {
 	} else {
 		srcW, srcH = sess.sourceSize()
 	}
+	s.sendWebPaneFrame(sess.paneID, url, title, shot, srcW, srcH)
+}
 
+// probeWebPane reads the page's url, title and CSS viewport size.
+func probeWebPane(b browserpane.Browser) (url, title string, w, h float64, ok bool) {
+	raw, _, err := b.Do("execute_js", json.RawMessage(`{"code":"JSON.stringify({url:location.href,title:document.title,w:window.innerWidth,h:window.innerHeight})"}`))
+	if err != nil {
+		return "", "", 0, 0, false
+	}
+	var wrap struct {
+		Result string `json:"result"`
+	}
+	if json.Unmarshal(raw, &wrap) != nil || wrap.Result == "" {
+		return "", "", 0, 0, false
+	}
+	var pg struct {
+		URL   string  `json:"url"`
+		Title string  `json:"title"`
+		W     float64 `json:"w"`
+		H     float64 `json:"h"`
+	}
+	if json.Unmarshal([]byte(wrap.Result), &pg) != nil {
+		return "", "", 0, 0, false
+	}
+	return pg.URL, pg.Title, pg.W, pg.H, true
+}
+
+// sendWebPaneFrame broadcasts one webpane_frame to stream clients.
+func (s *Server) sendWebPaneFrame(paneID, url, title, shot string, srcW, srcH float64) {
 	data, err := json.Marshal(map[string]interface{}{
 		"type": "webpane_frame",
 		"data": map[string]interface{}{
-			"pane_id":       sess.paneID,
+			"pane_id":       paneID,
 			"url":           url,
 			"title":         title,
 			"screenshot":    shot, // base64 JPEG
 			"source_width":  srcW, // hit-test against THESE, not the displayed size
 			"source_height": srcH,
+			"controller":    s.browsers().Controller(paneID), // "agent" | "user:<holder>"
+			"watchers":      s.browsers().Watchers(paneID),   // B-7
 		},
 	})
 	if err != nil {

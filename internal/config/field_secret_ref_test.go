@@ -125,7 +125,7 @@ func TestFileRefsResolveOnlyBesideTheFile(t *testing.T) {
 		t.Fatal("a file elsewhere resolved a secret from the working directory's rysh dir")
 	}
 	// ##config load: only the binding moves into the session config.
-	b, err := ReadCompanyBinding(crafted)
+	b, err := ReadCompanyBinding(crafted, false)
 	if err != nil {
 		t.Fatal(err)
 	}

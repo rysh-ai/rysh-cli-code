@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The standard installers' install locations (WO-7 amendment 5). Each layout
@@ -38,7 +40,8 @@ func testRoots(t *testing.T) (map[string]string, rootFunc) {
 	return roots, func(pattern string) (string, bool) {
 		for real, fake := range roots {
 			if pattern == real || strings.HasPrefix(pattern, real+"/") {
-				return fake + strings.TrimPrefix(pattern, real), true
+				// FromSlash: filepath.Match compares separators literally on Windows.
+				return filepath.FromSlash(fake + strings.TrimPrefix(pattern, real)), true
 			}
 		}
 		return "", false
@@ -94,6 +97,12 @@ var documentedLayouts = []installLayout{
 	{"aider pipx, Linux", "", ".local/share/pipx/venvs/aider-chat/bin/aider", "aider", true, "python3.12"},
 	{"aider pipx, macOS", "", "Library/Application Support/pipx/venvs/aider-chat/bin/aider", "aider", true, "python3.12"},
 	{"aider pipx, legacy home", "", ".local/pipx/venvs/aider-chat/bin/aider", "aider", true, "python3.12"},
+	// SC-E1. cursor.com/install links ~/.local/bin/agent and ~/.local/bin/cursor-agent
+	// to ~/.local/share/cursor-agent/versions/<v>/cursor-agent.
+	{"cursor agent installer", "", ".local/share/cursor-agent/versions/2026.11.19-f005e9d/cursor-agent", "cursor-agent", false, ""},
+	// npm opencode-ai: "bin": {"opencode": "./bin/opencode.exe"} (unpkg.com/opencode-ai/package.json).
+	{"opencode npm, default prefix", "/usr/local", "lib/node_modules/opencode-ai/bin/opencode.exe", "opencode", false, ""},
+	{"opencode npm, nvm", "", ".nvm/versions/node/v24.1.0/lib/node_modules/opencode-ai/bin/opencode.exe", "opencode", false, ""},
 }
 
 // lay creates the layout's real target and returns it.
@@ -233,6 +242,7 @@ func randomEnvName(t *testing.T) string {
 //     expandHome in compat.go. Any other call site of Getenv, LookupEnv,
 //     Environ, ExpandEnv, Expand or UserHomeDir fails.
 func TestInstallLocationsHaveNoOverrideInARelease(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	fset := token.NewFileSet()
 	var files []*ast.File
 	var names []string

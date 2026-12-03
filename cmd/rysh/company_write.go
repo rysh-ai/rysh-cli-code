@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/company"
@@ -49,14 +48,9 @@ var companyWriteToolSpecs = []companyToolSpec{
 	},
 }
 
-var (
-	companyUUIDRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	companyEnquiryState = map[string]bool{"new": true, "contacted": true, "confirmed": true, "closed": true, "declined": true}
-	companyOrderState   = map[string]bool{"received": true, "accepted": true, "ready": true, "completed": true, "cancelled": true}
-)
-
+// The ids, states and note length are the shared rules in company/app_write.go
+// (the desktop app's controls use the same ones, CC2-1).
 const (
-	companyOwnerNoteMax     = 2000
 	companyGrantWarnBefore  = 3 * 24 * time.Hour
 	companyWriteCallTimeout = 30 * time.Second
 )
@@ -107,12 +101,12 @@ func (t *companyWriteTools) call(ctx context.Context, name string, args json.Raw
 			return "invalid arguments: " + err.Error(), true
 		}
 		switch {
-		case !companyUUIDRe.MatchString(in.EnquiryID):
+		case !company.ValidID(in.EnquiryID):
 			return "invalid arguments: enquiry_id must be the enquiry's id (a UUID)", true
-		case !companyEnquiryState[in.Status]:
+		case !company.EnquiryStatuses[in.Status]:
 			return "invalid arguments: status must be one of new, contacted, confirmed, closed, declined", true
-		case in.OwnerNote != nil && len(*in.OwnerNote) > companyOwnerNoteMax:
-			return fmt.Sprintf("invalid arguments: owner_note is longer than %d characters", companyOwnerNoteMax), true
+		case in.OwnerNote != nil && len(*in.OwnerNote) > company.OwnerNoteMax:
+			return fmt.Sprintf("invalid arguments: owner_note is longer than %d characters", company.OwnerNoteMax), true
 		}
 		write = func() (json.RawMessage, error) { return t.w.UpdateEnquiry(ctx, in.EnquiryID, in.Status, in.OwnerNote) }
 	case "company_order_status":
@@ -124,9 +118,9 @@ func (t *companyWriteTools) call(ctx context.Context, name string, args json.Raw
 			return "invalid arguments: " + err.Error(), true
 		}
 		switch {
-		case !companyUUIDRe.MatchString(in.OrderID):
+		case !company.ValidID(in.OrderID):
 			return "invalid arguments: order_id must be the order's id (a UUID)", true
-		case !companyOrderState[in.Status]:
+		case !company.OrderStatuses[in.Status]:
 			return "invalid arguments: status must be one of received, accepted, ready, completed, cancelled", true
 		}
 		write = func() (json.RawMessage, error) { return t.w.SetOrderStatus(ctx, in.OrderID, in.Status) }
@@ -138,7 +132,7 @@ func (t *companyWriteTools) call(ctx context.Context, name string, args json.Raw
 		return "could not read this device's permissions: " + err.Error(), true
 	}
 	expires := perms.ExpiresAt(action.permission)
-	if !perms.Has(action.permission) || (!expires.IsZero() && !t.now().Before(expires)) {
+	if !perms.Active(action.permission, t.now()) {
 		return t.missingTick(name), true
 	}
 

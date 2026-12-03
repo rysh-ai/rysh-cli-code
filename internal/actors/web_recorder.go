@@ -4,6 +4,7 @@ package actors
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -94,6 +95,14 @@ type WebRecorderActor struct {
 
 	startedAt time.Time
 	quit      chan struct{} // closed on Stopping to end the ticker goroutine
+
+	// onEncode, when set, is called with the pid of each ffmpeg encode()
+	// starts. Tests only (LT-TO2); nil in production.
+	onEncode func(pid int)
+	// onTimeout, when set, is called with the pid of an ffmpeg that ran past
+	// ffmpegTimeout, just before it is killed. Tests only (LT-TO5); nil in
+	// production.
+	onTimeout func(pid int)
 
 	// graceSeq invalidates stale pause-grace timers ONLY. It must not gate
 	// captures: the step stream bumps it on every run restart, and a shared
@@ -432,12 +441,12 @@ func (r *WebRecorderActor) encode() error {
 	// keeps ffmpeg's extension-based muxer selection.
 	tmpPath := filepath.Join(filepath.Dir(r.outPath), ".part-"+filepath.Base(r.outPath))
 	args := ffmpegArgs(concatPath, tmpPath)
-	out, err := exec.Command(bin, args...).CombinedOutput()
+	out, err := r.runFFmpeg(bin, args)
 	if err != nil && strings.Contains(string(out), "Unrecognized option 'fps_mode'") {
 		// ffmpeg < 5.1 (Ubuntu 22.04 ships 4.4) has no -fps_mode: retry once
 		// with its predecessor, -vsync. No version probe on the happy path.
 		_ = os.Remove(tmpPath)
-		out, err = exec.Command(bin, vsyncFallbackArgs(args)...).CombinedOutput()
+		out, err = r.runFFmpeg(bin, vsyncFallbackArgs(args))
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			return fmt.Errorf("ffmpeg (tried -fps_mode, then -vsync): %w: %s", err, lastLines(string(out), 3))
@@ -452,6 +461,46 @@ func (r *WebRecorderActor) encode() error {
 		return fmt.Errorf("finalize video: %w", err)
 	}
 	return nil
+}
+
+// ffmpegTimeout bounds one ffmpeg run of encode(): generous for any real
+// recording, but a stuck ffmpeg (an exec stall, a hung decoder) no longer
+// holds the recorder forever (LT-TO4). Its process group goes with it.
+var ffmpegTimeout = 10 * time.Minute
+
+// runFFmpeg is CombinedOutput with the onEncode hook told the pid between
+// start and wait.
+func (r *WebRecorderActor) runFFmpeg(bin string, args []string) ([]byte, error) {
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), ffmpegTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdout, cmd.Stderr = &out, &out
+	ffmpegOwnGroup(cmd)
+	if r.onTimeout != nil {
+		kill := cmd.Cancel
+		cmd.Cancel = func() error {
+			if ctx.Err() == context.DeadlineExceeded {
+				r.onTimeout(cmd.Process.Pid)
+			}
+			if kill == nil {
+				return cmd.Process.Kill()
+			}
+			return kill()
+		}
+	}
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	if r.onEncode != nil {
+		r.onEncode(cmd.Process.Pid)
+	}
+	err := cmd.Wait()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out.Bytes(), fmt.Errorf("ffmpeg timed out after %v (its process group was killed)", ffmpegTimeout)
+	}
+	return out.Bytes(), err
 }
 
 // concatFileName is the ffmpeg concat demuxer list written into the frames dir.

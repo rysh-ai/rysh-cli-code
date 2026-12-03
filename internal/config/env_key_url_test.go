@@ -25,6 +25,9 @@ func TestEnvKeyOverridesFollowTheURL(t *testing.T) {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if err := TrustWorkspace(ryshDirForConfig(p), p); err != nil { // the user's own file (WT-3; ledger 368)
+			t.Fatal(err)
+		}
 		return LoadFrom(p)
 	}
 	up := func(url, extra string) string {
@@ -73,6 +76,9 @@ func TestEnvUpstreamKeyOverStoredKeyWarns(t *testing.T) {
 	p := filepath.Join(dir, "rysh.config.yaml")
 	body := "upstream:\n  enabled: true\n  url: https://rysh.ai\n  api_key: ${RYSH_UPSTREAM_API_KEY}\n  workspace: 11111111-1111-1111-1111-111111111111\n"
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrustWorkspace(RyshDirForConfigFile(p), p); err != nil { // the user's own file (WT-3; ledger 368: upstream is gated); same rysh dir the key is stored in
 		t.Fatal(err)
 	}
 	if _, _, err := StoreUpstreamKey(RyshDirForConfigFile(p), "rysh_stored_fake"); err != nil {

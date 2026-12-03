@@ -31,6 +31,12 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 	case "restart":
 		// ##rysh restart -- restart the session daemon on the binary on disk.
 		w.handleRyshRestart(out)
+	case "snapshot":
+		// ##rysh snapshot -- write the session manifest to a dated file.
+		w.handleRyshSnapshot(out, args[1:])
+	case "restore":
+		// ##rysh restore [latest|<file>] -- put a snapshot back onto this session.
+		w.handleRyshRestore(out, args[1:])
 	case "new":
 		// ##rysh new <tab|lane|pane> [args] -- alias of ##new.
 		w.handleNewInstance(ctx, out, paneID, args[1:])
@@ -97,11 +103,17 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 			}
 			w.webServer = web.NewServer(opts.Port, w.sessionName, w.pub, w.nc, w.pub.Codecs())
 			w.wireWebGuestOf()
+			w.armWebRouteProbe() // SS-5 LAN probe, if the session is shared by relay
 			// Follow the workspace's credentials file, not just the snapshot
 			// resolved above: a sibling daemon rooted at this project shares it
 			// and rotating the key there must not 401 everyone here (F-9).
 			w.webServer.TrackCredentialsRef(w.credentialsRef())
+			w.syncWebRemoteRules()
 			w.webServer.SetFSBrowser(w.webFSBrowser())
+			w.webServer.SetPortRoots(w.webPortRoots()) // design 120 S2
+			w.webServer.SetArtifactReader(w.webArtifactReader()) // E7-ART
+			w.wireWebPackages()
+			w.wireWebReview()
 			if opts.Host != "" {
 				w.webServer.SetHost(opts.Host)
 			}
@@ -290,6 +302,10 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 			w.handleWebNgrok(out, args[2:])
 		case "auth":
 			w.handleWebAuth(out, args[2:])
+		case "devices", "device":
+			w.handleWebDevices(out, args[2:])
+		case "ports", "port":
+			w.handleWebPorts(out, args[2:])
 		case "token":
 			// Retired with access-token auth. Named explicitly so muscle memory
 			// gets an answer instead of the generic unknown-subcommand usage.
@@ -355,6 +371,8 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 			"##rysh tab name <tab-name>   rename the active tab",
 			"##rysh lane name <lane-name> rename the active lane",
 			"##rysh restart               restart the session on the rebuilt binary (--upgrade --force)",
+			"##rysh snapshot              save names, pane meta, claude sessions, cron + layout to a file",
+			"##rysh restore [latest|<file>] [--dry-run] [--force]  put a snapshot back onto this session",
 			"##rysh status [--json]       this session's NATS server: its own, or guest_of another daemon's",
 			"##rysh web start [--bind <addr>] [--port <n>] [--username <u> --password <p>] [--control]  start the web UI server",
 			"##rysh web stop [--force] stop the web server",

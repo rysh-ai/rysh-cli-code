@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestFindDownloadedCompanyConfigPicksTheNewest(t *testing.T) {
@@ -90,7 +92,7 @@ func TestWriteClaudeMCPConfigMergesAndReplaces(t *testing.T) {
 		t.Fatalf("env: %v", env)
 	}
 	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Fatalf("mode %o, want 0600", info.Mode().Perm())
 	}
 

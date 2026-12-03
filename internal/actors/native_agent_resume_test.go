@@ -56,7 +56,7 @@ func TestOnlyRyshLaunchedAgentsAreResumed(t *testing.T) {
 // own id. Both halves matter — claude stores sessions per project directory, so
 // the right id in the wrong directory finds nothing.
 func TestARestoredClaudePaneResumesItsOwnSessionInItsOwnDirectory(t *testing.T) {
-	panes := []ansaPane{agentPane("pane-uuid-1", map[string]string{
+	panes := []ansaPane{agentPane("11111111-1111-4111-8111-111111111111", map[string]string{
 		metaAgentNative: "1",
 		metaAgentKind:   "claude",
 		metaAgentCwd:    "/Users/x/project",
@@ -69,11 +69,11 @@ func TestARestoredClaudePaneResumesItsOwnSessionInItsOwnDirectory(t *testing.T) 
 	}
 	cmd := deliveries[0].Command
 
-	if !strings.Contains(cmd, "cd '/Users/x/project' && ") {
+	if !strings.Contains(cmd, "cd -- '/Users/x/project' && ") {
 		t.Errorf("must cd into the agent's directory: %q", cmd)
 	}
 	// No stamped id: the pane id IS the session id (fleetctl's invariant).
-	if !strings.Contains(cmd, "claude --resume pane-uuid-1") {
+	if !strings.Contains(cmd, "claude --resume 11111111-1111-4111-8111-111111111111") {
 		t.Errorf("must resume the pane's own session: %q", cmd)
 	}
 	if !strings.Contains(cmd, "--dangerously-skip-permissions") {
@@ -96,7 +96,7 @@ func TestARestoredCodexPaneResumesTheDiscoveredSession(t *testing.T) {
 		t.Fatalf("want 1 delivery, got %d", len(deliveries))
 	}
 	want := nativeAgentInDir("/srv/app", nativeAgentCodex,
-		nativeAgentScrubbed(nativeAgentCodex, "codex resume "+codexAutonomyFlag+" 019e60f7-d058-7ac1-9cd0-eb7be5280af2"))
+		nativeAgentScrubbed(nativeAgentCodex, "", "codex resume "+codexAutonomyFlag+" 019e60f7-d058-7ac1-9cd0-eb7be5280af2"))
 	if deliveries[0].Command != want {
 		t.Errorf("got %q, want %q", deliveries[0].Command, want)
 	}
@@ -135,7 +135,7 @@ func TestACodexPaneWithNoDiscoveredSessionStartsFreshRatherThanGuessing(t *testi
 	if len(deliveries) != 1 {
 		t.Fatalf("want 1 delivery, got %d", len(deliveries))
 	}
-	if got := deliveries[0].Command; got != nativeAgentInDir("/w", nativeAgentCodex, nativeAgentScrubbed(nativeAgentCodex, "codex "+codexAutonomyFlag)) {
+	if got := deliveries[0].Command; got != nativeAgentInDir("/w", nativeAgentCodex, nativeAgentScrubbed(nativeAgentCodex, "", "codex "+codexAutonomyFlag)) {
 		t.Errorf("must start codex fresh, got %q", got)
 	}
 }
@@ -147,7 +147,7 @@ func TestACodexPaneWithNoDiscoveredSessionStartsFreshRatherThanGuessing(t *testi
 // situation. Reachable by deleting `~/.claude`, or by moving a session's
 // project between machines.
 func TestAClaudeWhoseSessionFileIsGoneIsRelaunchedRatherThanResumed(t *testing.T) {
-	panes := []ansaPane{agentPane("pane-9", map[string]string{
+	panes := []ansaPane{agentPane("99999999-9999-4999-8999-999999999999", map[string]string{
 		metaAgentNative: "1", metaAgentKind: "claude", metaAgentCwd: "/w",
 	})}
 	noSessions := func(string) bool { return false }
@@ -160,7 +160,7 @@ func TestAClaudeWhoseSessionFileIsGoneIsRelaunchedRatherThanResumed(t *testing.T
 	if strings.Contains(cmd, "--resume") {
 		t.Errorf("a session that does not exist must not be resumed: %q", cmd)
 	}
-	if !strings.Contains(cmd, "--session-id pane-9") {
+	if !strings.Contains(cmd, "--session-id 99999999-9999-4999-8999-999999999999") {
 		t.Errorf("the pane must keep its identity: %q", cmd)
 	}
 }
@@ -242,7 +242,7 @@ func TestAPaneThatCannotBeProbedIsRetriedRatherThanSkipped(t *testing.T) {
 // file the board courier needs. The sweep must resume it WITH that flag, in its
 // worktree.
 func TestAFleetClaudeIsResumedWithItsSettingsAfterARestart(t *testing.T) {
-	panes := []ansaPane{agentPane("fleet-pane-1", map[string]string{
+	panes := []ansaPane{agentPane("22222222-2222-4222-8222-222222222222", map[string]string{
 		"fleet.agent":    "claude",
 		"fleet.worktree": "/wt/x",
 		metaAgentArgs:    "--dangerously-skip-permissions --settings /ws/.rysh/fanout/fleet-settings-abcd.json",
@@ -252,7 +252,7 @@ func TestAFleetClaudeIsResumedWithItsSettingsAfterARestart(t *testing.T) {
 		t.Fatalf("fleet agent not resumed: %+v", deliveries)
 	}
 	cmd := deliveries[0].Command
-	for _, needle := range []string{"cd '/wt/x' && ", "claude --resume fleet-pane-1", "--settings /ws/.rysh/fanout/fleet-settings-abcd.json"} {
+	for _, needle := range []string{"cd -- '/wt/x' && ", "claude --resume 22222222-2222-4222-8222-222222222222", "--settings /ws/.rysh/fanout/fleet-settings-abcd.json"} {
 		if !strings.Contains(cmd, needle) {
 			t.Errorf("missing %q in %s", needle, cmd)
 		}

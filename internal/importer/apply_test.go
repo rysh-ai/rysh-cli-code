@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // snapshot reads every regular file under root (relative path -> bytes).
@@ -218,5 +220,45 @@ func TestChangesNameTheScriptBySourceAndName(t *testing.T) {
 	ch := p.Changes(t.TempDir())
 	if len(ch) != 1 || ch[0].Path != ".rysh/imports/tmux-my-project.rysh" {
 		t.Fatalf("changes = %+v", ch)
+	}
+}
+
+// T3-11: a Change may carry a mode for a file it CREATES (the t3code setup script is run by path, so it is 0755); a
+// file that already exists keeps its own mode (cli-core, apply.go's recorded mode wins). Undo removes a created file
+// and restores a replaced one.
+func TestApplyWritesTheChangeModeAndUndoRestoresTheOldOne(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".rysh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replaced := filepath.Join(root, ".rysh", "old.sh")
+	if err := os.WriteFile(replaced, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(root, "t3code", []Change{
+		{Path: ".rysh/new.sh", Data: []byte("new\n"), Mode: 0o755},
+		{Path: ".rysh/old.sh", Data: []byte("replaced\n"), Mode: 0o755},
+		{Path: ".rysh/plain.txt", Data: []byte("plain\n")},
+	}, t0); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{".rysh/new.sh": 0o755, ".rysh/old.sh": 0o644, ".rysh/plain.txt": 0o644} {
+		fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(path)))
+		if err != nil || wintest.PermDiffers(t, fi.Mode(), want) {
+			t.Errorf("%s: mode %v (%v), want %v", path, fi.Mode().Perm(), err, want)
+		}
+	}
+	if _, err := Undo(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".rysh", "new.sh")); !os.IsNotExist(err) {
+		t.Errorf("undo must remove the created script: %v", err)
+	}
+	fi, err := os.Stat(replaced)
+	if err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("replaced file after undo: %v %v", fi, err)
+	}
+	if got, _ := os.ReadFile(replaced); string(got) != "old\n" {
+		t.Errorf("replaced file after undo = %q", got)
 	}
 }

@@ -4,9 +4,16 @@
 
 package tools
 
-import "os/exec"
+import (
+	"os/exec"
+	"time"
+)
 
-// gracefulCancel is a no-op on Windows: SIGINT doesn't exist and the
-// runtime default (kill the process tree) is the closest equivalent.
-// Follow-up item 5.
-func gracefulCancel(_ *exec.Cmd) {}
+// gracefulCancel on Windows: SIGINT doesn't exist, so cancel keeps the
+// runtime default (kill the process). WaitDelay bounds the wait as on unix: a
+// child of the killed shell (bash -c "sleep 10") still holds the output pipe,
+// and without it Wait sat out the child (G10: a 1 s timeout took 10 s).
+// Killing the whole tree is follow-up item 5 (WIN-P).
+func gracefulCancel(cmd *exec.Cmd) {
+	cmd.WaitDelay = 3 * time.Second
+}

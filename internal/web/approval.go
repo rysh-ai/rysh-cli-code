@@ -9,6 +9,7 @@
 //
 //	client → server: approval_response {pane_id,request_id,decision,reason}
 //	server → client: approval_error    {pane_id,request_id,error}
+//	server → client: approval_resolved {pane_id,request_id,decision,reason} (answered or withdrawn anywhere; C6)
 //
 // The error direction exists because the phone has no console: an approval that
 // is silently dropped looks exactly like one that is merely slow, while the
@@ -17,6 +18,9 @@ package web
 
 import (
 	"encoding/json"
+	"strings"
+
+	"github.com/nats-io/nats.go"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
@@ -108,4 +112,74 @@ func (s *Server) takeApprovalType(requestID string) msg.ApprovalType {
 	t := s.approvalTypes[requestID]
 	delete(s.approvalTypes, requestID)
 	return t
+}
+
+// subscribeApprovalResponses tells every client that a request was answered or
+// withdrawn (C6: an interrupt withdraws a held request as a refusal under its
+// id), so an open dialog for it can close, and remembers the id so a late
+// answer is refused (approval_error) instead of published.
+func (s *Server) subscribeApprovalResponses() {
+	sub, err := s.nc.Subscribe(msg.T("pane", "*", "approval", "response"), func(natMsg *nats.Msg) {
+		var env msg.NATSEnvelope
+		if err := json.Unmarshal(natMsg.Data, &env); err != nil {
+			return
+		}
+		decoded, err := s.codecs.Decode(env.TypeTag, env.Payload)
+		if err != nil {
+			return
+		}
+		resp, ok := decoded.(*msg.MsgApprovalResponse)
+		if !ok || resp.RequestID == "" {
+			return
+		}
+		paneID := ""
+		if parts := strings.Split(natMsg.Subject, "."); len(parts) >= 3 {
+			paneID = parts[2]
+		}
+		s.markApprovalResolved(resp.RequestID)
+		data, err := json.Marshal(map[string]interface{}{
+			"type": "approval_resolved",
+			"data": map[string]interface{}{
+				"pane_id":    paneID,
+				"request_id": resp.RequestID,
+				"decision":   resp.Decision,
+				"reason":     resp.Reason,
+			},
+		})
+		if err != nil {
+			return
+		}
+		s.hub.sendAll(data)
+	})
+	if err != nil {
+		s.logger.Error("failed to subscribe to approval responses", "err", err)
+		return
+	}
+	s.approRespSub = sub
+}
+
+// markApprovalResolved records a request id as closed (bounded, oldest first).
+func (s *Server) markApprovalResolved(requestID string) {
+	s.approvalTypesMu.Lock()
+	defer s.approvalTypesMu.Unlock()
+	if s.resolvedApprovals == nil {
+		s.resolvedApprovals = make(map[string]struct{})
+	}
+	if _, seen := s.resolvedApprovals[requestID]; seen {
+		return
+	}
+	s.resolvedApprovals[requestID] = struct{}{}
+	s.resolvedOrder = append(s.resolvedOrder, requestID)
+	for len(s.resolvedOrder) > maxRememberedApprovalTypes {
+		delete(s.resolvedApprovals, s.resolvedOrder[0])
+		s.resolvedOrder = s.resolvedOrder[1:]
+	}
+}
+
+// approvalResolved reports whether requestID was already answered or withdrawn.
+func (s *Server) approvalResolved(requestID string) bool {
+	s.approvalTypesMu.Lock()
+	defer s.approvalTypesMu.Unlock()
+	_, ok := s.resolvedApprovals[requestID]
+	return ok
 }

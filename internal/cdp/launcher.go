@@ -72,6 +72,22 @@ type LaunchOptions struct {
 	// callers that can afford to wait longer pass a larger bound. The
 	// caller's ctx still cancels earlier if it expires first.
 	WaitTimeout time.Duration
+	// OnStart, when set, is called with Chromium's pid as soon as it has
+	// started. Tests only (LT-TO2: a test that times out asks whether the
+	// process ever ran); nil in production.
+	OnStart func(pid int)
+	// OnDevToolsPort, when set, is called with the DevTools port as soon as
+	// it is known, before the first page loads (design 120 S3b: the egress
+	// proxy must know it to keep it out of the pane-port exception).
+	OnDevToolsPort func(port int)
+	// OnTimeout, when set, is called with Chromium's pid when the wait for
+	// its DevTools line runs out (or ctx ends), just before it is killed.
+	// Tests only (LT-TO5: the test takes its evidence while the child is
+	// still alive); nil in production.
+	OnTimeout func(pid int)
+	// ProxyPort, when set, starts the browser behind the pane's egress proxy
+	// on 127.0.0.1:ProxyPort (design 120 S3).
+	ProxyPort int
 }
 
 // devtoolsWaitTimeout resolves the effective wait bound for the DevTools
@@ -93,7 +109,9 @@ func launchArgs(o LaunchOptions) []string {
 		"--disable-sync",
 		"--disable-features=Translate,MediaRouter",
 		"--window-size=1280,900",
-		"--remote-allow-origins=*",
+		// No --remote-allow-origins (design 120 B-2): connect() dials without
+		// an Origin header, so the loopback DevTools endpoint needs no
+		// allow-list, and an upgrade that carries any Origin is refused.
 	}
 	if isThrowawayProfile(o.UserDataDir) {
 		// A fresh profile asks the macOS keychain for a "Chrome Safe Storage"
@@ -103,6 +121,18 @@ func launchArgs(o LaunchOptions) []string {
 		// Saved profiles keep the real keychain: their cookies were encrypted
 		// with that key, and switching would log the user out.
 		args = append(args, "--use-mock-keychain", "--password-store=basic")
+	}
+	if o.ProxyPort > 0 {
+		// Design 120 S3: every request and WebRTC path through the pane's
+		// egress proxy. <-loopback> drops Chromium's implicit loopback
+		// bypass, so localhost goes through the proxy's own check too.
+		args = append(args,
+			fmt.Sprintf("--proxy-server=http://127.0.0.1:%d", o.ProxyPort),
+			"--proxy-bypass-list=<-loopback>",
+			"--disable-quic",
+			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+			"--dns-prefetch-disable",
+		)
 	}
 	if o.Headless {
 		args = append(args, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio")
@@ -189,6 +219,9 @@ func Launch(ctx context.Context, o LaunchOptions) (*Browser, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", filepath.Base(bin), err)
 	}
+	if o.OnStart != nil {
+		o.OnStart(cmd.Process.Pid)
+	}
 
 	// Chromium prints "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/UUID"
 	// to stderr once the debugging endpoint is up.
@@ -222,9 +255,11 @@ func Launch(ctx context.Context, o LaunchOptions) (*Browser, error) {
 		killAndReap(cmd)
 		return nil, fmt.Errorf("chromium exited before its DevTools endpoint came up (%s)", filepath.Base(bin))
 	case <-time.After(devtoolsWaitTimeout(o)):
+		onTimeout(o, cmd)
 		killAndReap(cmd)
 		return nil, fmt.Errorf("timed out waiting for Chromium DevTools endpoint (%v)", devtoolsWaitTimeout(o))
 	case <-ctx.Done():
+		onTimeout(o, cmd)
 		killAndReap(cmd)
 		return nil, ctx.Err()
 	}
@@ -234,7 +269,17 @@ func Launch(ctx context.Context, o LaunchOptions) (*Browser, error) {
 		_ = cmd.Process.Kill()
 		return nil, err
 	}
+	b.devToolsPort = wsPort(wsURL)
+	if o.OnDevToolsPort != nil {
+		o.OnDevToolsPort(b.devToolsPort) // before the first page loads
+	}
 	if err := b.attachFirstPage(); err != nil {
+		b.Close()
+		return nil, err
+	}
+	// Design 120 B-1: the scheme intercept and download denial are on before
+	// the first page loads; a browser without them is not handed out.
+	if err := b.guardNavigation(); err != nil {
 		b.Close()
 		return nil, err
 	}
@@ -265,6 +310,13 @@ func Launch(ctx context.Context, o LaunchOptions) (*Browser, error) {
 		writeHeadlessPidFile(o.UserDataDir, cmd.Process.Pid)
 	}
 	return b, nil
+}
+
+// onTimeout tells the OnTimeout hook the pid of a browser about to be killed.
+func onTimeout(o LaunchOptions, cmd *exec.Cmd) {
+	if o.OnTimeout != nil {
+		o.OnTimeout(cmd.Process.Pid)
+	}
 }
 
 // killAndReap kills a browser that never came up and reaps it, so a failed

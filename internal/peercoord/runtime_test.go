@@ -124,18 +124,31 @@ func testRuntime(t *testing.T, url, session, role string) (*Runtime, *testHost, 
 	if e := peer.Save(dir, session, c); e != nil {
 		t.Fatal(e)
 	}
+	// The project repo's TempDir is taken BEFORE r.Close is registered:
+	// cleanups run last-in first-out, so the runtime is closed (and its tick
+	// loop has finished) before either directory is removed. Taken after, the
+	// repo was removed while a tick could still write into it, and RemoveAll
+	// failed "directory not empty" under load (release v0.2.19 main ci-local).
+	repoRoot := t.TempDir()
 	r := New(dir, session, host.call)
 	r.probe = func(context.Context, string) error { return nil }
 	if e := r.Start(); e != nil {
 		t.Fatal(e)
 	}
-	t.Cleanup(r.Close)
+	t.Cleanup(func() {
+		r.Close()
+		select {
+		case <-r.done:
+		case <-time.After(10 * time.Second):
+			t.Error("runtime tick loop did not stop within 10s of Close")
+		}
+	})
 	verb := "join"
 	if role == "leader" {
 		verb = "init"
 	}
 	runCommand(t, r, origin, verb, "--name", role, "--runner", "codex", "--project", "app")
-	repo := filepath.Join(t.TempDir(), "repo")
+	repo := filepath.Join(repoRoot, "repo")
 	os.MkdirAll(repo, 0700)
 	ctx := context.Background()
 	for _, args := range [][]string{{"init"}, {"config", "user.email", "peer@test.invalid"}, {"config", "user.name", "Peer test"}} {

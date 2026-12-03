@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // credentialsFileName is the project-wide credentials file inside the rysh dir.
@@ -250,12 +252,12 @@ func saveCredentialsFile(path, username, password string) (*Credentials, error) 
 		return nil, err
 	}
 	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 			return nil, fmt.Errorf("create %s: %w", dir, err)
 		}
 		ensureCredentialsGitignore(dir)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+	if err := privfile.WriteFile(path, append(data, '\n')); err != nil {
 		return nil, fmt.Errorf("write web credentials: %w", err)
 	}
 	return c, nil
@@ -331,4 +333,31 @@ func ensureCredentialsGitignore(dir string) {
 	_ = os.WriteFile(gi, []byte(
 		"# rysh web logins — a password hash and a token signing key. Never commit these.\n"+
 			"*-auth.json\n"), 0o600)
+}
+
+// RotateSigningKeyFor gives the login ref resolves to a fresh signing key and
+// keeps its username and password (design 119 R-4, `##rysh web devices revoke
+// --all`): every token ever issued under the old key stops verifying, even
+// one whose device row was lost. Servers following the file pick the new key
+// up on their next auth decision. Returns false when no login is configured.
+func RotateSigningKeyFor(ref CredentialsRef) (bool, error) {
+	path := ref.Path()
+	c, err := loadCredentialsFile(path)
+	if err != nil || c == nil {
+		return false, err
+	}
+	secret, err := newSigningKey()
+	if err != nil {
+		return false, err
+	}
+	c.Secret = secret
+	c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	if err := privfile.WriteFile(path, append(data, '\n')); err != nil {
+		return false, fmt.Errorf("write web credentials: %w", err)
+	}
+	return true, nil
 }

@@ -1,0 +1,46 @@
+rysh import t3code — preview (nothing is written without --apply)
+  from: $HOME/src/shop/t3.json
+  from: $HOME/src/shop (git worktree list)
+
+Layout: 1 tab(s), 2 lane(s), 6 pane(s)
+  tab 1 "t3code shop"
+    lane 1
+      pane 1 "alpha (t3/alpha)"  cwd: $HOME/t3/worktrees/shop/alpha
+      pane 2 "alpha Dev"  cwd: $HOME/t3/worktrees/shop/alpha
+              start: pnpm dev
+      pane 3 "alpha Test"  cwd: $HOME/t3/worktrees/shop/alpha
+              start: pnpm test -- --watch
+    lane 2
+      pane 1 "beta (t3/beta)"  cwd: $HOME/t3/worktrees/shop/beta
+      pane 2 "beta Dev"  cwd: $HOME/t3/worktrees/shop/beta
+              start: pnpm dev
+      pane 3 "beta Test"  cwd: $HOME/t3/worktrees/shop/beta
+              start: pnpm test -- --watch
+  Start commands are not run now: they run when you run the generated script.
+
+Workspace setup (.rysh/t3code-setup.sh): rysh runs it in every new task workspace once you commit it and run ##workspace trust. Every command, exactly (\n, \t, \x.. and \u.... are escapes):
+  1 "Setup": "pnpm install"
+  2 "Env file": "cp -n .env.example .env"
+
+Notes:
+  - not imported: iconPath: rysh shows no project icon
+  - not imported: worktreeSubmodules: rysh task workspaces do not set up submodules; add the git submodule command to the setup script if you need it
+  - not imported: worktreeSparsePatternsPath: rysh task workspaces are full checkouts
+  - not imported: worktreeLayout: rysh places its task workspaces itself
+  - not imported: ignoreRepositories: it only filters T3 Code's repository list
+  - not imported: futureTopLevelKey: a t3.json key this import does not know
+  - not imported: icon (on "Setup", "Dev", "Test", "Clean"): rysh shows no action icons
+  - not imported: async (on "Setup"): setup commands run one after another; every other action has a pane of its own
+  - not imported: stopOnSettle (on "Dev"): rysh does not stop a pane when an agent turn ends
+  - not imported: previewUrl (on "Dev"): rysh opens no preview; open the address yourself
+  - not imported: autoOpenPreview (on "Dev"): rysh opens no preview; open the address yourself
+  - not imported: color (on "Test"): an action key this import does not know
+  - workspace "gone" was skipped: its folder $HOME/t3/worktrees/shop/gone is gone (git marks the worktree prunable)
+  - not imported: runOnSettle: T3 Code runs "Clean" ("cargo clean") when an agent turn ends; rysh's workspace file has no step for it, so it got no pane: run it yourself when you need it
+  - setup: the runOnWorktreeCreate actions "Setup", "Env file" go into .rysh/t3code-setup.sh, which rysh runs in each new task workspace; commit .rysh/t3code-setup.sh and .rysh/workspace.yaml, then run ##workspace trust in the session. Nothing was run now, and setup is not run for the worktrees that exist already
+
+With --apply this writes (after backing up what it replaces):
+  .rysh/imports/t3code-shop.rysh
+  .rysh/t3code-setup.sh
+  .rysh/workspace.yaml
+Undo with: rysh import --undo

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/familyclient"
 	"github.com/rysh-ai/rysh-cli-code/internal/familyclient/familytest"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // `rysh heymates` (design 093 §6) against an in-process fake of rysh-server's
@@ -221,9 +223,15 @@ func TestFamilyLoginSavesPrivateTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := familyclient.DefaultTokenStore(h.cli.cfg.RyshDir)
-	fi, err := os.Stat(st.Path)
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("token file: %v %v", fi, err)
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(st.Path); err != nil {
+			t.Fatalf("token file not owner-only: %v", err)
+		}
+	} else {
+		fi, err := os.Stat(st.Path)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("token file: %v %v", fi, err)
+		}
 	}
 	if strings.Contains(h.out.String()+h.errOut.String(), "acc-1") {
 		t.Error("a token was printed")
@@ -297,7 +305,7 @@ func TestFamilyWatchPrintsOneLinePerEvent(t *testing.T) {
 	for !strings.Contains(h.errOut.String(), "reconnected") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(h.errOut.String(), "[family socket reconnected]") {
+	if !strings.Contains(h.errOut.String(), "[mates socket reconnected]") {
 		t.Errorf("no reconnect notice: %q", h.errOut.String())
 	}
 
@@ -314,10 +322,10 @@ func TestFamilyWatchPrintsOneLinePerEvent(t *testing.T) {
 
 func TestFamilyUsage(t *testing.T) {
 	h := newFamilyHarness(t)
-	if err := h.run(); err == nil || !strings.Contains(err.Error(), "heymates chat <family> <avatar>") {
+	if err := h.run(); err == nil || !strings.Contains(err.Error(), "mates chat <mates> <avatar>") {
 		t.Errorf("no-arg usage: %v", err)
 	}
-	if err := h.run("bogus"); err == nil || !strings.Contains(err.Error(), `unknown heymates command "bogus"`) {
+	if err := h.run("bogus"); err == nil || !strings.Contains(err.Error(), `unknown mates command "bogus"`) {
 		t.Errorf("unknown sub: %v", err)
 	}
 	if err := h.run("chat", "home"); err == nil || !strings.Contains(err.Error(), "usage: ") {
@@ -328,17 +336,17 @@ func TestFamilyUsage(t *testing.T) {
 	}
 }
 
-// `rysh heymates serve` has its own flags and never touches the family API.
+// `rysh mates serve` has its own flags and never touches the family API.
 func TestFamilyServeArgs(t *testing.T) {
 	h := newFamilyHarness(t)
 	err := h.run("serve", "--bogus")
-	if err == nil || !strings.Contains(err.Error(), "unknown argument") || !strings.Contains(err.Error(), "heymates serve") {
+	if err == nil || !strings.Contains(err.Error(), "unknown argument") || !strings.Contains(err.Error(), "mates serve") {
 		t.Fatalf("err = %v", err)
 	}
 	if err := h.run("serve", "--session"); err == nil || !strings.Contains(err.Error(), "--session needs a value") {
 		t.Fatalf("err = %v", err)
 	}
-	if err := h.run("help"); err != nil || !strings.Contains(h.out.String(), "rysh heymates serve") {
+	if err := h.run("help"); err != nil || !strings.Contains(h.out.String(), "rysh mates serve") {
 		t.Fatalf("help does not list serve: %v\n%s", err, h.out.String())
 	}
 }
@@ -393,24 +401,5 @@ func TestFamilyNamesTheServerBeforeSendingASecret(t *testing.T) {
 	}
 }
 
-// heymates is the product's name (founder, 2026-11-01); `family` stays an alias
-// for one release because the hosted runner execs `rysh_local family apply|serve`
-// from a digest-pinned image. Both names must dispatch alike and skip the PTY
-// preflight alike.
-func TestHeymatesCommandAndFamilyAlias(t *testing.T) {
-	for _, name := range []string{"heymates", "family"} {
-		if !ptylessCommands[name] {
-			t.Errorf("%q is not in the PTY-free command list", name)
-		}
-	}
-	names := map[string]bool{}
-	for _, n := range dispatchedCommands(t) {
-		names[n] = true
-	}
-	if !names["heymates"] || !names["family"] {
-		t.Fatalf("run() must dispatch both heymates and family, got heymates=%v family=%v", names["heymates"], names["family"])
-	}
-	if !strings.Contains(familyUsage, "rysh heymates ") || strings.Contains(familyUsage, "rysh family ") {
-		t.Errorf("usage must name rysh heymates only:\n%s", familyUsage)
-	}
-}
+// TestHeymatesCommandAndFamilyAlias became TestMatesCommandWithHeymatesAndFamilyAliases
+// (mates_cmd_test.go, hm-order-010).

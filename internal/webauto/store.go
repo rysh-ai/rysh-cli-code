@@ -186,6 +186,73 @@ func (a *Automation) ScheduleOff() bool {
 type LoopConfig struct {
 	Do    *StepConfig  `yaml:"do,omitempty"`
 	While *WhileConfig `yaml:"while,omitempty"`
+	// Plan turns on planner/worker routing (G14): a seat that plans steps
+	// for the executor (the worker). Off when no tier declares it.
+	Plan *PlanConfig `yaml:"plan,omitempty"`
+}
+
+// PlanConfig is the planner seat (G14, root out/cli-core-g14-design.md): the
+// model that plans steps for the executor, and the limits of a routed run.
+// It has no built-in model: a run never silently plans on the worker's.
+type PlanConfig struct {
+	Model        string `yaml:"model,omitempty"`
+	Effort       string `yaml:"effort,omitempty"`
+	MaxSteps     int    `yaml:"max_steps,omitempty"`
+	MaxReplans   int    `yaml:"max_replans,omitempty"`
+	StepAttempts int    `yaml:"step_attempts,omitempty"`
+}
+
+// Planner-seat defaults and bounds.
+const (
+	DefaultPlanMaxSteps     = 8
+	DefaultPlanStepAttempts = 2
+	MaxPlanSteps            = 20
+)
+
+// ResolvePlan resolves the planner seat field by field, recipe over the
+// kind's block over automation.loop. Routing is on when any tier declares a
+// plan: block; then a model is required and the limits get their defaults.
+func ResolvePlan(recipe, kind, global *LoopConfig) (PlanConfig, bool, error) {
+	var out PlanConfig
+	on := false
+	for _, tier := range []*LoopConfig{recipe, kind, global} {
+		if tier == nil || tier.Plan == nil {
+			continue
+		}
+		on = true
+		p := tier.Plan
+		if out.Model == "" {
+			out.Model = strings.TrimSpace(p.Model)
+		}
+		if out.Effort == "" {
+			out.Effort = strings.TrimSpace(p.Effort)
+		}
+		if out.MaxSteps == 0 {
+			out.MaxSteps = p.MaxSteps
+		}
+		if out.MaxReplans == 0 {
+			out.MaxReplans = p.MaxReplans
+		}
+		if out.StepAttempts == 0 {
+			out.StepAttempts = p.StepAttempts
+		}
+	}
+	if !on {
+		return PlanConfig{}, false, nil
+	}
+	if out.Model == "" {
+		return PlanConfig{}, true, fmt.Errorf("automation loop plan.model is not set: the planner seat has no built-in model")
+	}
+	if out.MaxSteps == 0 {
+		out.MaxSteps = DefaultPlanMaxSteps
+	}
+	if out.StepAttempts == 0 {
+		out.StepAttempts = DefaultPlanStepAttempts
+	}
+	if out.MaxSteps < 1 || out.MaxSteps > MaxPlanSteps || out.MaxReplans < 0 || out.StepAttempts < 1 {
+		return PlanConfig{}, true, fmt.Errorf("automation loop plan: max_steps 1..%d, max_replans >= 0, step_attempts >= 1", MaxPlanSteps)
+	}
+	return out, true, nil
 }
 
 // WhileConfig is the outer semantic loop nested under `loop.while`. Where the

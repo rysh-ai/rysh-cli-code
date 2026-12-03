@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // TestPolicyOrgFileFromConfig: `policy.org_file` maps into Config with "~"
@@ -18,13 +20,15 @@ func TestPolicyOrgFileFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadFrom: %v", err)
 	}
-	if cfg.Policy.OrgFile != "/etc/rysh/org-policy.yaml" {
-		t.Errorf("Policy.OrgFile = %q, want /etc/rysh/org-policy.yaml", cfg.Policy.OrgFile)
+	// Made absolute: unchanged on unix, on the current drive on Windows
+	// (C:\etc\rysh\..., G10).
+	if want, _ := filepath.Abs("/etc/rysh/org-policy.yaml"); cfg.Policy.OrgFile != want {
+		t.Errorf("Policy.OrgFile = %q, want %q", cfg.Policy.OrgFile, want)
 	}
 
 	// "~" expands to the (test-scoped) home directory.
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home)
 	writeConfig(t, "policy:\n  org_file: ~/org-policy.yaml\n")
 	cfg, err = loadFrom("", new(strings.Builder))
 	if err != nil {

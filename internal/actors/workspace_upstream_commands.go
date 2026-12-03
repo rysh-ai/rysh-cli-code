@@ -22,6 +22,24 @@ func (w *WorkspaceActor) handleUpstreamCommand(out *strings.Builder, paneID stri
 		sub = "status"
 	}
 	switch sub {
+	case "follow":
+		// SC-C4 part C: move my own view with the sharer's focus.
+		share, on, err := runUpstreamFollow(args[1:], w.mirroredShareIDs())
+		if err != nil {
+			fmt.Fprintf(out, "\n[rysh] %v\n", err)
+			w.failRysh("%v", err)
+			return
+		}
+		mt := w.mirrorTabByShareID(share)
+		mt.following = on
+		if mt.listenerPID != nil {
+			w.system().Root.Send(mt.listenerPID, &msgMirrorFollow{On: on})
+		}
+		state := "off: your view stays where you put it"
+		if on {
+			state = "on: your view moves with the sharer's focus"
+		}
+		fmt.Fprintf(out, "\n[rysh] follow %s (share %s)\n", state, share)
 	case "connect":
 		w.handleUpstreamConnect(out, args[1:])
 	case "status":
@@ -50,6 +68,7 @@ func (w *WorkspaceActor) handleUpstreamCommand(out *strings.Builder, paneID stri
 			o.Field("workspace", "%s", w.cfg.Upstream.WorkspaceName())
 			o.Field("auto_share", "%v", w.cfg.Upstream.AutoShare)
 			o.Field("shared panes", "%d", sharedCount)
+			o.Field("usage history", "%s", usageHistoryUploadLine(w.cfg.Upstream.Governance, w.ledger.HistoryUploading()))
 			o.Rule()
 			w.warnIfOverSessionCap(o)
 		}
@@ -91,6 +110,7 @@ func (w *WorkspaceActor) handleUpstreamCommand(out *strings.Builder, paneID stri
 			"  (a tab/lane/pane_group share opens a mirror tab; control mode lets you",
 			"   focus a pane in it and run commands on the source pane)",
 			"##upstream unsubscribe [shareID]  stop a remote subscription / mirror tab",
+			"##upstream follow on|off [--share <id>]  move your own view with the sharer's focus",
 			"##upstream send <text>         send command to active remote share",
 			"####<command>                  run ##<command> on the shared source pane",
 			"                               (control-mode subscriber only; e.g. ####new grid 2x2)",
@@ -108,4 +128,17 @@ func (w *WorkspaceActor) warnIfOverSessionCap(o ryshOut) {
 	if msg := limits.NewChecker(up.URL, up.APIKey).SessionLimitWarning(); msg != "" {
 		o.Warn("warning: %s", msg)
 	}
+}
+
+// usageHistoryUploadLine is the ##upstream status line for the usage history
+// upload (design 096 T-1, UH-5): on only with governance on and the workspace
+// admin's history setting on.
+func usageHistoryUploadLine(governance, uploading bool) string {
+	switch {
+	case !governance:
+		return "off (upstream.governance is off)"
+	case !uploading:
+		return "off (the workspace admin's history setting is off)"
+	}
+	return "on: day totals per model; never paths, workspace names or text"
 }

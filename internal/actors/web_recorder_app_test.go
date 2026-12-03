@@ -97,13 +97,13 @@ func TestIntegration_WebRecorderThroughAppBridge(t *testing.T) {
 		t.Fatalf("SetControlSecretFile: %v", err)
 	}
 	go func() { _ = srv.Start() }()
-	defer func() { _ = srv.Stop() }()
+	defer boundedCleanup(t, "stop the web server", func() { _ = srv.Stop() })
 	waitHealthy(t, port)
 
 	// --- stand-in for the Electron renderer ---
 	paneID := "apppane"
 	fake := newFakeRenderer(t, port, paneID, secret)
-	defer fake.close()
+	defer boundedCleanup(t, "close the renderer", fake.close)
 
 	// --- the recorder, unchanged from the headless path ---
 	const interval = 200 * time.Millisecond
@@ -113,16 +113,19 @@ func TestIntegration_WebRecorderThroughAppBridge(t *testing.T) {
 
 	system := actor.NewActorSystem()
 	rec := NewWebRecorderActor(paneID, "app-recipe", spec, outPath, true, pub, nc)
+	var encodeW childWatch
+	rec.onEncode = encodeW.set
+	rec.onTimeout = encodeW.atKill
 	recPID := system.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return rec }))
 
 	// Stop on frames actually served, not on a fixed sleep: on a loaded
 	// machine 3s of wall clock produced no frames at all and so no video.
 	const wantServed = 6
 	startedAt := time.Now()
-	ceiling := startedAt.Add(90 * time.Second)
+	ceiling := startedAt.Add(slowHostWait)
 	for fake.count() < wantServed || time.Since(startedAt) < recordFor {
 		if time.Now().After(ceiling) {
-			t.Fatalf("renderer served only %d screenshots in 90s — the bridge is not forwarding requests", fake.count())
+			t.Fatalf("renderer served only %d screenshots in %v — the bridge is not forwarding requests", fake.count(), slowHostWait)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -130,7 +133,7 @@ func TestIntegration_WebRecorderThroughAppBridge(t *testing.T) {
 	system.Root.Send(recPID, &recStop{reason: "test done"})
 
 	var size int64
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(slowHostWait)
 	for time.Now().Before(deadline) {
 		if fi, err := os.Stat(outPath); err == nil && fi.Size() > 0 {
 			size = fi.Size()
@@ -139,7 +142,7 @@ func TestIntegration_WebRecorderThroughAppBridge(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if size == 0 {
-		t.Fatalf("no video produced at %s — the app bridge did not deliver frames", outPath)
+		failOrSkipStalled(t, &encodeW, "no video produced at %s — the app bridge did not deliver frames", outPath)
 	}
 
 	served := fake.count()
@@ -196,7 +199,10 @@ type fakeRenderer struct {
 func newFakeRenderer(t *testing.T, port int, paneID, secret string) *fakeRenderer {
 	t.Helper()
 	url := fmt.Sprintf("ws://127.0.0.1:%d/ws", port)
-	d := websocket.Dialer{Subprotocols: []string{web.ControlSubprotocol, web.ControlSecretSubprotocolPrefix + secret}}
+	d := websocket.Dialer{
+		Subprotocols:     []string{web.ControlSubprotocol, web.ControlSecretSubprotocolPrefix + secret},
+		HandshakeTimeout: 30 * time.Second,
+	}
 	h := http.Header{}
 	h.Set("Origin", "file://")
 	conn, _, err := d.Dial(url, h)

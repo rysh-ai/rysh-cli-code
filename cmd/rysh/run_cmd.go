@@ -79,7 +79,8 @@ import (
 // --timeout is not given.
 const runDefaultTimeout = 10 * time.Minute
 
-// runBootTimeout bounds daemon spawn + first workspace snapshot. Kept separate
+// runBootTimeout bounds the first workspace snapshot after the daemon has
+// registered (the registration itself waits daemonStartTimeout). Kept separate
 // from --timeout so a tiny --timeout still gives the daemon a chance to report
 // a boot failure rather than always reading as a timeout.
 const runBootTimeout = 20 * time.Second
@@ -181,6 +182,9 @@ func parseBudget(s string) (runBudget, error) {
 	return runBudget{Tokens: v * mult}, nil
 }
 
+// runUsage does not list --hosted, --model and --size (claims, rr-order-211):
+// hosted runs are allow-list only and not claimed; the flags still parse and
+// work, and their help returns with claims' words (run_help_claims_test.go).
 const runUsage = `usage: rysh run [flags] "<prompt>" | <skill.md>
   --prompt <p>       task text (with a skill file: appended to the skill body)
   --timeout <dur>    overall deadline (default 10m)
@@ -198,13 +202,6 @@ const runUsage = `usage: rysh run [flags] "<prompt>" | <skill.md>
                      index.html viewer (fails the run if it cannot be written)
   --json             print a machine-readable result line to stdout
   --keep             keep the throwaway session (and worktree) after the run
-  --hosted           run on a rysh.ai hosted runner (upstream: in
-                     rysh.config.yaml) with --provider anthropic|gemini|openai
-                     and that provider's key from the environment
-                     (ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY);
-                     the run is stopped at exit unless --keep
-  --model <m>        with --hosted: the model (a name from ##llm)
-  --size <s>         with --hosted: the runner size (only "default" today)
   --                 everything after it is the prompt`
 
 // parseRunArgs parses `rysh run` flags. Pure (no file I/O) so the flag
@@ -716,7 +713,7 @@ func executeHeadlessRun(cfg config.Config, configPath string, opts runOptions) (
 		return runOutcome{}, res, nil, sessionName, err
 	}
 	defer h.cleanup()
-	rec, err := waitForSession(store, sessionName, runBootTimeout, h)
+	rec, err := waitForSession(store, sessionName, daemonStartTimeout(), h)
 	if err != nil {
 		// The daemon may have half-registered; remove whatever exists.
 		cleanupRunSession(store, sessionName)

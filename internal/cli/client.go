@@ -23,13 +23,21 @@ type Client struct {
 	session string
 }
 
+// dialTimeout bounds the connect to the session NATS. It was 3 s, which a
+// starved sandbox guest overran (C6 runs 4b/4c: the prompt never reached the
+// agent). A dead session still fails at once: the refusal is immediate.
+const dialTimeout = 10 * time.Second
+
+// oneShotDialOptions are a one-shot command's options: fail fast, never
+// reconnect.
+func oneShotDialOptions() []nats.Option {
+	return []nats.Option{nats.Timeout(dialTimeout), nats.MaxReconnects(0)}
+}
+
 // NewClient connects to the NATS server at the given port.
 func NewClient(port int, sessionName string) (*Client, error) {
 	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
-	nc, err := bustoken.Dial(port,
-		nats.Timeout(3*time.Second),
-		nats.MaxReconnects(0),
-	)
+	nc, err := bustoken.Dial(port, oneShotDialOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("connect to session NATS at %s: %w", url, err)
 	}
@@ -45,7 +53,7 @@ func NewClient(port int, sessionName string) (*Client, error) {
 func NewPersistentClient(port int, sessionName string) (*Client, error) {
 	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
 	nc, err := bustoken.Dial(port,
-		nats.Timeout(3*time.Second),
+		nats.Timeout(dialTimeout),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(2*time.Second),
 	)

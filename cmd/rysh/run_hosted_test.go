@@ -101,6 +101,12 @@ func TestHostedRunEnvKeyNeverGoesToAFileChosenServer(t *testing.T) {
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Trusted on purpose: an UNTRUSTED file's upstream block is reset since
+	// ledger 368; the point here is that even a trusted file's server never
+	// receives the environment's LLM key.
+	if err := config.TrustWorkspace(config.RyshDirForConfigFile(p), p); err != nil {
+		t.Fatal(err)
+	}
 	opts := runOptions{Hosted: true, Provider: "anthropic", Prompt: "x", Timeout: 2 * time.Second}
 
 	code, err := runHostedRun(config.LoadFrom(p), opts)

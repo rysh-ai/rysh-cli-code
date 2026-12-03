@@ -62,9 +62,12 @@ func (l *turnPinLife) status(orch, phase string) bool {
 
 // pinTurn records a prompt about to be sent; a non-empty pane pins the turn
 // at once. An unpinned prompt leaves an earlier pin until its own run ends.
+// Every prompt ends the pane_tail grant at once (N3a): the caller grants it
+// again only for the owner's pinned turn.
 func (h *HumanoidActor) pinTurn(pane string) {
 	if pane != "" {
 		h.turnPin.Store(pane)
 	}
+	h.setTailGrant(tailGrant{})
 	h.pinLife.sent()
 }

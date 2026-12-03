@@ -22,6 +22,8 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/slack-go/slack"
 	"gopkg.in/yaml.v3"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestBotSetupStepsTelegram(t *testing.T) {
@@ -220,6 +222,7 @@ func slackClientCalls(t *testing.T) []string {
 }
 
 func TestSlackManifestCoversAdapterCalls(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	m := parseManifest(t)
 	scopes := map[string]bool{}
 	for _, s := range m.OAuthConfig.Scopes.Bot {

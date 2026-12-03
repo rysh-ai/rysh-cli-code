@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -89,12 +92,24 @@ func newWebPaneInputServer(t *testing.T, paneID string, srcW, srcH float64) (*Se
 	t.Cleanup(func() { _ = s.Stop() })
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", port))
 
+	s.browserReg = browserpane.New() // control holders are per server ("web:1", …)
+
 	rec := newRecordingDispatcher()
 	sess := &webPaneSession{paneID: paneID, dispatcher: rec, srcW: srcW, srcH: srcH}
 	s.webPaneMu.Lock()
 	s.webPanes = map[string]*webPaneSession{paneID: sess}
 	s.webPaneMu.Unlock()
 	return s, port, rec
+}
+
+// dialWebPaneDriver connects a client that holds paneID's control lock, as
+// input needs (design 120 "Take control"). Commands on one connection are
+// handled in order, so the lock is held before any later input.
+func dialWebPaneDriver(t *testing.T, port int, paneID string) *websocket.Conn {
+	t.Helper()
+	conn := dialWS(t, port, "")
+	sendWSCommand(t, conn, "webpane_take_control", map[string]any{"pane_id": paneID})
+	return conn
 }
 
 // TestWebPaneInputMapsDisplayCoordsToSourceSpace (E-16) is the whole point of
@@ -105,7 +120,7 @@ func TestWebPaneInputMapsDisplayCoordsToSourceSpace(t *testing.T) {
 	const srcW, srcH = 1280.0, 900.0
 	_, port, rec := newWebPaneInputServer(t, "pane-1", srcW, srcH)
 
-	conn := dialWS(t, port, "")
+	conn := dialWebPaneDriver(t, port, "pane-1")
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id":        "pane-1",
 		"kind":           "click",
@@ -127,7 +142,7 @@ func TestWebPaneInputMapsDisplayCoordsToSourceSpace(t *testing.T) {
 func TestWebPaneInputScrollMapsToSourceSpace(t *testing.T) {
 	_, port, rec := newWebPaneInputServer(t, "pane-1", 1000, 500)
 
-	conn := dialWS(t, port, "")
+	conn := dialWebPaneDriver(t, port, "pane-1")
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id":        "pane-1",
 		"kind":           "scroll",
@@ -149,7 +164,7 @@ func TestWebPaneInputScrollMapsToSourceSpace(t *testing.T) {
 func TestWebPaneInputKeyNeedsNoMapping(t *testing.T) {
 	_, port, rec := newWebPaneInputServer(t, "pane-1", 1280, 900)
 
-	conn := dialWS(t, port, "")
+	conn := dialWebPaneDriver(t, port, "pane-1")
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id": "pane-1", "kind": "key", "key": "Enter", "modifiers": []string{"shift"},
 	})
@@ -204,7 +219,7 @@ func TestWebPaneInputFailuresAreVisible(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, port, _ := newWebPaneInputServer(t, "pane-1", 1280, 900)
-			conn := dialWS(t, port, "")
+			conn := dialWebPaneDriver(t, port, "pane-1")
 			sendWSCommand(t, conn, "webpane_input", tc.params)
 
 			data := readWSType(t, conn, "webpane_error", 5*time.Second)
@@ -221,7 +236,7 @@ func TestWebPaneInputFailuresAreVisible(t *testing.T) {
 func TestWebPaneInputRejectsUnknownSourceSize(t *testing.T) {
 	_, port, _ := newWebPaneInputServer(t, "pane-1", 0, 0)
 
-	conn := dialWS(t, port, "")
+	conn := dialWebPaneDriver(t, port, "pane-1")
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id": "pane-1", "kind": "click",
 		"x": 10.0, "y": 10.0, "display_width": 100.0, "display_height": 100.0,

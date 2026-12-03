@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // U-27 Q6 (founder 2026-11-05, AI analysis): Books stays software the owner
@@ -17,6 +19,7 @@ import (
 // statement) and L6 (no tax advice on the owner's own position: general rules
 // and GOV.UK pointers only); E-136: it says it can be wrong.
 func TestNoPackageSaysAccountant(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	err := filepath.WalkDir("../../packages", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -42,6 +45,7 @@ func TestNoPackageSaysAccountant(t *testing.T) {
 }
 
 func TestBookkeepingSkillKeepsItsLimits(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	pkg, err := os.ReadFile("../../packages/bookkeeping/rysh.pkg.yaml")
 	if err != nil {
 		t.Fatal(err)

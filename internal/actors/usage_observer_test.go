@@ -95,3 +95,23 @@ func TestUsageObserver_NilIsTheDefault(t *testing.T) {
 		t.Fatalf("spent = %d, want 2", u.spentToday("p"))
 	}
 }
+
+// TC: the observer (the org-wide reporter) gets the labels the ledger resolved
+// from the pane, so the server can show cost per agent and task; a producer's
+// own names still win. The local ledger record is not changed.
+func TestUsageObserver_GetsResolvedLabels(t *testing.T) {
+	u := newTestUsageActor()
+	o := &recordingObserver{}
+	u.SetUsageObserver(o)
+	u.setPaneLabels(&msg.MsgUsagePaneLabels{PaneID: "p", Agent: "claude", Task: "fix-login"})
+	rec := &msg.MsgUsageRecord{PaneID: "p", Model: "claude-sonnet-4-6", InTokens: 10, TS: time.Now()}
+	u.ingest(rec)
+	u.ingest(&msg.MsgUsageRecord{PaneID: "p", AgentName: "bot", Task: "nightly", Seat: "judge", Model: "claude-sonnet-4-6", InTokens: 10, TS: time.Now()})
+	if len(o.seen) != 2 || o.seen[0].AgentName != "claude" || o.seen[0].Task != "fix-login" ||
+		o.seen[1].AgentName != "bot" || o.seen[1].Task != "nightly" || o.seen[1].Seat != "judge" {
+		t.Fatalf("observer saw %+v", o.seen)
+	}
+	if rec.AgentName != "" || rec.Task != "" {
+		t.Fatalf("the ledger mutated the producer's record: %+v", rec)
+	}
+}

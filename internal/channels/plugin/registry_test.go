@@ -21,6 +21,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // writePluginDir lays out an installed-plugin (or package source) directory.
@@ -226,7 +227,7 @@ func TestInstallFromDir(t *testing.T) {
 	}
 	// Exec is executable.
 	st, _ := os.Stat(filepath.Join(p.Dir, "run.sh"))
-	if st.Mode()&0o100 == 0 {
+	if !wintest.PermHas(t, st.Mode(), 0o100, true) {
 		t.Fatalf("exec not executable: %v", st.Mode())
 	}
 	// Resolvable via the registry.

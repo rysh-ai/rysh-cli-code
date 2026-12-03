@@ -90,11 +90,13 @@ func pyClient(api *ir.API) string {
 	b.WriteString("from __future__ import annotations\n\n")
 	b.WriteString("import base64\n")
 	b.WriteString("import json\n")
+	b.WriteString("import time\n")
 	b.WriteString("import urllib.error\n")
 	b.WriteString("import urllib.parse\n")
 	b.WriteString("import urllib.request\n")
 	b.WriteString("from dataclasses import dataclass\n")
-	b.WriteString("from typing import Any, Dict, Iterator, List, Optional, Union\n\n\n")
+	b.WriteString("from typing import Any, Callable, Dict, Iterator, List, Optional, Union\n\n\n")
+	b.WriteString(pyServiceUnavailable)
 
 	fmt.Fprintf(&b, "DEFAULT_BASE_URL = %s\n\n\n", pyStr(api.BaseURL()))
 
@@ -114,13 +116,22 @@ func pyClient(api *ir.API) string {
 	b.WriteString("        api_key: Optional[str] = None,\n")
 	b.WriteString("        username: Optional[str] = None,\n")
 	b.WriteString("        password: Optional[str] = None,\n")
+	b.WriteString("        max_retries: int = 3,\n")
+	b.WriteString("        max_retry_delay: float = 60.0,\n")
+	b.WriteString("        sleep: Optional[Callable[[float], None]] = None,\n")
 	b.WriteString("    ) -> None:\n")
 	b.WriteString("        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip(\"/\")\n")
 	b.WriteString("        self.api_key = api_key\n")
 	b.WriteString("        self.username = username\n")
-	b.WriteString("        self.password = password\n\n")
+	b.WriteString("        self.password = password\n")
+	b.WriteString("        # A 503 with Retry-After (seconds) is retried up to max_retries times; each wait is\n")
+	b.WriteString("        # at least 1 s and at most max_retry_delay seconds.\n")
+	b.WriteString("        self.max_retries = max_retries\n")
+	b.WriteString("        self.max_retry_delay = max_retry_delay\n")
+	b.WriteString("        self._sleep = sleep or time.sleep\n\n")
 
 	writePyAuth(&b, api)
+	b.WriteString(pyOpenHelper)
 	writePyRequest(&b)
 	if len(streams) > 0 {
 		b.WriteString(pyStreamHelper)
@@ -386,11 +397,10 @@ func writePyRequest(b *strings.Builder) {
 	b.WriteString("        headers[\"Accept\"] = \"application/json\"\n")
 	b.WriteString("        req = urllib.request.Request(url, data=data, headers=headers, method=method)\n")
 	b.WriteString("        try:\n")
-	b.WriteString("            with urllib.request.urlopen(req) as resp:\n")
+	b.WriteString("            with self._open(req) as resp:\n")
 	b.WriteString("                raw = resp.read().decode()\n")
 	b.WriteString("        except urllib.error.HTTPError as exc:\n")
-	b.WriteString("            detail = exc.read().decode(errors=\"replace\")\n")
-	b.WriteString("            raise RuntimeError(f\"{method} {path} -> HTTP {exc.code}: {detail}\") from exc\n")
+	b.WriteString("            raise self._http_error(method, path, exc) from exc\n")
 	b.WriteString("        return json.loads(raw) if raw else None\n\n")
 }
 
@@ -619,15 +629,72 @@ const pyBinaryHelper = `    def _request_binary(
         headers["Accept"] = "application/octet-stream" if binary_response else "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req) as resp:
+            with self._open(req) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
+            raise self._http_error(method, path, exc) from exc
         if binary_response:
             return raw
         text = raw.decode()
         return json.loads(text) if text else None
+
+`
+
+// pyServiceUnavailable is the 503 error and its two helpers (module scope, always emitted).
+const pyServiceUnavailable = `class ServiceUnavailableError(RuntimeError):
+    """HTTP 503: the service has no room right now. The client already waited as the
+    server's Retry-After asked and retried up to max_retries times. retry_after is that
+    Retry-After in seconds (None when the server sent none); body is the raw answer."""
+
+    def __init__(self, message: str, retry_after: Optional[float], body: str) -> None:
+        super().__init__(message)
+        self.status = 503
+        self.retry_after = retry_after
+        self.body = body
+
+
+def _retry_after(exc: urllib.error.HTTPError) -> Optional[float]:
+    value = ((exc.headers.get("Retry-After") if exc.headers else None) or "").strip()
+    return float(value) if value.isdigit() else None
+
+
+def _error_text(detail: str) -> str:
+    try:
+        parsed = json.loads(detail)
+    except ValueError:
+        return detail
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+        return parsed["error"]
+    return detail
+
+
+`
+
+// pyOpenHelper sends a request, waiting out a 503 with Retry-After, and builds
+// the error for a failed call (always emitted).
+const pyOpenHelper = `    def _open(self, req: urllib.request.Request, timeout: Optional[float] = None) -> Any:
+        attempt = 0
+        while True:
+            try:
+                if timeout is None:
+                    return urllib.request.urlopen(req)
+                return urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                wait = _retry_after(exc) if exc.code == 503 else None
+                if wait is None or attempt >= self.max_retries:
+                    raise
+                exc.read()
+                exc.close()
+                attempt += 1
+                self._sleep(min(max(wait, 1.0), self.max_retry_delay))
+
+    def _http_error(self, method: str, path: str, exc: urllib.error.HTTPError) -> Exception:
+        detail = exc.read().decode(errors="replace")
+        if exc.code == 503:
+            return ServiceUnavailableError(
+                f"{method} {path} -> HTTP 503: {_error_text(detail)}", _retry_after(exc), detail
+            )
+        return RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}")
 
 `
 
@@ -662,10 +729,9 @@ const pyStreamHelper = `    def _stream(
         headers["Accept"] = "text/event-stream"
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
+            resp = self._open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
+            raise self._http_error(method, path, exc) from exc
         with resp:
             event, data, ev_id = "", [], None
             for raw in resp:

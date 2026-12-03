@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Provider failover (design 022 §4.1).
@@ -168,6 +169,10 @@ func (s *Server) forward(
 func (s *Server) buildUpstreamRequest(
 	r *http.Request, d Dialect, t upstreamTarget, body []byte, rest, tenant string,
 ) (*http.Request, error) {
+	// SC-E9 / ledger 434 E9-3: never forward to rysh's own gateway in local-only mode.
+	if err := localonly.CheckURL("proxy upstream", t.URL); err != nil {
+		return nil, err
+	}
 	upURL := strings.TrimRight(t.URL, "/") + "/" + rest
 	if r.URL.RawQuery != "" {
 		upURL += "?" + r.URL.RawQuery

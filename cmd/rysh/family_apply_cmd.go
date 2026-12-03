@@ -32,7 +32,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/familyapply"
 )
 
-const familyApplyUsage = "usage: rysh heymates apply [--session <name>] < manifest.json   make the session match a hosted-family manifest; prints one JSON result"
+const familyApplyUsage = "usage: rysh mates apply [--session <name>] < manifest.json   make the session match a hosted-mates manifest; prints one JSON result"
 
 // familyApplyTimeout bounds one whole apply (8 avatars, each a few
 // requests). It stays under the 60 s rysh-server gives one docker exec, so

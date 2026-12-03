@@ -313,3 +313,97 @@ func TestParseSandboxEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSandboxAI(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want sandboxArgs
+	}{
+		{[]string{"sandbox", "ai", "abc12345", "block"}, sandboxArgs{Sub: "ai", ID: "abc12345", AIOp: "block"}},
+		{[]string{"sandbox", "ai", "abc12345", "unblock"}, sandboxArgs{Sub: "ai", ID: "abc12345", AIOp: "unblock"}},
+	} {
+		got, err := parseSandboxArgs(c.args)
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%v:\n got %+v %v\nwant %+v", c.args, got, err, c.want)
+		}
+	}
+	for _, bad := range [][]string{{"sandbox", "ai"}, {"sandbox", "ai", "abc12345"}, {"sandbox", "ai", "abc12345", "off"},
+		{"sandbox", "ai", "abc12345", "block", "x"}, {"sandbox", "ai", "abc12345", "block", "--", "x"}} {
+		if _, err := parseSandboxArgs(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+	if !strings.Contains(sandboxUsage, "rysh sandbox ai <id> block|unblock") {
+		t.Error("usage does not list rysh sandbox ai")
+	}
+}
+
+// AGT (out/agt-design.md): steer and interrupt name the agent CLI they reached,
+// from the pane's program, and refuse a pane whose foreground program is a
+// shell: steering a shell would type the text in as a command.
+func TestSandboxSteerInterruptNameTheAgentAndRefuseAShell(t *testing.T) {
+	const (
+		key     = "test-only-not-a-credential"
+		shell   = "11111111-1111-4111-8111-111111111111"
+		agent   = "22222222-2222-4222-8222-222222222222"
+		unknown = "33333333-3333-4333-8333-333333333333"
+		login   = "44444444-4444-4444-8444-444444444444"
+	)
+	var posts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/panes"):
+			_, _ = io.WriteString(w, `{"panes":[`+
+				`{"id":"`+shell+`","program":"/bin/bash"},`+
+				`{"id":"`+login+`","program":"-zsh"},`+
+				`{"id":"`+agent+`","program":"claude"},`+
+				`{"id":"`+unknown+`"}]}`)
+		case r.Method == "POST":
+			posts = append(posts, strings.TrimPrefix(r.URL.Path[strings.Index(r.URL.Path, "/agents/"):], "/agents/"))
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := &hosted.Client{Conn: hosted.Conn{URL: srv.URL, APIKey: key, WorkspaceID: "ws1"}}
+	run := func(a sandboxArgs) (int, string, error) {
+		var out, errb bytes.Buffer
+		a.ID = "abc12345"
+		code, err := sandboxDo(context.Background(), c, a, strings.NewReader(""), &out, &errb)
+		return code, out.String(), err
+	}
+
+	for _, tc := range []struct {
+		name, pane, sub string
+		wantPost        string // "" = nothing may be sent
+		wantOut         string
+	}{
+		{"steer an agent", agent, "steer", agent + "/steer", "claude"},
+		{"interrupt an agent", agent, "interrupt", agent + "/interrupt", "claude"},
+		{"steer a shell", shell, "steer", "", ""},
+		{"interrupt a shell", shell, "interrupt", "", ""},
+		{"steer a login shell", login, "steer", "", ""},
+		{"an older server sends no program", unknown, "steer", unknown + "/steer", "unknown program"},
+		{"a pane not in the sandbox", "55555555-5555-4555-8555-555555555555", "steer", "", ""},
+		{"no --pane picks the first non-shell pane", "", "interrupt", agent + "/interrupt", "claude"},
+	} {
+		posts = nil
+		code, out, err := run(sandboxArgs{Sub: tc.sub, Pane: tc.pane, Text: "also lint"})
+		if tc.wantPost == "" {
+			if code == 0 || err == nil || len(posts) != 0 {
+				t.Errorf("%s: code=%d err=%v posts=%v; want a refusal and nothing sent", tc.name, code, err, posts)
+			}
+			continue
+		}
+		if code != 0 || err != nil || len(posts) != 1 || posts[0] != tc.wantPost {
+			t.Errorf("%s: code=%d err=%v posts=%v; want one POST %s", tc.name, code, err, posts, tc.wantPost)
+		}
+		if !strings.Contains(out, tc.wantOut) {
+			t.Errorf("%s: receipt %q does not name %q", tc.name, out, tc.wantOut)
+		}
+	}
+	if _, _, err := run(sandboxArgs{Sub: "steer", Pane: shell, Text: "x"}); err == nil || !strings.Contains(err.Error(), "sandbox exec") {
+		t.Errorf("the shell refusal should point at rysh sandbox exec: %v", err)
+	}
+}

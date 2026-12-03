@@ -11,8 +11,11 @@ package web
 // verification rejects anything that is not HS256 (so the "alg": "none"
 // downgrade cannot reach the signature check at all).
 //
-// There is deliberately no refresh token: the access token lives for a month
-// (AccessTokenTTL) and when it expires the browser shows the login form again.
+// There is deliberately no refresh token: the access token lives for at most
+// 90 days (AccessTokenTTL) and when it expires the browser shows the login
+// form again. Since design 119 S1 every token also names its device (jti), and
+// the device registry (devices.go) decides whether the token may be used now:
+// approved, not revoked, used within 30 days.
 
 import (
 	"crypto/hmac"
@@ -24,8 +27,9 @@ import (
 	"time"
 )
 
-// AccessTokenTTL is how long a successful login stays valid: one month.
-const AccessTokenTTL = 30 * 24 * time.Hour
+// AccessTokenTTL is a token's absolute life: 90 days (design 119). Idle
+// expiry (30 days) is the device row's last_seen, not the token.
+const AccessTokenTTL = deviceAbsoluteTTL
 
 // JWT verification failures. They are distinct so the middleware can tell an
 // expired login (show the login page again) from a forged one, but the HTTP
@@ -43,15 +47,25 @@ type jwtHeader struct {
 	Typ string `json:"typ"`
 }
 
-// jwtClaims is the payload: who logged in, when, and until when.
+// jwtClaims is the payload: who logged in, when, until when, and (since
+// design 119 S1) as which device. A token with no jti predates the device
+// registry and is refused (R-1).
 type jwtClaims struct {
 	Sub string `json:"sub"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
+	Jti string `json:"jti,omitempty"`
 }
 
-// signJWT mints an HS256 token for subject, valid for ttl from issuedAt.
+// signJWT mints an HS256 token for subject with no device (what every token
+// was before design 119 S1; tests use it to prove such tokens are refused).
 func signJWT(secret []byte, subject string, issuedAt time.Time, ttl time.Duration) (string, error) {
+	return signDeviceJWT(secret, subject, "", issuedAt, ttl)
+}
+
+// signDeviceJWT mints an HS256 token for subject on device, valid for ttl from
+// issuedAt.
+func signDeviceJWT(secret []byte, subject, device string, issuedAt time.Time, ttl time.Duration) (string, error) {
 	head, err := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	if err != nil {
 		return "", err
@@ -60,6 +74,7 @@ func signJWT(secret []byte, subject string, issuedAt time.Time, ttl time.Duratio
 		Sub: subject,
 		Iat: issuedAt.Unix(),
 		Exp: issuedAt.Add(ttl).Unix(),
+		Jti: device,
 	})
 	if err != nil {
 		return "", err

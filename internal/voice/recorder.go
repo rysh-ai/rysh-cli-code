@@ -79,23 +79,23 @@ func (r *systemRecorder) Start(ctx context.Context) error {
 		return errors.New("voice: already recording")
 	}
 
-	tmp, err := os.CreateTemp("", "rysh-voice-*.wav")
+	// VO-2: a 0600 file in a private 0700 directory, removed with it.
+	tmp, _, err := PrivateTempFile(".wav")
 	if err != nil {
 		return fmt.Errorf("voice: create temp file: %w", err)
 	}
-	r.tmpPath = tmp.Name()
-	_ = tmp.Close()
+	r.tmpPath = tmp
 
 	name, args, err := r.buildCommand(r.tmpPath)
 	if err != nil {
-		os.Remove(r.tmpPath)
+		removeRecording(r.tmpPath)
 		r.tmpPath = ""
 		return err
 	}
 
 	cmd := exec.Command(name, args...)
 	if err := cmd.Start(); err != nil {
-		os.Remove(r.tmpPath)
+		removeRecording(r.tmpPath)
 		r.tmpPath = ""
 		return fmt.Errorf("voice: start %s: %w", name, err)
 	}
@@ -125,7 +125,7 @@ func (r *systemRecorder) Stop() (string, error) {
 		return "", fmt.Errorf("voice: recording missing: %w", err)
 	}
 	if fi.Size() < 1024 {
-		os.Remove(path)
+		removeRecording(path)
 		return "", errors.New("voice: no audio captured (check microphone access/permission)")
 	}
 	return path, nil
@@ -137,7 +137,7 @@ func (r *systemRecorder) Cancel() {
 		r.cmd = nil
 	}
 	if r.tmpPath != "" {
-		os.Remove(r.tmpPath)
+		removeRecording(r.tmpPath)
 		r.tmpPath = ""
 	}
 }

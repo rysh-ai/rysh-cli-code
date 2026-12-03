@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // rysh Sandboxes client (rr-order-154 C10): the /api/v1/workspaces/:wsID/
@@ -37,6 +39,14 @@ type Sandbox struct {
 		User    string `json:"user"`
 		HostKey string `json:"host_key"`
 	} `json:"ssh,omitempty"`
+	// Units is the size in billing units; PricePerHour is set only while
+	// hosted billing is on (BP contract v2 D).
+	Units        int    `json:"units,omitempty"`
+	PricePerHour *Price `json:"price_per_hour,omitempty"`
+	// ClaudeSignin (C1-SUB): the sandbox may hold its creator's own Claude
+	// sign-in, made inside it. A bool only: no credential ever reaches rysh.
+	ClaudeSignin bool     `json:"claude_signin,omitempty"`
+	Agents       []string `json:"agents,omitempty"`
 }
 
 // SandboxCreateOptions is what a caller may choose at create.
@@ -46,7 +56,6 @@ type SandboxCreateOptions struct {
 	SSHPublicKey string `json:"ssh_public_key,omitempty"`
 	LLMProvider  string `json:"llm_provider,omitempty"`
 	LLMModel     string `json:"llm_model,omitempty"`
-	LLMAPIKey    string `json:"llm_api_key,omitempty"` // request body only
 	FromSnapshot string `json:"from_snapshot,omitempty"`
 	// Environment, the sandbox's own variables and secrets, and its egress
 	// policy (boat-secrets' environments). Secret values: request body only.
@@ -54,6 +63,13 @@ type SandboxCreateOptions struct {
 	Env         map[string]string `json:"env,omitempty"`
 	Secrets     []SandboxSecret   `json:"secrets,omitempty"`
 	Egress      *SandboxEgress    `json:"egress,omitempty"`
+	// AlwaysOn (FL-2): no idle suspend, and the server restarts the
+	// sandbox's agents after a restart; refused past the account's cap.
+	AlwaysOn bool `json:"always_on,omitempty"`
+	// ClaudeSignin (C1-SUB): the customer signs in to Claude Code inside the
+	// sandbox; with it the server requires Agents ["claude"].
+	ClaudeSignin bool     `json:"claude_signin,omitempty"`
+	Agents       []string `json:"agents,omitempty"`
 }
 
 // SandboxSecret is one secret value for a create: an env var, or a file at
@@ -112,19 +128,74 @@ func (c *Client) agentPath(id, pane, verb string) (string, error) {
 	return c.sandboxPath(id, "agents/"+pane+"/"+verb)
 }
 
-// SandboxCreate starts a sandbox.
+// sandboxCreateTimeout is how long a create waits: the server's own bound for
+// one (edge 300 s: boot slot 60 s + guest agent 180 s) plus a margin.
+var sandboxCreateTimeout = 330 * time.Second
+
+// ErrStillBooting is a create the client stopped waiting for (its timeout, or
+// a 504) while the server goes on: the sandbox was found by its name and is
+// returned as it is now.
+var ErrStillBooting = errors.New("the sandbox is still booting")
+
+// SandboxCreate starts a sandbox. It waits up to the server's boot bound. If
+// the answer does not come in time (or is a 504), it re-sends the same POST
+// with the same Idempotency-Key once, and the server answers the sandbox it
+// already made for that key; failing that, a named sandbox is looked up by
+// its name. Either way a sandbox still starting is returned with
+// ErrStillBooting, so a create the server finishes is never left unseen.
 func (c *Client) SandboxCreate(ctx context.Context, o SandboxCreateOptions) (Sandbox, error) {
+	key := http.Header{"Idempotency-Key": {idemKey()}}
 	var sb Sandbox
-	err := c.do(ctx, http.MethodPost, c.sandboxesPath(), o, http.Header{"Idempotency-Key": {idemKey()}}, &sb, o.LLMAPIKey)
+	err := c.do(withCallTimeout(ctx, sandboxCreateTimeout), http.MethodPost, c.sandboxesPath(), o, key, &sb)
+	if err == nil || ctx.Err() != nil || !createGaveUp(err) {
+		return sb, err
+	}
+	// The same key: the server's answer for the run it already made.
+	var again Sandbox
+	if rerr := c.do(ctx, http.MethodPost, c.sandboxesPath(), o, key, &again); rerr == nil && again.ID != "" {
+		if again.State == "running" {
+			return again, nil
+		}
+		return again, ErrStillBooting
+	}
+	if strings.TrimSpace(o.Name) == "" {
+		return sb, err
+	}
+	list, lerr := c.SandboxList(ctx)
+	if lerr != nil {
+		return sb, err
+	}
+	for _, s := range list {
+		if s.Name == o.Name && s.State != "deleted" && s.State != "stopped" {
+			return s, ErrStillBooting
+		}
+	}
 	return sb, err
+}
+
+// createGaveUp is a create the client stopped waiting for while the server
+// may go on: its own timeout, a dropped connection, or a 504 from the edge.
+func createGaveUp(err error) bool {
+	var ae *APIError
+	return isTimeout(err) || isDropped(err) || (errors.As(err, &ae) && ae.Status == http.StatusGatewayTimeout)
 }
 
 // SandboxList lists the workspace's sandboxes.
 func (c *Client) SandboxList(ctx context.Context) ([]Sandbox, error) {
+	return c.SandboxListDeleted(ctx, false)
+}
+
+// SandboxListDeleted lists them, with includeDeleted also the deleted ones
+// (state "deleted": gone, disk wiped).
+func (c *Client) SandboxListDeleted(ctx context.Context, includeDeleted bool) ([]Sandbox, error) {
 	var out struct {
 		Sandboxes []Sandbox `json:"sandboxes"`
 	}
-	err := c.do(ctx, http.MethodGet, c.sandboxesPath(), nil, nil, &out)
+	p := c.sandboxesPath()
+	if includeDeleted {
+		p += "?include_deleted=true"
+	}
+	err := c.do(ctx, http.MethodGet, p, nil, nil, &out)
 	return out.Sandboxes, err
 }
 
@@ -146,6 +217,34 @@ func (c *Client) SandboxStop(ctx context.Context, id string) (Sandbox, error) {
 }
 func (c *Client) SandboxResume(ctx context.Context, id string) (Sandbox, error) {
 	return c.sandboxCall(ctx, http.MethodPost, id, "resume")
+}
+
+// SandboxResumeOptions re-sends a sandbox's environment on resume: a stopped
+// sandbox keeps no secrets, setup script or custom API keys. Egress is not one
+// (the sandbox keeps its own). Secret values: request body only.
+type SandboxResumeOptions struct {
+	Environment        string            `json:"environment,omitempty"`
+	EnvironmentVersion int               `json:"environment_version,omitempty"`
+	Env                map[string]string `json:"env,omitempty"`
+	Secrets            []SandboxSecret   `json:"secrets,omitempty"`
+}
+
+// SandboxResumeWith resumes with o; an empty o is a plain resume (no body).
+func (c *Client) SandboxResumeWith(ctx context.Context, id string, o SandboxResumeOptions) (Sandbox, error) {
+	if o.Environment == "" && o.EnvironmentVersion == 0 && len(o.Env) == 0 && len(o.Secrets) == 0 {
+		return c.SandboxResume(ctx, id)
+	}
+	p, err := c.sandboxPath(id, "resume")
+	if err != nil {
+		return Sandbox{}, err
+	}
+	secrets := make([]string, 0, len(o.Secrets))
+	for _, s := range o.Secrets {
+		secrets = append(secrets, s.Value)
+	}
+	var sb Sandbox
+	err = c.do(ctx, http.MethodPost, p, o, nil, &sb, secrets...)
+	return sb, err
 }
 func (c *Client) SandboxDelete(ctx context.Context, id string) (Sandbox, error) {
 	return c.sandboxCall(ctx, http.MethodDelete, id, "")
@@ -235,23 +334,28 @@ func (c *Client) SandboxGetFile(ctx context.Context, id, path string) ([]byte, e
 
 // doRaw sends body as application/octet-stream and returns the raw answer.
 func (c *Client) doRaw(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	if err := localonly.Check("sandboxes"); err != nil {
+		return nil, err
+	}
 	if err := c.Conn.Validate(); err != nil {
 		return nil, err
 	}
-	var rdr io.Reader
-	if body != nil {
-		rdr = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.URL, "/")+path, rdr)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	req.Header.Set("Accept", "application/octet-stream")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/octet-stream")
-	}
-	resp, err := c.http().Do(req)
+	resp, err := c.send(ctx, func() (*http.Request, error) {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.URL, "/")+path, rdr)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		req.Header.Set("Accept", "application/octet-stream")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/octet-stream")
+		}
+		return req, nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("could not reach the server: %s", scrub(err.Error(), []string{c.APIKey}))
 	}
@@ -261,11 +365,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body []byte) ([
 		return nil, fmt.Errorf("could not read the answer: %s", scrub(err.Error(), []string{c.APIKey}))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		var e struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &e)
-		return nil, friendly(resp.StatusCode, scrub(e.Error, []string{c.APIKey}))
+		return nil, c.refused(resp.StatusCode, raw, nil)
 	}
 	if len(raw) > maxSandboxFile {
 		return nil, fmt.Errorf("the file is larger than %d bytes", maxSandboxFile)
@@ -434,10 +534,11 @@ type SandboxEnvironmentInfo struct {
 		Name string `json:"name"`
 		Path string `json:"path,omitempty"`
 	} `json:"secrets,omitempty"`
-	SetupScript string         `json:"setup_script,omitempty"`
-	Egress      *SandboxEgress `json:"egress,omitempty"`
-	CreatedBy   string         `json:"created_by,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	SetupScript string             `json:"setup_script,omitempty"`
+	Egress      *SandboxEgress     `json:"egress,omitempty"`
+	CustomAPIs  []SandboxCustomAPI `json:"custom_apis,omitempty"`
+	CreatedBy   string             `json:"created_by,omitempty"`
+	CreatedAt   time.Time          `json:"created_at"`
 }
 
 var envNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -513,4 +614,34 @@ func (c *Client) SandboxEnvironmentDelete(ctx context.Context, name string) erro
 		return err
 	}
 	return c.do(ctx, http.MethodDelete, p, nil, nil, nil)
+}
+
+// SandboxCustomAPI is a user API an environment fronts with the host's
+// credentials proxy (names and placement only; the key comes from the
+// caller's --secret of the same name at each create, to the proxy).
+type SandboxCustomAPI struct {
+	Name     string `json:"name"`
+	Upstream string `json:"upstream"`
+	Header   string `json:"auth_header,omitempty"`
+	Query    string `json:"auth_query,omitempty"`
+}
+
+// SandboxSetAIAccess blocks or allows the sandbox's AI requests (C7); the
+// new state comes back.
+func (c *Client) SandboxSetAIAccess(ctx context.Context, id string, blocked bool) (bool, error) {
+	p, err := c.sandboxPath(id, "ai-access")
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Blocked bool `json:"blocked"`
+	}
+	err = c.do(ctx, http.MethodPut, p, map[string]bool{"blocked": blocked}, nil, &out)
+	return out.Blocked, err
+}
+
+// Price is an amount in minor units (cents) of a currency.
+type Price struct {
+	AmountMinor int64  `json:"amount_minor"`
+	Currency    string `json:"currency"`
 }

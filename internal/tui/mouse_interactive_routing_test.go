@@ -5,6 +5,7 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -123,29 +124,129 @@ func TestInteractivePaneClickFocusesOtherPane(t *testing.T) {
 	}
 }
 
-// TestInteractivePaneClickOnSelfForwardsToPTY guards the other half: a click
-// INSIDE the active interactive pane must still be forwarded to its child
-// process (i.e. NOT treated as a multiplexer selection).
+// paneARect returns pane-a's content rect in buildInteractiveMultiModel.
+func paneARect(t *testing.T, m Model) paneRect {
+	t.Helper()
+	for _, r := range m.paneRects {
+		if r.paneID == "pane-a" {
+			return r
+		}
+	}
+	t.Fatalf("pane-a rect not found")
+	return paneRect{}
+}
+
+// rawInputCount subscribes to pane-a's raw input subject and returns a func
+// that reports how many messages (bytes sent to the program) arrived.
+func rawInputCount(t *testing.T, b *bus.Bus) func() int {
+	t.Helper()
+	sub, err := b.Conn().SubscribeSync(msgpkg.T("pane", "pane-a", "rawinput"))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	return func() int {
+		_ = b.Conn().Flush()
+		n := 0
+		for {
+			if _, err := sub.NextMsg(200 * time.Millisecond); err != nil {
+				return n
+			}
+			n++
+		}
+	}
+}
+
+// TestInteractivePaneClickOnSelfForwardsToPTY guards the click half: a click
+// (press + release on the same cell) INSIDE the active interactive pane still
+// reaches its program as a press and a release, and starts no selection. The
+// press is held until the release shows it was not a drag.
 func TestInteractivePaneClickOnSelfForwardsToPTY(t *testing.T) {
 	b := startTestBus(t)
 	m := buildInteractiveMultiModel(b)
-
-	var ra *paneRect
-	for i := range m.paneRects {
-		if m.paneRects[i].paneID == "pane-a" {
-			ra = &m.paneRects[i]
-		}
-	}
-	if ra == nil {
-		t.Fatalf("pane-a rect not found")
-	}
+	count := rawInputCount(t, b)
+	ra := paneARect(t, m)
 
 	press := tea.MouseMsg{X: ra.x + 1, Y: ra.y + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
 	updated, _ := m.Update(press)
+	release := tea.MouseMsg{X: ra.x + 1, Y: ra.y + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease}
+	updated, _ = updated.(Model).Update(release)
 	got := updated.(Model)
 
-	// forwardRawMouse does not set a multiplexer selection.
-	if got.selection.paneID != "" || got.selection.dragging {
-		t.Errorf("click inside active interactive pane should forward to PTY, but a multiplexer selection was started: %+v", got.selection)
+	if got.selection.active || got.selection.dragging {
+		t.Errorf("a click must not leave a selection: %+v", got.selection)
+	}
+	if n := count(); n != 2 {
+		t.Errorf("program got %d mouse messages for a click, want 2 (press + release)", n)
+	}
+}
+
+// TestInteractivePaneDragCopiesScreen is the regression test for copying from
+// a claude pane: claude turns mouse tracking on, and every drag used to go to
+// claude, so nothing was ever copied. A left drag inside the active
+// interactive pane must now select and copy the VT screen text it shows, and
+// send nothing to the program.
+func TestInteractivePaneDragCopiesScreen(t *testing.T) {
+	var copied []string
+	prev := writeClipboard
+	writeClipboard = func(s string) error { copied = append(copied, s); return nil }
+	t.Cleanup(func() { writeClipboard = prev })
+
+	b := startTestBus(t)
+	m := buildInteractiveMultiModel(b)
+	tab := &m.snapshot.Tabs[0]
+	tab.Lanes[0].PaneGroups[0].Panes[0].VTScreen = []string{
+		"\x1b[1mhello from claude\x1b[0m",
+		"second line here",
+	}
+	m.recomputePaneRects()
+	count := rawInputCount(t, b)
+	ra := paneARect(t, m)
+
+	// Row 0 of the rect is the meta line; VT row 0 is rect row 1.
+	steps := []tea.MouseMsg{
+		{X: ra.x + 0, Y: ra.y + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress},
+		{X: ra.x + 5, Y: ra.y + 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion},
+		{X: ra.x + 5, Y: ra.y + 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease},
+	}
+	var model tea.Model = m
+	for _, s := range steps {
+		model, _ = model.(Model).Update(s)
+	}
+
+	want := "hello from claude\nsecond"
+	if len(copied) != 1 || copied[0] != want {
+		t.Fatalf("copied %q, want [%q]", copied, want)
+	}
+	if n := count(); n != 0 {
+		t.Errorf("a drag sent %d mouse messages to the program, want 0", n)
+	}
+	// The highlight is drawn over the same rows.
+	view := model.(Model).View()
+	if !strings.Contains(view, "hello from claude") {
+		t.Errorf("view lost the selected text while highlighted")
+	}
+}
+
+// TestInteractivePaneAltDragForwards keeps an escape hatch for programs that
+// use drags themselves (vim visual mode): Alt+drag goes to the program.
+func TestInteractivePaneAltDragForwards(t *testing.T) {
+	b := startTestBus(t)
+	m := buildInteractiveMultiModel(b)
+	count := rawInputCount(t, b)
+	ra := paneARect(t, m)
+
+	var model tea.Model = m
+	for _, s := range []tea.MouseMsg{
+		{X: ra.x + 1, Y: ra.y + 1, Alt: true, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress},
+		{X: ra.x + 4, Y: ra.y + 2, Alt: true, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion},
+		{X: ra.x + 4, Y: ra.y + 2, Alt: true, Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease},
+	} {
+		model, _ = model.(Model).Update(s)
+	}
+	if sel := model.(Model).selection; sel.active || sel.dragging {
+		t.Errorf("Alt+drag started a rysh selection: %+v", sel)
+	}
+	if n := count(); n != 3 {
+		t.Errorf("Alt+drag sent %d mouse messages to the program, want 3", n)
 	}
 }

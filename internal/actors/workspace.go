@@ -5,6 +5,7 @@ package actors
 import (
 	"fmt"
 	"log/slog"
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/bus"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/rysh-ai/rysh-cli-shared/provider"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/activation"
 	"github.com/rysh-ai/rysh-cli-code/internal/agentic"
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
@@ -23,6 +25,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/gateway"
 	"github.com/rysh-ai/rysh-cli-code/internal/hooks"
 	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/llms"
 	"github.com/rysh-ai/rysh-cli-code/internal/meeting"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	coord "github.com/rysh-ai/rysh-cli-code/internal/peercoord"
@@ -50,7 +53,19 @@ type tabInfo struct {
 //
 // All fields are unguarded -- the proto.actor mailbox guarantees sequential Receive().
 type WorkspaceActor struct {
+	// browserReg is the pane browser registry the MCP gate consults (design
+	// 120 B-3); nil → browserpane.Default. Tests only.
+	browserReg  *browserpane.Registry
 	peerRuntime *coord.Runtime
+	// review serves ##review and the web panel's diff_files / diff_file /
+	// comment_list (review.go); made on first use.
+	review *reviewService
+	// Session manifest (workspace_session_manifest.go): the one read at start,
+	// and the last one written with the body it was compared by.
+	bootManifest     *sessionManifest
+	lastManifest     *sessionManifest
+	lastManifestBody []byte
+	cronHealDone     bool
 	// ansaDisp runs ANSA routes off this actor's goroutine (ansa_dispatch.go).
 	// Created on first use by ansaDispatch.
 	ansaDisp     *ansaDispatcher
@@ -70,12 +85,21 @@ type WorkspaceActor struct {
 	// command that produced it. Safe unguarded because the mailbox serialises
 	// every touch; the goroutine it closes over never reads this field.
 	pendingUserCommand func() (string, error)
+	// cliFrom is the issuing pane of the `rysh exec` command being dispatched
+	// (SC-E3 lineage; self-asserted, resolved to an existing pane). Set and
+	// cleared around one synchronous dispatch.
+	cliFrom string
 
 	// inputTyped is true only while handleSubmitInput routes input a person
 	// typed (not MsgSubmitInput.Programmatic). Like ryshFail it lives here to
 	// reach a ## handler through a fixed signature; set and cleared around one
 	// routeInput call, and safe unguarded for the same reason.
 	inputTyped bool
+	// relayedRysh is true while a #### command relayed from outside this
+	// daemon runs (MsgExecRyshOnPane); relayedRyshPane is its target pane.
+	// Set and cleared by withRelayedRysh.
+	relayedRysh     bool
+	relayedRyshPane string
 
 	cfg     config.Config
 	pub     *msg.NATSPublisher
@@ -99,6 +123,10 @@ type WorkspaceActor struct {
 	// ("provider/name"), "" when the session runs on the config default. The
 	// actual model override lives in agSetup.SessionLLM; this is display state.
 	sessionLLMRef string
+	// llmRegistry caches the .rysh/llms listing the snapshot names
+	// (snapshotModels), read at most once per llmRegistryTTL.
+	llmRegistry   []llms.ModelSpec
+	llmRegistryAt time.Time
 	// modelBindings holds the workspace/tab/lane/stack levels of the model
 	// hierarchy, keyed by modelScopeKey (see model_scope.go). The session
 	// level lives in agSetup.SessionLLM and the pane level in the PaneActor,
@@ -184,6 +212,13 @@ type WorkspaceActor struct {
 	// DAEMON STARTED", which is exactly a daemon's lifetime. Persisting it
 	// would make the next stop/start think the work was already done.
 	nativeResumed map[string]bool
+
+	// activationTried holds the server origins this daemon already sent its
+	// A1 report to (or tried): one try per server per process. The tests set
+	// activationReporter and wait on activationWG.
+	activationTried    map[string]bool
+	activationReporter *activation.Reporter
+	activationWG       sync.WaitGroup
 
 	// KV persistence debounce. persistToKV marks the workspace dirty and writes
 	// at most once per workspaceKVInterval, coalescing bursts of structural
@@ -311,6 +346,9 @@ type WorkspaceActor struct {
 	// Governance proxy (design 001) — loopback proxy for wrapped-CLI provider
 	// traffic. Owned directly (HTTP server on its own goroutines); nil when off.
 	proxyServer *proxy.Server
+	// proxyLastAddr is the address the proxy last listened on, so ##proxy
+	// off/on keeps the endpoint panes were given (proxyStartAddr).
+	proxyLastAddr string
 	// knownSecretsSeeded is set once Started has seeded SecretNAT's known
 	// tier; a proxy started before that holds requests until it is.
 	knownSecretsSeeded bool
@@ -322,10 +360,26 @@ type WorkspaceActor struct {
 	// centralPolicyPath is where the policy document pulled from rysh-server is
 	// cached (design 023 §4.7). Empty until one has been pulled.
 	centralPolicyPath string
+	// centralPolicySeen is centralPolicyPath for goroutines off the actor
+	// (the review door's merge gate, SC-C2).
+	centralPolicySeen atomic.Pointer[string]
 
 	// Policy-as-code (design 013) — repo-level .rysh/policy.yaml, loaded at
 	// session start (fail-closed). Never nil after Started.
 	policy *policy.Policy
+	// mcpApproval is the open MCP approval waits and the cool-off record
+	// (T3-5b, workspace_mcp_approval.go); made once, used off the loop too.
+	mcpApproval     *mcpApprovalState
+	mcpApprovalOnce sync.Once
+	// managed is the managed: section last applied (SC-E8).
+	managed managedState
+
+	// selfShareID is this session's own relay share (##share session, design
+	// 119 S3); never persisted, so a restart does not bring it back.
+	selfShareID  string
+	selfShareCtl selfShareControl
+	// selfShareRouteKey is that share's SS-5 route key, in memory only.
+	selfShareRouteKey []byte
 
 	// Lifecycle hooks (gap G8) — .rysh/hooks.yaml, loaded at session start
 	// next to the policy (fail-closed for pre-tool). Never nil after Started.
@@ -408,6 +462,19 @@ type WorkspaceActor struct {
 	// resolved upstream config (its own api_key). nil when this workspace's
 	// upstream is not enabled. Limits are thus enforced per-workspace.
 	limitChecker *limits.Checker
+	// T1b team approvals: the runner and its upstream connection (owned by
+	// the mailbox once adopted), and which panes are shared upstream (kept by
+	// the share registry, read by the runner's policy).
+	teamApprovals     *teamApprovalsRunner
+	teamApprovalsConn *nats.Conn
+	// PWA C2: phone replies into panes that need you (pane_reply.go).
+	agentAPI        *agentAPIWire // SC-C3 hosted agent API runner (agent_api_wire.go)
+	paneReplies     *paneReplyRunner
+	paneRepliesConn *nats.Conn
+	// SC-C5b B1: read-only phone views of a pane that waits (pane_view.go).
+	paneViews     *paneViewRunner
+	paneViewsConn *nats.Conn
+	paneShares    *paneShareIndex
 
 	// Resource counters for subscription limit enforcement.
 	// Updated on every create/delete so limit checks are O(1).
@@ -429,11 +496,20 @@ type WorkspaceActor struct {
 	cronTickStop chan struct{}
 	// cronNow, when set, replaces time.Now for scheduling decisions (tests).
 	cronNow func() time.Time
+	// roleTaskSend, when set, replaces sending a role task's prompt to the
+	// humanoid registry (tests).
+	roleTaskSend func(*msg.MsgHumanoidPrompt)
 
 	// Inbound webhook triggers (gap06), primary workspace only like cron.
 	// triggerDispatch, when set, replaces the mailbox hand-off (tests).
 	triggers        *triggerService
 	triggerDispatch func(trigger.FireRequest) trigger.FireResult
+	// triggerReplier posts ##trigger done replies (nil: the real trackers);
+	// triggerReplySend, when set, catches the result instead of the mailbox (tests).
+	triggerReplier   triggerReplier
+	triggerReplySend func(*triggerReplyMsg)
+	// triggerReplyLimit caps progress and --ack notes per ticket (SC-E5).
+	triggerReplyLimit trigger.ReplyLimiter
 }
 
 // NewWorkspaceActor creates a new WorkspaceActor. It is spawned as a child of
@@ -529,6 +605,11 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		ctx.Respond(w.peerKey(m.name))
 	case *peerFeedAlert:
 		w.handlePeerFeedAlert(m.conn, m.message)
+	case *boatMovedMsg:
+		w.onBoatMoved(m)
+	case *boatFleetMovedMsg:
+		w.onBoatFleetMoved(m)
+
 	case *autoRunDoneMsg:
 		// Supervised ##auto run ended — advance the --each queue or fire the
 		// on_success chain (workspace_auto_chain.go). In-process only.
@@ -543,6 +624,7 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 	case *actor.Started:
 		w.actorSystem = ctx.ActorSystem()
 		w.selfPID = ctx.Self()
+		w.setActivationNotice()
 		w.br = bridge.New(w.nc, ctx.Self(), ctx.ActorSystem(), w.pub.Codecs())
 		// Only the active workspace subscribes to the session-scoped ws.*
 		// subjects; inactive workspaces still build their full subtree (their
@@ -562,6 +644,12 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// tab-scoped secrets.
 		if w.spawnRegistries {
 			w.startGovernance(ctx)
+		}
+
+		// The session manifest (session-persist): read before the panes are
+		// restored so each one can fill what KV fails to bring back.
+		if w.spawnRegistries {
+			w.loadStartupManifest()
 		}
 
 		bootstrapped := false
@@ -624,8 +712,14 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 			if w.agSetup != nil && w.agSetup.Forge != nil {
 				forgeRunner = w.agSetup.Forge
 			}
+			if w.paneShares == nil {
+				w.paneShares = newPaneShareIndex()
+			}
 			shareRegProps := actor.PropsFromProducer(func() actor.Actor {
-				return NewShareRegistryActor(w.sessionName, w.cfg.Upstream, w.pub, w.nc, ctx.ActorSystem(), w.spawnRegistries, forgeRunner)
+				r := NewShareRegistryActor(w.sessionName, w.cfg.Upstream, w.pub, w.nc, ctx.ActorSystem(), w.spawnRegistries, forgeRunner)
+				r.paneShares = w.paneShares
+				r.ryshDir = w.cfg.RyshDir
+				return r
 			})
 			w.shareRegistryPID = ctx.Spawn(shareRegProps)
 
@@ -797,6 +891,15 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// CheckCreate allows until they load. Pane counts (resourceUsage) are
 		// already tracked per-workspace.
 		w.initLimitChecker(ctx)
+		// T1b team approvals: off unless upstream is on, the workspace is a
+		// trusted Team workspace and the server minted this daemon's id.
+		w.startTeamApprovals()
+		// PWA C2: phone replies, with notify.needs_you.push: rysh.
+		w.startPaneReplies()
+		// SC-C5b B1: phone views of a waiting pane, same switch.
+		w.startPaneViews()
+		// SC-C3: the hosted agent API, with upstream.agent_api read|steer.
+		w.startAgentAPI()
 
 		// Auto-start the web server if configured. This is what makes a session
 		// come back serving the same address, behind the same login, at the same
@@ -825,12 +928,40 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 	case *triggerFireMsg:
 		w.handleTriggerFireMsg(ctx, m)
 
+	case *triggerReplyMsg:
+		w.handleTriggerReplyMsg(m)
+
 	case *cronTickMsg:
 		w.handleCronTick(ctx)
 		w.triggerTick()
 		// Shares live on the primary workspace, as the cron ticker does, so
 		// its minute tick doubles as the share reconciler.
 		w.reapOrphanedShares()
+
+	case *teamApprovalsStartedMsg:
+		w.adoptTeamApprovals(m)
+
+	case *teamApprovalsPaneNameReq:
+		ctx.Respond(w.teamApprovalsPaneName(m.paneID))
+
+	case *paneRepliesStartedMsg:
+		w.adoptPaneReplies(m)
+
+	case *paneViewsStartedMsg:
+		w.adoptPaneViews(m)
+
+	case *paneNeedsYouReq:
+		ctx.Respond(w.paneNeedsYouNow(m.paneID))
+
+	case *agentAPIStartedMsg:
+		w.adoptAgentAPI(m)
+
+	case *agentAPIGateReq:
+		reason, rule := evaluateMCPGate(w.policy, m.m)
+		ctx.Respond(agentAPIGateReply{reason: reason, rule: rule})
+
+	case *agentAPIPaneReq:
+		ctx.Respond(w.agentAPIPane(m.ref))
 
 	case *centralPolicyMsg:
 		// A central policy document arrived (design 023 §4.7). Handed to the
@@ -851,6 +982,10 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// spend that never reached the server is spend the org-wide ceiling
 		// silently forgives.
 		w.stopLedgerClient()
+		w.stopTeamApprovals()
+		w.stopPaneReplies()
+		w.stopPaneViews()
+		w.stopAgentAPI()
 		w.stopAllReplays()
 		if w.replay != nil {
 			w.replay.Stop()
@@ -1014,11 +1149,18 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// pause, ←/→ seek, +/- speed. Only honoured for the active replay pane.
 		w.handleReplayControl(m)
 
+	case *activationAgentStarted:
+		w.noteAgentStarted(m.paneID)
+
 	case *msg.MsgPaneStopped:
 		// Every close path lands here (keyboard close, group/lane/tab cascade,
 		// CLI delete): closing the dedicated replay pane stops its playback.
 		w.stopReplayIfPaneClosed(m.PaneID)
 		w.meetingPaneStopped(m.PaneID)
+		dropAgentSecretDir(m.PaneID) // E1-CX: no one-shot file outlives its pane
+		// N3-CX: a closed ##opencode pane's server ends with its TUI (the
+		// lease); its password is forgotten here.
+		forgetOpenCodeServer(m.PaneID)
 
 	case *msgMeetingPaneCreate:
 		w.handleMeetingPaneCreate(m)
@@ -1033,6 +1175,20 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 
 	case *MsgMirrorTabUpdate:
 		w.applyMirrorTabUpdate(m)
+
+	case *MsgMirrorFollowFocus:
+		// SC-C4 part C: move this viewer's own view with the sharer.
+		if mt := w.mirrorTabByShareID(m.ShareID); applyFollowFocus(mt, m.PaneID) {
+			w.invalidateSnapshotCaches()
+			w.notifyMirrorDirty(m.ShareID)
+			w.syncMirrorWatch()
+		}
+
+	case *MsgMirrorPresence:
+		if mt := w.mirrorTabByShareID(m.ShareID); mt != nil {
+			mt.presence, mt.meUserID = m.Data, m.MeUserID
+			w.publishMirrorPresence(mt)
+		}
 
 	case *MsgMirrorPaneVTUpdate:
 		w.applyMirrorPaneVT(m)
@@ -1263,12 +1419,22 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 	case *msg.MsgExecRyshOnPane:
 		// A #### command relayed from a remote subscriber: run it on the named
 		// source pane exactly as if "##<command>" had been typed there.
-		w.runRyshCommandOut(ctx, m.PaneID, "", "##"+m.Command)
+		// The relay is an outside party, not the owner (SR-5).
+		w.withRelayedRysh(m.PaneID, func() { w.runRyshCommandOut(ctx, m.PaneID, "", "##"+m.Command) })
+
+	case *selfShareEvent:
+		// In-process only (from this workspace's share registry), never
+		// ws.inbox, which any bus client may publish to: design 119 S3.
+		w.handleSelfShareEvent(m)
 
 	case *msg.MsgMirrorTabOp:
 		// A structural op relayed from a mirror-tab subscriber: apply it to the
 		// shared source tab (alias generated here; targeted by tab id).
 		w.applyMirrorTabOp(m)
+
+	case *msg.MsgTaskSetupInPane:
+		// The setup line of a task workspace, once its pane exists (task_workspace.go).
+		w.handleTaskSetupInPane(m)
 
 	case *msg.MsgLaunchClaudeInPane:
 		// The second half of `##pane new --claude`, once the pane it created
@@ -1334,8 +1500,18 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		switch inner := m.Inner.(type) {
 		case *msg.MsgMeetingCommand:
 			w.handleMeeting(ctx, inner.Command, m)
+		case *msg.MsgShareControlRequest:
+			w.handleShareControlRequest(inner, m)
+		case *msg.MsgShareFollowRequest:
+			_ = m.Reply(w.shareFollowRequest(inner))
+		case *msg.MsgArtifactPublishRequest:
+			w.handleArtifactPublishRequest(inner, m)
+		case *msg.MsgTaskWorkspaceCommand:
+			_ = m.Reply(w.taskWorkspaceCommand(inner))
 		case *msg.MsgMeetingToken:
 			w.handleMeetingToken(inner, m)
+		case *msg.MsgUsageHistoryRequest:
+			w.handleUsageHistoryRequest(inner, func(r *msg.MsgUsageHistoryReply) { _ = m.Reply(r) })
 		case *msg.MsgGetWorkspaceSnapshot:
 			// LayoutOnly is the TUI's event-driven layout fetch (per-pane content
 			// is streamed separately). Internal callers (sharing/CLI/web) leave it
@@ -1492,8 +1668,12 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// `rysh mcp serve` asks here before every write (design 067): the
 		// verdict comes from the policy this workspace loaded, and the
 		// attempt is audited either way.
+		// A call that may wait for the human (T3-5b) is answered from its own
+		// goroutine (workspace_mcp_approval.go).
 		case *msg.MsgCLIMCPGate:
-			_ = m.Reply(w.handleCLIMCPGate(inner))
+			w.dispatchCLIMCPGate(m, inner)
+		case *msg.MsgCLIMCPRedact:
+			_ = m.Reply(w.handleCLIMCPRedact(inner))
 		// `rysh family apply` (design 093 H2): a pane's agent profile with the
 		// prompt as text, never a path. Its own message for the reason the
 		// board's are: no focus, no echo, no token-parsing of the prompt.

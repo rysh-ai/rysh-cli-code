@@ -32,13 +32,22 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/nats-io/nats.go"
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -59,9 +68,30 @@ const (
 )
 
 // rollupKey is the (tenant, day) the server table is keyed on.
+// maxLabel bounds an agent/task label sent to the server (TC; client text).
+const maxLabel = 64
+
+// cutLabel cuts on a rune boundary at no more than maxLabel bytes (the
+// server also cleans labels; a split rune there was refused before it did).
+func cutLabel(s string) string {
+	if len(s) <= maxLabel {
+		return s
+	}
+	cut := maxLabel
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// rollupKey: one rollup per tenant, day and CF labels (agent, task, seat:
+// TC's cost per agent, task and member).
 type rollupKey struct {
 	tenant string
 	date   string
+	agent  string
+	task   string
+	seat   string
 }
 
 // lease is one outstanding grant for a scope.
@@ -111,6 +141,9 @@ type LedgerClient struct {
 	// spend cap is workspace-wide, so this is one counter, not one per scope.
 	unreportedMicroUSD int64
 	seq                int64
+	upPub              *msg.NATSPublisher // GW-FWD: the upstream connection's publisher
+	upConn             *nats.Conn         // and the connection, closed by Stop
+	seqFile            string             // the last seq sent, kept across restarts ("" = none)
 	leases             map[string]*lease
 
 	// policy is the last-known-good central document (023 §4.7).
@@ -123,6 +156,20 @@ type LedgerClient struct {
 	// must not touch actor state directly — it is expected to hand the work to
 	// the owning actor's mailbox.
 	policyHook func([]byte)
+	// policyApplied is the central policy version this daemon last applied
+	// ("v<n>") or "failed"; sent on each policy pull (SC-E8 design §2.2 item 4).
+	policyApplied string
+
+	// T-1 usage history (ledger_history.go): the day-totals builder, the
+	// admin's setting as last read, whether a full window went out since it
+	// turned on, and the days queued for the next batch.
+	historySource func(days int) []sharedmsg.GatewayModelDay
+	historyOn     bool
+	historySent   bool
+	pendingDays   []sharedmsg.GatewayModelDay
+	limitsSource  func() []sharedmsg.GatewayLimitReading // T3-6
+	pendingLimits []sharedmsg.GatewayLimitReading
+	machineKey    string
 
 	stop chan struct{}
 	done chan struct{}
@@ -154,17 +201,115 @@ func New(cfg config.UpstreamConfig, daemonID string, pub *msg.NATSPublisher) *Le
 		done:     make(chan struct{}),
 	}
 	c.publish = func(b *sharedmsg.MsgGatewayUsageBatch) error {
-		if c.pub == nil {
+		c.mu.Lock()
+		up := c.upPub
+		c.mu.Unlock()
+		if up == nil {
 			return errNoPublisher
 		}
-		return c.pub.SendGatewayUsage(b)
+		// GW-FWD: the server consumes batches from the upstream connection,
+		// where the proxy's client ACL allows only "ws.<workspace-uuid>." —
+		// so the subject is unprefixed, and a plain PUB (no headers).
+		return up.Send(UpstreamUsageSubject(b.WorkspaceID), b)
 	}
 	return c
 }
 
+// UpstreamUsageSubject is the subject a batch is published on over the
+// upstream connection: ws.<workspace-uuid>.gateway.usage, without the local
+// session prefix (GW-FWD; server-core's contract).
+func UpstreamUsageSubject(workspaceID string) string {
+	return "ws." + workspaceID + ".gateway.usage"
+}
+
+// SetUpstream gives the client the upstream (server) connection its batches
+// go out on, and the client owns it from then on: Stop closes it after the
+// last flush (a connection that arrives after Stop is closed at once). Until
+// it is set, a flush keeps its batch pending.
+func (c *LedgerClient) SetUpstream(nc *nats.Conn) {
+	if c == nil || nc == nil {
+		return
+	}
+	select {
+	case <-c.stop:
+		nc.Close()
+		return
+	default:
+	}
+	c.mu.Lock()
+	c.upPub = msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
+	c.upConn = nc
+	c.mu.Unlock()
+}
+
+// SetSeqFile names the file that keeps this daemon's last sent seq across
+// restarts (the rysh dir's gateway/seq-<daemon id>).
+func (c *LedgerClient) SetSeqFile(path string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.seqFile = path
+	c.mu.Unlock()
+}
+
+// SeqFileName is a daemon id made safe as a file name.
+func SeqFileName(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// readSeq is the stored high-water mark (0 when there is none).
+func readSeq(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// writeSeq stores seq as the high-water mark (temp file + rename, mode 0600).
+func writeSeq(path string, seq int64) {
+	if path == "" {
+		return
+	}
+	if err := privfile.MkdirAllOwnerOnly(filepath.Dir(path)); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// Stopped is closed once Stop has been called (the dialler's cue to give up).
+func (c *LedgerClient) Stopped() <-chan struct{} { return c.stop }
+
+// pendingCount is how many rollups wait for the next flush.
+func (c *LedgerClient) pendingCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pending)
+}
+
 // errNoPublisher keeps a batch pending rather than dropping it when the daemon
-// has no broker connection yet — the same path a publish failure takes.
-var errNoPublisher = errors.New("gateway: no NATS publisher")
+// has no upstream connection yet — the same path a publish failure takes.
+var errNoPublisher = errors.New("gateway: no upstream connection yet")
 
 // Enabled reports whether the control plane is active. Both switches must be
 // on AND the connection details must be present: a half-configured upstream
@@ -218,6 +363,13 @@ func (c *LedgerClient) Stop() {
 		close(c.stop)
 	}
 	<-c.done
+	c.mu.Lock()
+	up := c.upConn
+	c.upConn, c.upPub = nil, nil
+	c.mu.Unlock()
+	if up != nil {
+		up.Close()
+	}
 }
 
 func (c *LedgerClient) loop() {
@@ -226,6 +378,8 @@ func (c *LedgerClient) loop() {
 	defer flush.Stop()
 	poll := time.NewTicker(policyPollFreq)
 	defer poll.Stop()
+	history := time.NewTicker(HistoryInterval)
+	defer history.Stop()
 	for {
 		select {
 		case <-c.stop:
@@ -236,6 +390,11 @@ func (c *LedgerClient) loop() {
 			c.Flush()
 		case <-poll.C:
 			c.PullPolicy(context.Background())
+		case <-history.C:
+			if c.PullHistorySetting(context.Background()) {
+				c.QueueHistory()
+				c.Flush()
+			}
 		}
 	}
 }
@@ -256,12 +415,15 @@ func (c *LedgerClient) Record(rec msg.MsgUsageRecord) {
 	if ts.IsZero() {
 		ts = c.now()
 	}
-	key := rollupKey{tenant: rec.Tenant, date: ts.UTC().Format("2006-01-02")}
+	key := rollupKey{tenant: rec.Tenant, date: ts.UTC().Format("2006-01-02"), agent: cutLabel(rec.AgentName), task: cutLabel(rec.Task)}
+	if msg.ValidUsageSeat(rec.Seat) {
+		key.seat = rec.Seat
+	}
 
 	c.mu.Lock()
 	r, ok := c.pending[key]
 	if !ok {
-		r = &sharedmsg.GatewayUsageRollup{Tenant: key.tenant, UsageDate: key.date}
+		r = &sharedmsg.GatewayUsageRollup{Tenant: key.tenant, UsageDate: key.date, Agent: key.agent, Task: key.task, Seat: key.seat}
 		c.pending[key] = r
 	}
 	r.InTokens += int64(rec.InTokens)
@@ -294,7 +456,7 @@ func (c *LedgerClient) Flush() {
 		return
 	}
 	c.mu.Lock()
-	if len(c.pending) == 0 {
+	if len(c.pending) == 0 && len(c.pendingDays) == 0 && len(c.pendingLimits) == 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -302,18 +464,43 @@ func (c *LedgerClient) Flush() {
 	for _, r := range c.pending {
 		rollups = append(rollups, *r)
 	}
+	if c.seq == 0 {
+		// Seeded from the clock (ms * 1000) and kept above the last seq this
+		// daemon id sent (its high-water mark, in case the clock stepped
+		// back), so a restarted daemon never repeats one and the server's
+		// (daemon_id, seq) seen-set never drops a batch as a replay.
+		c.seq = c.now().UnixMilli() * 1000
+		if hw := readSeq(c.seqFile); hw >= c.seq {
+			c.seq = hw
+		}
+	}
 	c.seq++
 	seq := c.seq
 	pending := c.pending
 	c.pending = map[rollupKey]*sharedmsg.GatewayUsageRollup{}
 	c.calls = 0
+	days, limits := c.pendingDays, c.pendingLimits
+	c.pendingDays, c.pendingLimits = nil, nil
+	machine := ""
+	if len(days) > 0 || len(limits) > 0 {
+		machine = c.machineKey
+	}
 	c.mu.Unlock()
 
 	batch := &sharedmsg.MsgGatewayUsageBatch{
 		DaemonID: c.daemonID, Seq: seq, WorkspaceID: c.cfg.Workspace,
-		Rollups: rollups, SentAt: c.now(),
+		Rollups: rollups, ModelDays: days, MachineKey: machine, Limits: limits, SentAt: c.now(),
 	}
-	if err := c.publish(batch); err != nil {
+	err := c.publish(batch)
+	if err == nil {
+		writeSeq(c.seqFile, seq)
+		if len(days) > 0 {
+			c.mu.Lock()
+			c.historySent = true
+			c.mu.Unlock()
+		}
+	}
+	if err != nil {
 		slog.Warn("gateway: usage batch publish failed, keeping it for the next flush",
 			"seq", seq, "err", err)
 		c.mu.Lock()
@@ -328,6 +515,12 @@ func (c *LedgerClient) Flush() {
 				continue
 			}
 			c.pending[k] = r
+		}
+		if c.pendingDays == nil && c.historyOn {
+			c.pendingDays = days // absolute totals: unless newer ones were queued, these go next
+		}
+		if c.pendingLimits == nil && c.historyOn {
+			c.pendingLimits = limits // newest readings: the same rule
 		}
 		c.seq-- // the batch never went out; do not burn the sequence number
 		c.mu.Unlock()
@@ -530,6 +723,9 @@ func (c *LedgerClient) acquireLease(
 	ctx context.Context, scope string, want, spentSince, spentSinceMicroUSD int64,
 ) (sharedmsg.GatewayLeaseReply, error) {
 	var out sharedmsg.GatewayLeaseReply
+	if err := localonly.Check("gateway"); err != nil {
+		return out, err
+	}
 	body, err := json.Marshal(sharedmsg.GatewayLeaseRequest{
 		Scope: scope, WantTokens: want, DaemonID: c.daemonID, SpentSince: spentSince,
 		SpentSinceMicroUSD: spentSinceMicroUSD,
@@ -552,6 +748,11 @@ func (c *LedgerClient) acquireLease(
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusPaymentRequired {
+		if line, ok := limits.RefusalLine(c.cfg.URL, raw); ok {
+			return out, &limits.PlanRefusal{Line: "lease: " + line}
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return out, fmt.Errorf("lease: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
@@ -579,6 +780,9 @@ func (c *LedgerClient) authorize(req *http.Request) {
 // cache must not become an escape hatch around a policy (013's fail-closed rule
 // applies to a central document exactly as it does to a local one).
 func (c *LedgerClient) PullPolicy(ctx context.Context) []byte {
+	if err := localonly.Check("gateway"); err != nil {
+		return nil
+	}
 	if !c.Enabled() {
 		return nil
 	}
@@ -594,6 +798,16 @@ func (c *LedgerClient) PullPolicy(ctx context.Context) []byte {
 	c.mu.Unlock()
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
+	}
+	// SC-E8 item 4: tell the server which version this daemon applied. Only a
+	// server-minted id (the server writes the caller's own row, bound to its
+	// key) and only a version token.
+	c.mu.Lock()
+	applied := c.policyApplied
+	c.mu.Unlock()
+	if applied != "" && daemonIDRe.MatchString(c.daemonID) {
+		req.Header.Set("X-Rysh-Daemon-Id", c.daemonID)
+		req.Header.Set("X-Rysh-Policy-Applied", applied)
 	}
 
 	resp, err := c.httpDo(req)
@@ -627,6 +841,41 @@ func (c *LedgerClient) PullPolicy(ctx context.Context) []byte {
 		hook(body)
 	}
 	return body
+}
+
+// policyAppliedTag is what SetPolicyApplied accepts.
+var policyAppliedTag = regexp.MustCompile(`^(v[0-9]{1,9}|failed)$`)
+
+// SetPolicyApplied records the central policy version this daemon applied
+// ("v<n>"), or "failed" when its last load failed; the next pull reports it.
+// Anything else is ignored, so a header can never carry more than a token.
+func (c *LedgerClient) SetPolicyApplied(v string) {
+	if c == nil || !policyAppliedTag.MatchString(v) {
+		return
+	}
+	c.mu.Lock()
+	c.policyApplied = v
+	c.mu.Unlock()
+}
+
+// policyVersionTag is the server's ETag shape for a policy document,
+// "v<version>-<len>" (rysh-server gateway_service.go), weak or not.
+var policyVersionTag = regexp.MustCompile(`^(?:W/)?"(v[0-9]+)(?:-[0-9]+)?"$`)
+
+// PolicyVersion is the version of the last central document ("v7"), from the
+// server's ETag; "" before a pull or for an ETag of another shape (SC-E8: the
+// session line names it).
+func (c *LedgerClient) PolicyVersion() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	etag := c.policyETag
+	c.mu.Unlock()
+	if m := policyVersionTag.FindStringSubmatch(etag); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // Policy returns the last-known-good central document and when it was

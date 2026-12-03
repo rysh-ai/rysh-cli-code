@@ -7,9 +7,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // gap01 slice 2 P2 (R9): the proxy bridge for backends with their own network
@@ -39,7 +42,9 @@ func TestListenBridgeSocketModes(t *testing.T) {
 	defer ln.Close()
 	dfi, _ := os.Stat(filepath.Dir(sock))
 	sfi, _ := os.Stat(sock)
-	if dfi.Mode().Perm() != 0o700 || sfi.Mode().Perm() != 0o600 {
+	// WIN-P owns file privacy on Windows, where the bridge never runs (Select
+	// refuses network: proxy with a VM-backed docker, and bwrap is Linux only).
+	if wintest.PermDiffers(t, dfi.Mode(), 0o700) || wintest.PermDiffers(t, sfi.Mode(), 0o600) {
 		t.Fatalf("dir %v socket %v; want 0700 / 0600", dfi.Mode().Perm(), sfi.Mode().Perm())
 	}
 }
@@ -47,7 +52,11 @@ func TestListenBridgeSocketModes(t *testing.T) {
 // shortTempDir: a unix socket path is limited to ~104 bytes on macOS.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	d, err := os.MkdirTemp("/tmp", "g1b")
+	base := "/tmp" // short: a unix socket path has a length limit
+	if runtime.GOOS == "windows" {
+		base = "" // the default temp dir; there is no /tmp (WIN-T)
+	}
+	d, err := os.MkdirTemp(base, "g1b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +154,9 @@ func TestServeBridgeRefusesABadUpstream(t *testing.T) {
 
 func TestBwrapProxyArgv(t *testing.T) {
 	l := newLayout(t)
-	br := &Bridge{Dir: "/r/run/abc", Socket: "/r/run/abc/bridge.sock", Binary: "/opt/rysh/bin/rysh", Port: 1}
+	// Dir and Binary are host paths (bind-mount sources): absolute on this host.
+	dir := wintest.AbsPath("/r/run/abc")
+	br := &Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: wintest.AbsPath("/opt/rysh/bin/rysh"), Port: 1}
 	plan, err := bwrapPlan(t, l, func(p *Profile, s *Spec) {
 		p.Network, p.Proxy = false, true
 		s.Bridge = br
@@ -167,7 +178,7 @@ func TestBwrapProxyArgv(t *testing.T) {
 	if argSeq(a, "--share-net") {
 		t.Error("proxy mode shares the host network")
 	}
-	if !strings.HasSuffix(strings.Join(a, " "), "/opt/bin/claude --session-id abc") {
+	if !strings.HasSuffix(strings.Join(a, " "), filepath.FromSlash("/opt/bin/claude")+" --session-id abc") {
 		t.Errorf("agent tail: %q", a[len(a)-4:])
 	}
 }
@@ -181,7 +192,8 @@ func TestBwrapProxyNeedsABridge(t *testing.T) {
 
 func TestContainerProxyArgvOnLinux(t *testing.T) {
 	l := newLayout(t)
-	br := &Bridge{Dir: l.root + "/run/abc", Socket: l.root + "/run/abc/bridge.sock", Binary: "/opt/rysh/bin/rysh", Port: 1}
+	dir := filepath.Join(l.root, "run", "abc")
+	br := &Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: wintest.AbsPath("/opt/rysh/bin/rysh"), Port: 1}
 	plan := containerPlan(t, l, func(p *Profile, s *Spec) {
 		p.Network, p.Proxy = false, true
 		s.Bridge = br

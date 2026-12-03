@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
 
@@ -20,6 +21,9 @@ import (
 // any extra options (reconnect/closed handlers); a connection_type=share query
 // param keeps these lightweight connections from counting against session limits.
 func dialUpstream(cfg config.UpstreamConfig, name string, opts ...nats.Option) (*nats.Conn, error) {
+	if err := localonly.Check("upstream"); err != nil {
+		return nil, err
+	}
 	rawURL := cfg.URL
 	if rawURL == "" {
 		return nil, fmt.Errorf("no upstream URL configured")

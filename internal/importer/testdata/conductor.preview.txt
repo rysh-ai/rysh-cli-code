@@ -1,0 +1,41 @@
+rysh import conductor — preview (nothing is written without --apply)
+  from: $HOME/src/shop (git worktree list)
+  from: $HOME/src/shop/.conductor/settings.toml
+
+Layout: 1 tab(s), 3 lane(s), 9 pane(s)
+  tab 1 "conductor shop"
+    lane 1
+      pane 1 "lima (old-lima)"  cwd: $HOME/src/shop/.conductor/lima
+              start: export CONDUCTOR_WORKSPACE_NAME='lima' CONDUCTOR_WORKSPACE_PATH="$HOME"/'src/shop/.conductor/lima' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55100
+      pane 2 "lima run dev"  cwd: $HOME/src/shop/.conductor/lima
+              start: export CONDUCTOR_WORKSPACE_NAME='lima' CONDUCTOR_WORKSPACE_PATH="$HOME"/'src/shop/.conductor/lima' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55100 && pnpm dev --port $CONDUCTOR_PORT
+      pane 3 "lima run storybook"  cwd: $HOME/src/shop/.conductor/lima/packages/ui
+              start: export CONDUCTOR_WORKSPACE_NAME='lima' CONDUCTOR_WORKSPACE_PATH="$HOME"/'src/shop/.conductor/lima' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55100 && pnpm storybook '--no-open' '--ci'
+    lane 2
+      pane 1 "tokyo (agent/tokyo)"  cwd: $HOME/conductor/workspaces/shop/tokyo
+              start: export CONDUCTOR_WORKSPACE_NAME='tokyo' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/tokyo' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55110
+      pane 2 "tokyo run dev"  cwd: $HOME/conductor/workspaces/shop/tokyo
+              start: export CONDUCTOR_WORKSPACE_NAME='tokyo' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/tokyo' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55110 && pnpm dev --port $CONDUCTOR_PORT
+      pane 3 "tokyo run storybook"  cwd: $HOME/conductor/workspaces/shop/tokyo/packages/ui
+              start: export CONDUCTOR_WORKSPACE_NAME='tokyo' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/tokyo' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55110 && pnpm storybook '--no-open' '--ci'
+    lane 3
+      pane 1 "warsaw-v2 (detached)"  cwd: $HOME/conductor/workspaces/shop/warsaw-v2
+              start: export CONDUCTOR_WORKSPACE_NAME='warsaw-v2' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/warsaw-v2' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55120
+      pane 2 "warsaw-v2 run dev"  cwd: $HOME/conductor/workspaces/shop/warsaw-v2
+              start: export CONDUCTOR_WORKSPACE_NAME='warsaw-v2' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/warsaw-v2' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55120 && pnpm dev --port $CONDUCTOR_PORT
+      pane 3 "warsaw-v2 run storybook"  cwd: $HOME/conductor/workspaces/shop/warsaw-v2/packages/ui
+              start: export CONDUCTOR_WORKSPACE_NAME='warsaw-v2' CONDUCTOR_WORKSPACE_PATH="$HOME"/'conductor/workspaces/shop/warsaw-v2' CONDUCTOR_ROOT_PATH="$HOME"/'src/shop' CONDUCTOR_DEFAULT_BRANCH='main' CONDUCTOR_IS_LOCAL=1 CONDUCTOR_PORT=55120 && pnpm storybook '--no-open' '--ci'
+  Start commands are not run now: they run when you run the generated script.
+
+Notes:
+  - Conductor 0.95 and later keep settings in the app and stop reading these files; if you changed scripts or actions in the app since, ask an agent in a Conductor workspace to write them to .conductor/settings.toml and import again
+  - setup script "pnpm install" was not run: the workspaces already exist; run it in a workspace's pane if it needs it again
+  - archive script "./script/workspace-archive.sh" was not imported: rysh has no archive step; run it yourself before you remove a workspace
+  - run scripts hidden in Conductor get no pane: "deploy"
+  - run scripts for cloud workspaces only get no pane: "cloudonly"
+  - workspace "oslo" was skipped: its folder $HOME/conductor/workspaces/shop/oslo is gone (git marks the worktree prunable)
+  - CONDUCTOR_PORT: Conductor gave each workspace its own block of 10 ports; this import gives lima 55100, tokyo 55110, warsaw-v2 55120, each through +9 (edit the script if they clash)
+
+With --apply this writes (after backing up what it replaces):
+  .rysh/imports/conductor-shop.rysh
+Undo with: rysh import --undo

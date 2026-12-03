@@ -21,6 +21,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
+	"github.com/rysh-ai/rysh-cli-code/internal/timeline"
 	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 	"github.com/rysh-ai/rysh-cli-code/internal/vterm"
 )
@@ -57,6 +58,12 @@ type PaneActor struct {
 	agSetup      *agentic.Setup
 	providerName string // effective provider (override when set, else session)
 
+	// agentRunNoted: this pane already told its workspace that an agent ran
+	// here (A1, noteAgentRun): rysh's own, or the first agent CLI (claude,
+	// codex, ...) that took the terminal. Atomic: the program poller and the
+	// prompt path run on different goroutines.
+	agentRunNoted atomic.Bool
+
 	// `##pane provider` / `##pane model` runtime override (design 002 §3.4).
 	// providerHolder is consulted per call by the executor's provider
 	// decorator, so installs apply to the next agentic prompt without
@@ -81,7 +88,17 @@ type PaneActor struct {
 	// persist and turns the stop into a delete. Atomic: the parent sets it from
 	// its own goroutine.
 	removed atomic.Bool
-	secrets *secretResolver // workspace-scoped ##secret lookup for provider overrides
+	// snapUnread / metaUnread are set when restore could not READ this pane's
+	// big snapshot / durable-meta sidecar (an error, not "not found"). While
+	// set, that record is never written: the blank state restore produced
+	// would replace what the store still holds (pane_durable_restore.go).
+	snapUnread atomic.Bool
+	metaUnread atomic.Bool
+	// Edits made while metaUnread, re-applied over the stored record once it
+	// is read. Mailbox-only.
+	unreadMetaEdits map[string]string
+	unreadNameEdit  *string
+	secrets         *secretResolver // workspace-scoped ##secret lookup for provider overrides
 
 	// Unguarded — sequential mailbox.
 	title     string
@@ -96,7 +113,9 @@ type PaneActor struct {
 	// so a supervisor's record of what a pane is FOR survives a restart of both
 	// the supervisor and the daemon.
 	meta map[string]string
-	mode string
+	// usageLabels is what this pane last told the usage ledger (CF).
+	usageLabels msg.MsgUsagePaneLabels
+	mode        string
 	// preferredMode: see domain.PaneSnapshot.PreferredMode.
 	preferredMode string
 	// paneType marks a special pane variant — see the domain.PaneType*
@@ -347,6 +366,15 @@ type PaneActor struct {
 	attn paneAttention
 	// attentionSend posts the watcher's verdict onto the mailbox (set in Started).
 	attentionSend atomic.Value // func(active bool)
+	// limitSend posts the watcher's usage-limit verdict (usage_limit.go);
+	// limitResumeSend posts a due resume. Both set in Started.
+	limitSend       atomic.Value // func(limitState)
+	limitResumeSend func(since time.Time)
+	limit           limitState
+	limitTimer      *time.Timer
+	// claudeCheckSend posts paneClaudeSessionMsg onto the mailbox (set in
+	// Started); the foreground watcher uses it when a claude appears.
+	claudeCheckSend atomic.Value // func()
 	// lastOutputNano / lastInputNano: when the PTY last produced output and last
 	// received a keystroke (unix nanos), for the watcher.
 	lastOutputNano atomic.Int64
@@ -407,12 +435,18 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 		// Safety-net KV flush for a detached daemon, which gets no snapshot
 		// requests and so would otherwise never write dirty pane state.
 		p.startPersistTicker(ctx)
+		if p.snapUnread.Load() || p.metaUnread.Load() {
+			p.scheduleDurableReload(ctx, durableReloadRetries)
+		}
 		// Give a deferred PTY shrink a way back onto the mailbox goroutine.
 		// Captured here rather than read from ctx later: the timer fires on its
 		// own goroutine, where ctx is not ours to touch.
 		if self, system := ctx.Self(), ctx.ActorSystem(); self != nil && system != nil {
 			p.sizeSettleSend = func() { system.Root.Send(self, &paneSizeSettleMsg{}) }
 			p.attentionSend.Store(func(active bool) { system.Root.Send(self, &paneAttentionMsg{active: active}) })
+			p.limitSend.Store(func(st limitState) { system.Root.Send(self, &paneLimitMsg{st: st}) })
+			p.limitResumeSend = func(since time.Time) { system.Root.Send(self, &paneLimitResumeMsg{since: since}) }
+			p.claudeCheckSend.Store(func() { system.Root.Send(self, &paneClaudeSessionMsg{}) })
 		}
 		p.br = bridge.New(p.nc, ctx.Self(), ctx.ActorSystem(), p.pub.Codecs())
 		p.br.SetPaneID(p.id)
@@ -627,6 +661,7 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 		// done here is final (F-69). A pane stopped for shutdown is untouched.
 		if p.removed.Load() {
 			p.deleteKVKeys()
+			timeline.Daemon.Forget(p.id)
 		}
 
 	// paneRehomeRequest lands after ##move has re-parented this pane's
@@ -735,8 +770,17 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 
 	case *panePersistTickMsg:
 		p.maybePersist()
+		// The minute tick also catches a claude that changed session in place.
+		p.syncClaudeSession()
+
+	case *paneClaudeSessionMsg:
+		p.syncClaudeSession()
+
+	case *paneDurableReloadMsg:
+		p.handleDurableReload(ctx, m)
 
 	case *msg.MsgPaneSetGivenName:
+		p.noteUnreadNameEdit(m.Name)
 		p.givenName = m.Name
 		p.kvDirty = true
 		// Re-announce, so the roster cannot go stale. A roster showing an old
@@ -765,7 +809,16 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 		p.notifyLayoutDirty()
 
 	case *msg.MsgPaneSetMeta:
+		// PM-1 (ledger 335): a reserved key is applied only when the daemon's
+		// own command path granted this exact write (pane_meta_grant.go).
+		if why := metaKeyReserved(m.Key); why != "" && !takeReservedPaneMetaGrant(p.id, m.Key, m.Value) {
+			slog.Warn("pane meta: refused a reserved key from the bus", "pane", p.id, "key", m.Key, "why", why)
+			break
+		}
 		p.setMeta(m.Key, m.Value)
+		if m.Key == domain.PaneMetaUsageLimitResume {
+			p.refreshLimitResume()
+		}
 		if domain.IsPaneAgentProfileKey(m.Key) {
 			p.applyAgentProfile(ctx)
 		}
@@ -1109,8 +1162,19 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 	case *msg.MsgApprovalResponse:
 		p.noteApprovalResponse(m)
 
+	case *msg.MsgPaneWithdrawApproval:
+		if m.PaneID == p.id {
+			p.withdrawNativeApproval(m.Reason)
+		}
+
 	case *paneAttentionMsg:
 		p.applyPromptAttention(m.active)
+
+	case *paneLimitMsg:
+		p.applyLimit(m.st)
+
+	case *paneLimitResumeMsg:
+		p.resumeAfterLimit(m.since)
 
 	case *msg.RequestEnvelope:
 		switch inner := m.Inner.(type) {
@@ -1226,6 +1290,7 @@ func (p *PaneActor) setMeta(key, value string) {
 	if key == "" {
 		return
 	}
+	p.noteUnreadMetaEdit(key, value)
 	if value == "" {
 		delete(p.meta, key)
 	} else {

@@ -88,6 +88,10 @@ func (p *PaneActor) syncForegroundProgram(pgid int) {
 	events := foregroundEvents(prev, program)
 	p.programMu.Unlock()
 
+	if isClaudeProgram(program) {
+		p.scheduleClaudeSessionChecks()
+	}
+
 	for _, ev := range events {
 		p.publishProcessEvent(ev.event, ev.program, pgid)
 	}

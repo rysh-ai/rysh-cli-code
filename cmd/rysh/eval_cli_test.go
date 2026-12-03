@@ -15,6 +15,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/eval"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // writeCase creates one fixture dir (task.md + expect.yaml) under root.
@@ -175,6 +176,7 @@ func TestEvalLive_RunErrorFailsCase(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCheckedInFixturesLoad(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	cases, err := discoverCases("../../evals")
 	if err != nil {
 		t.Fatal(err)

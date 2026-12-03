@@ -778,6 +778,12 @@ func (w *WorkspaceActor) cmdWebAutoRun(out *strings.Builder, paneID, name string
 		return
 	}
 
+	// G14 is not wired for web yet: a routed web recipe is refused, never
+	// run unrouted.
+	if _, _, ok := w.autoPlanFor(out, "web", a, w.cfg.Automation.Web.Loop); !ok {
+		return
+	}
+
 	profile := browserinstance.SanitizeProfile(a.Profile)
 	if _, err := browserinstance.EnsureProfile(w.browserWorkDir(), profile); err != nil {
 		fmt.Fprintf(out, "\n[web] could not prepare browser profile %q: %v\n", profile, err)

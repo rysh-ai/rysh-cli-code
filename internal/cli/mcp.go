@@ -3,6 +3,10 @@
 package cli
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -86,6 +90,23 @@ func SendPaneInput(store *session.Store, sessionName, paneID, text, mode string)
 	return nil
 }
 
+// InterruptPane writes one key to a pane's terminal on its raw-input subject,
+// as ##ansa interrupt does (stop_pane, T3-5).
+func InterruptPane(store *session.Store, sessionName, paneID string, key []byte) error {
+	if paneID == "" {
+		return fmt.Errorf("a pane id is required")
+	}
+	c, err := connect(store, sessionName)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := c.SendToSubject(msg.T("pane", paneID, "rawinput"), &msg.MsgRawKeyInput{PaneID: paneID, Data: key}); err != nil {
+		return fmt.Errorf("interrupt: %w", err)
+	}
+	return nil
+}
+
 // SubmitInputMessage is the workspace-inbox message for input a CLI command
 // submits. Nobody typed it at a pane, so it is Programmatic: it moves nobody's
 // focus and a ##memory add it carries is recorded as source: agent.
@@ -109,7 +130,37 @@ func MCPGate(store *session.Store, sessionName string, req *msg.MsgCLIMCPGate) (
 		return nil, err
 	}
 	defer c.Close()
-	return cliRequest(c, req)
+	if !req.WaitApproval {
+		return cliRequest(c, req)
+	}
+	// A call that may wait for the human in the session (T3-5b) gets the
+	// longest approval plus a margin; the daemon ends the wait itself.
+	reply, err := c.Request(req, msg.MCPApprovalWaitMax+30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := reply.(*msg.MsgCLIResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", reply)
+	}
+	return resp, nil
+}
+
+// MCPRedact asks the session to redact text an MCP read tool returns.
+func MCPRedact(store *session.Store, sessionName, text string) (string, error) {
+	c, err := connect(store, sessionName)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	resp, err := cliRequest(c, &msg.MsgCLIMCPRedact{Text: text})
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK {
+		return "", fmt.Errorf("redaction refused: %s", resp.Error)
+	}
+	return resp.Output, nil
 }
 
 // Humanoids asks the humanoid registry what humanoids and channels exist.
@@ -170,4 +221,53 @@ func WatchPaneProcess(store *session.Store, sessionName, paneID string) (<-chan 
 		return nil, nil, err
 	}
 	return ch, func() { _ = sub.Unsubscribe(); c.Close() }, nil
+}
+
+// BrowserActionTimeout bounds one `rysh mcp serve` browser tool call: a
+// navigation waits for the page, but a pane nobody executes for must fail.
+const BrowserActionTimeout = 60 * time.Second
+
+// BrowserAction sends one browser_action to paneID's browser executor — the
+// same subject the pane's own browser_action tool uses — and waits for the
+// answer to this request (design 120 B-3).
+func BrowserAction(store *session.Store, sessionName, paneID, action string, params json.RawMessage) (*msg.MsgBrowserActionResponse, error) {
+	c, err := connect(store, sessionName)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	return browserAction(c, paneID, action, params, BrowserActionTimeout)
+}
+
+func browserAction(c *Client, paneID, action string, params json.RawMessage, timeout time.Duration) (*msg.MsgBrowserActionResponse, error) {
+	var idb [12]byte
+	if _, err := rand.Read(idb[:]); err != nil {
+		return nil, err
+	}
+	reqID := "mcp-" + hex.EncodeToString(idb[:])
+	got := make(chan *msg.MsgBrowserActionResponse, 1)
+	sub, err := c.Subscribe(msg.T("pane", paneID, "browser", "response"), func(v interface{}) {
+		if r, ok := v.(*msg.MsgBrowserActionResponse); ok && r.RequestID == reqID {
+			select {
+			case got <- r:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := c.nc.Flush(); err != nil {
+		return nil, err
+	}
+	if err := c.pub.Send(msg.T("pane", paneID, "browser", "request"), &msg.MsgBrowserActionRequest{RequestID: reqID, Action: action, Params: params}); err != nil {
+		return nil, err
+	}
+	select {
+	case r := <-got:
+		return r, nil
+	case <-time.After(timeout):
+		return nil, errors.New("no browser executor answered for pane " + paneID + " within " + timeout.String() + " — is its pane browser open?")
+	}
 }

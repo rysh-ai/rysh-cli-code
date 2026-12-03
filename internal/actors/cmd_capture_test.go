@@ -3,6 +3,7 @@
 package actors
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -80,5 +81,33 @@ func TestCaptureCommand(t *testing.T) {
 	// affect the pane's shell exactly as they would without capture.
 	if !strings.Contains(got, "{ git status ; }") {
 		t.Errorf("command not run in a brace group: %q", got)
+	}
+}
+
+// TestFindCaptureAndReadCaptureFile: the two reads `rysh wait --capture`
+// shares with ##cmd capture, so both name panes and classify files the same.
+func TestFindCaptureAndReadCaptureFile(t *testing.T) {
+	base := t.TempDir()
+	ensureCaptureDir(base)
+	path := capturePath(base, "abc123-pane")
+	if err := os.WriteFile(path, []byte("built\n"+captureSentinel+"3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindCapture(base, "abc")
+	if err != nil || got != path {
+		t.Fatalf("FindCapture(prefix) = %q, %v; want %q", got, err, path)
+	}
+	if _, err := FindCapture(base, "zzz"); err == nil {
+		t.Error("an unknown pane must be an error")
+	}
+	if _, err := FindCapture(t.TempDir(), "abc"); err == nil || !strings.Contains(err.Error(), "no captures") {
+		t.Errorf("no capture dir: %v", err)
+	}
+	c, err := ReadCaptureFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PaneID != "abc123-pane" || !c.Done || c.Status != 3 || c.Body != "built\n" || c.Path != path {
+		t.Errorf("ReadCaptureFile = %+v", c)
 	}
 }

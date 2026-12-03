@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // E17 M1 attachments: EmailDetail.Attachments existed on the wire but nothing
@@ -94,7 +96,7 @@ func TestSaveAttachmentToStaysInDirAndNeverOverwrites(t *testing.T) {
 	if err != nil || p1 != filepath.Join(dir, "report.pdf") {
 		t.Fatalf("first save = %q, %v", p1, err)
 	}
-	if fi, _ := os.Stat(p1); fi == nil || fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(p1); fi == nil || wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("saved file mode = %v, want 0600 (mail content is private)", fi.Mode().Perm())
 	}
 	p2, err := saveAttachmentTo(dir, "report.pdf", []byte("two"))

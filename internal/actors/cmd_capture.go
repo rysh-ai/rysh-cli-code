@@ -9,6 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
+	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
 // ---------------------------------------------------------------------------
@@ -48,14 +51,17 @@ const captureReadLimit = 32 << 10
 // — blocking it until N shells finish would freeze the session, which is
 // exactly the defect an audit of `##proxy check` found in this codebase.
 // Reading a finished file back (handleCmdCapture) is a local stat and read, so
-// that one does run on the mailbox.
+// that one does run on the mailbox. The caller's wait is `rysh wait --capture`,
+// which blocks outside the daemon on the file's own events, not on a poll.
 func captureCommand(baseDir, paneID, command string) string {
-	path := capturePath(baseDir, paneID)
+	// The shell reads both paths, so they are written with '/' (WIN-P,
+	// posixShellPath); on unix that changes nothing.
+	path := agentenv.ShellSlashes(capturePath(baseDir, paneID))
 	// { … ; } groups without a subshell, so `cd` and exports behave as they
 	// would unredirected. $? is read immediately after, before anything else
 	// can overwrite it.
 	return fmt.Sprintf("mkdir -p %s && { %s ; } > %s 2>&1; echo \"%s$?\" >> %s",
-		filepath.Dir(path), command, path, captureSentinel, path)
+		agentenv.ShellSlashes(captureDir(baseDir)), command, path, captureSentinel, path)
 }
 
 func captureDir(baseDir string) string {
@@ -186,6 +192,40 @@ func resolveCapturePaneID(captures []capture, arg string) (string, error) {
 	}
 }
 
+// CaptureFile is one capture as `rysh wait --capture` reads it: the same
+// classification ##cmd capture prints.
+type CaptureFile struct {
+	PaneID    string
+	Path      string
+	Body      string // the output, sentinel removed; the tail past captureReadLimit
+	Done      bool   // the sentinel is there: the run has ended
+	Status    int    // the run's exit status; meaningful only when Done
+	Truncated int64  // bytes left out before Body
+}
+
+// ReadCaptureFile reads and classifies one capture file.
+func ReadCaptureFile(path string) (CaptureFile, error) {
+	c, err := readCapture(path, strings.TrimSuffix(filepath.Base(path), ".out"))
+	if err != nil {
+		return CaptureFile{}, err
+	}
+	return CaptureFile{PaneID: c.paneID, Path: c.path, Body: c.body, Done: c.done, Status: c.status, Truncated: c.truncated}, nil
+}
+
+// FindCapture names the capture file of a pane under baseDir, by its full id
+// or any unambiguous prefix, as `##cmd capture <pane>` does.
+func FindCapture(baseDir, pane string) (string, error) {
+	captures, err := listCaptures(baseDir)
+	if err != nil || len(captures) == 0 {
+		return "", fmt.Errorf("no captures in %s", captureDir(baseDir))
+	}
+	id, err := resolveCapturePaneID(captures, pane)
+	if err != nil {
+		return "", err
+	}
+	return capturePath(baseDir, id), nil
+}
+
 // captureState renders the classification as the one word a caller branches on.
 func (c capture) state() string {
 	if !c.done {
@@ -237,10 +277,11 @@ func (w *WorkspaceActor) handleCmdCapture(out *strings.Builder, args []string) {
 			c.truncated)
 	}
 	if !c.done {
-		// Still running is a legitimate answer, not a failure: the caller polls
-		// again. Saying so beats handing back a half-written file as if it were
-		// the result.
-		fmt.Fprintf(out, "  still running — no %s<status> line yet\n", captureSentinel)
+		// Still running is a legitimate answer, not a failure. Saying so beats
+		// handing back a half-written file as if it were the result, and the
+		// line names the wait that ends when the run does.
+		fmt.Fprintf(out, "  still running — no %s<status> line yet; wait for it with: %s\n",
+			captureSentinel, progname.Rewrite("rysh wait --capture "+paneID))
 	}
 	if c.body != "" {
 		fmt.Fprintf(out, "%s", c.body)

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The meeting reporter (design 045), end to end on fakes: Recall webhooks
@@ -192,7 +194,7 @@ func noTranscriptOnDisk(t *testing.T, dir string) {
 		if bytes.Contains(b, []byte("rawphrase")) {
 			t.Fatalf("%s holds transcript text:\n%s", path, b)
 		}
-		if info.Mode().Perm() != 0o600 {
+		if wintest.PermDiffers(t, info.Mode(), 0o600) {
 			t.Fatalf("%s mode %v, want 0600", path, info.Mode().Perm())
 		}
 		return nil

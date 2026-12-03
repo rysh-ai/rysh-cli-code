@@ -1,0 +1,27 @@
+{
+    "version": "0.2.22",
+    "description": "Agentic development environment (rysh.ai private build)",
+    "homepage": "https://rysh.ai",
+    "license": {
+        "identifier": "Proprietary",
+        "url": "https://rysh.ai"
+    },
+    "notes": "The licence (EULA.txt) and READ-ME-FIRST-WINDOWS.md are in $dir.",
+    "architecture": {
+        "64bit": {
+            "url": "https://packages.rysh.ai/releases/v0.2.22/ry_windows_amd64.zip",
+            "hash": "ede699a534b5930b992e8cd0f444f0ea9d9670c48d256d8f1d9cf0fe04ec36fc"
+        }
+    },
+    "bin": "ry.exe",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://packages.rysh.ai/releases/v$version/ry_windows_amd64.zip",
+                "hash": {
+                    "url": "https://packages.rysh.ai/releases/v$version/checksums.txt"
+                }
+            }
+        }
+    }
+}

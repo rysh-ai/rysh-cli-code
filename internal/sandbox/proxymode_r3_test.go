@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // LEAD-CHANGES round 3 on gap01 slice 2 (network: proxy).
@@ -61,7 +62,8 @@ func checkNoKey(t *testing.T, backend string, env, argv []string) {
 // (2) Every credential name agentenv keeps is dropped, not a hard-coded few.
 func TestProxyModeKeepsEveryKeyHostSideOnEveryBackend(t *testing.T) {
 	l := newLayout(t)
-	br := &Bridge{Dir: l.root + "/run/abc", Socket: l.root + "/run/abc/bridge.sock", Binary: "/opt/rysh/bin/rysh", Port: 1}
+	dir := filepath.Join(l.root, "run", "abc")
+	br := &Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: wintest.AbsPath("/opt/rysh/bin/rysh"), Port: 1}
 	bp, err := bwrapPlan(t, l, proxyMut(br))
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +71,9 @@ func TestProxyModeKeepsEveryKeyHostSideOnEveryBackend(t *testing.T) {
 	checkNoKey(t, "bwrap", bp.Env, bp.Argv)
 	cp := containerPlan(t, l, proxyMut(br))
 	checkNoKey(t, "container", cp.Env, cp.Argv)
+	if !macOSPartChecked(t) {
+		return
+	}
 	mp, err := macPlan(t, l, installAgent(t, l.root+"/opt/bin"), proxyMut(nil))
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +99,7 @@ func TestProxyModeRefusesBedrockAndVertex(t *testing.T) {
 // (3) The one loopback port is the session record's proxy port, never just
 // whatever a provider URL names.
 func TestLoopbackPortMustBeTheSessionProxyPort(t *testing.T) {
+	needMacOSPlan(t)
 	setURL := func(s *Spec, u string) {
 		for i, kv := range s.Env {
 			if strings.HasPrefix(kv, "ANTHROPIC_BASE_URL=") {

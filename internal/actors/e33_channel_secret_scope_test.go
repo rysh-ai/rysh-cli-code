@@ -195,7 +195,7 @@ func TestE33ChannelStartRefusesUnresolvedCredentialRef(t *testing.T) {
 		t.Fatalf("channel status = %+v, want exactly one not-connected report", *statuses)
 	}
 	errMsg := (*statuses)[0].Error
-	for _, want := range []string{"bot_token", e33TokenRef, ".rysh/secrets/default/" + e33TokenVar} {
+	for _, want := range []string{"bot_token", e33TokenRef, filepath.Join(".rysh", "secrets", "default", e33TokenVar)} {
 		if !strings.Contains(errMsg, want) {
 			t.Errorf("channel status error %q does not name %q", errMsg, want)
 		}

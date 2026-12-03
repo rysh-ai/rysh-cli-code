@@ -23,3 +23,13 @@ func (m Model) spendStatus() string {
 	return lipgloss.NewStyle().Foreground(color).Bold(m.snapshot.SpendWarn).
 		Render(usage.FormatUSD(m.snapshot.SpendMicroUSD))
 }
+
+// relayStatus renders the SS-2 notice (design 119 S3) while a relay
+// controller holds this session: bold on red, ahead of everything else.
+func (m Model) relayStatus() string {
+	if m.snapshot.RelayControl == "" {
+		return ""
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160")).Bold(true).
+		Render(" " + m.snapshot.RelayControl + " ")
+}

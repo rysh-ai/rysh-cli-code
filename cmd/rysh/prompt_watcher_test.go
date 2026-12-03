@@ -14,8 +14,10 @@ import (
 // a .md file coalesces into exactly one reload trigger.
 func TestStartPromptWatcher_DebouncedReloadOnMdChange(t *testing.T) {
 	dir := t.TempDir()
+	// The product debounce (250ms), not 40ms: under a loaded -p=1 run the
+	// 5ms-spaced burst arrived spread past 40ms and fired twice (0.2.24 ci-local).
 	orig := promptReloadDebounce
-	promptReloadDebounce = 40 * time.Millisecond
+	promptReloadDebounce = 250 * time.Millisecond
 	defer func() { promptReloadDebounce = orig }()
 
 	fires := make(chan struct{}, 16)
@@ -49,7 +51,7 @@ func TestStartPromptWatcher_DebouncedReloadOnMdChange(t *testing.T) {
 	select {
 	case <-fires:
 		t.Fatal("burst should coalesce into a single reload")
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(500 * time.Millisecond):
 	}
 }
 

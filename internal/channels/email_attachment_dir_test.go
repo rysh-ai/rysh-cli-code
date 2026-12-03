@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // E17 M1 (e2): AttachmentDir resolves email.attachment_dir. Set: that
@@ -17,7 +19,7 @@ import (
 
 func TestAttachmentDirConfigured(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home)
 	files := filepath.Join(home, "mail-files")
 	if err := os.Mkdir(files, 0o700); err != nil {
 		t.Fatal(err)
@@ -59,7 +61,7 @@ func TestAttachmentDirConfiguredMustExist(t *testing.T) {
 
 func TestAttachmentDirDefaultUnchanged(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home)
 	if got, err := AttachmentDir(""); err != nil || got != home {
 		t.Fatalf("no Downloads: AttachmentDir(\"\") = %q, %v; want home %q", got, err, home)
 	}

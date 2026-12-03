@@ -13,6 +13,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/board"
 	msgpkg "github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // recorderNATS starts a real in-process NATS server. Real, because the point of
@@ -191,6 +192,7 @@ func TestBoardViewReachesLiveThroughTheRealLoop(t *testing.T) {
 // disguises itself as the safe default, and the one kind every other rule here
 // would have let through.
 func TestInitArmsTheLivenessQuestion(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	src, err := os.ReadFile("model.go")
 	if err != nil {
 		t.Fatalf("read model.go: %v", err)

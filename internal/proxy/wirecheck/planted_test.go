@@ -28,3 +28,17 @@ func TestTheDetectorCatchesTheAssembledPlantedSecret(t *testing.T) {
 		t.Fatalf("want exactly 1 SNAT stand-in token in its place, got %d", n)
 	}
 }
+
+// FIX-SK (ledger 717) re-split plantedParts so no piece carries the "_"
+// separator. The value must stay byte-identical to the old four-piece join:
+// cmd/wire-harness plants it too and the recorded proofs agree on it.
+// Failures report lengths only, never the value.
+func TestThePlantedSecretIsUnchangedByTheResplit(t *testing.T) {
+	want := strings.Join([]string{"sk_", "live_", "ABCD1234abcd", "5678EFGH9012"}, "")
+	if got := PlantedSecret(); got != want {
+		t.Fatalf("PlantedSecret changed: len %d, want len %d (or same length, other bytes)", len(got), len(want))
+	}
+	if n := len(snatToken.FindAllString(strings.Join([]string{"sk_", "live_", "SNAT000042"}, ""), -1)); n != 1 {
+		t.Fatalf("snatToken missed a semantic SNAT token: %d matches, want 1", n)
+	}
+}

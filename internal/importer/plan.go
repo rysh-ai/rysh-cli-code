@@ -2,9 +2,10 @@
 
 // Package importer implements `rysh import` (design 065): it reads another
 // tool's setup — tmux sessions and tmuxinator/tmuxp files, Zellij layouts, and
-// in later slices Warp, iTerm2, MCP configs and Claude Code permissions — into
-// a Plan, previews that plan, and on --apply writes it into the project's
-// .rysh directory behind a backup that `rysh import --undo` restores.
+// in later slices Warp, iTerm2, Conductor workspaces, MCP configs and Claude
+// Code permissions — into a Plan, previews that plan, and on --apply writes it
+// into the project's .rysh directory behind a backup that `rysh import --undo`
+// restores.
 //
 // Four rules shape every source:
 //
@@ -74,8 +75,25 @@ type Plan struct {
 	MCP     []MCPEntry  `json:"mcp,omitempty"`     // servers added to .rysh/mcp.json
 	Policy  *PolicyPlan `json:"policy,omitempty"`  // rules added to .rysh/policy.yaml
 	Notes   []string    `json:"notes,omitempty"`
+	Setup   *SetupPlan  `json:"setup,omitempty"` // a workspace setup script (t3code)
 
 	mcpExisting []json.RawMessage // .rysh/mcp.json entries kept as they are
+	extra       []Change          // other files a source writes (t3code: the workspace setup)
+}
+
+// SetupPlan is a workspace setup script an import writes (or would, run in
+// the repository): its commands, shown exactly in the preview because rysh
+// runs them in every new task workspace once the repository is trusted.
+type SetupPlan struct {
+	Path     string         `json:"path"`
+	Written  bool           `json:"written"`
+	Commands []SetupCommand `json:"commands"`
+}
+
+// SetupCommand is one command of a setup script and the name it had.
+type SetupCommand struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
 }
 
 // note records an approximation or a skipped item once.
@@ -106,8 +124,21 @@ func ContextFiles(root string) []string {
 
 // Text renders the preview. The output depends only on the Plan, so the same
 // input always previews the same way.
-func (p *Plan) Text() string {
-	var b strings.Builder
+func (p *Plan) Text() string { return p.Render(nil) }
+
+// Render is Text with rw applied to the preview's own words (the command
+// passes progname.Rewrite, so they name the invoked binary). Commands are
+// never passed to rw: they are shown exactly as the source has them (TS-1).
+func (p *Plan) Render(rw func(string) string) string {
+	if rw == nil {
+		rw = func(s string) string { return s }
+	}
+	var out, b strings.Builder
+	exact := func(s string) {
+		out.WriteString(rw(b.String()))
+		b.Reset()
+		out.WriteString(s)
+	}
 	fmt.Fprintf(&b, "rysh import %s — preview (nothing is written without --apply)\n", p.Source)
 	for _, in := range p.Inputs {
 		fmt.Fprintf(&b, "  from: %s\n", in)
@@ -130,7 +161,9 @@ func (p *Plan) Text() string {
 					}
 					fmt.Fprintf(&b, "  cwd: %s\n", cwd)
 					if pane.Command != "" {
-						fmt.Fprintf(&b, "              start: %s\n", pane.Command)
+						b.WriteString("              start: ")
+						exact(pane.Command)
+						b.WriteString("\n")
 					}
 				}
 			}
@@ -174,6 +207,18 @@ func (p *Plan) Text() string {
 			fmt.Fprintf(&b, "  %s\n", c)
 		}
 	}
+	if p.Setup != nil {
+		if p.Setup.Written {
+			fmt.Fprintf(&b, "\nWorkspace setup (%s): rysh runs it in every new task workspace once you commit it and run ##workspace trust. Every command, exactly (\\n, \\t, \\x.. and \\u.... are escapes):\n", p.Setup.Path)
+		} else {
+			b.WriteString("\nWorkspace setup: not written (see Notes). Its commands, exactly (\\n, \\t, \\x.. and \\u.... are escapes):\n")
+		}
+		for i, c := range p.Setup.Commands {
+			fmt.Fprintf(&b, "  %d ", i+1)
+			exact(fmt.Sprintf("%q: %q", c.Name, c.Command))
+			b.WriteString("\n")
+		}
+	}
 	if len(p.Notes) > 0 {
 		b.WriteString("\nNotes:\n")
 		for _, n := range p.Notes {
@@ -189,7 +234,8 @@ func (p *Plan) Text() string {
 	} else {
 		b.WriteString("\nNothing to write.\n")
 	}
-	return b.String()
+	exact("")
+	return out.String()
 }
 
 // JSON renders the plan as indented JSON with a trailing newline, including
@@ -233,7 +279,7 @@ func (p *Plan) Changes(root string) []Change {
 	if p.Policy != nil {
 		out = append(out, Change{Path: ".rysh/policy.yaml", Data: p.Policy.rendered})
 	}
-	return out
+	return append(out, p.extra...)
 }
 
 func (p *Plan) changePaths() []string {
@@ -276,7 +322,9 @@ func homePath(path, home string) string {
 		return path
 	}
 	if home != "" {
-		h := strings.TrimRight(home, "/")
+		// Slash form on both sides, so a Windows C:\Users\… path still renders as $HOME/….
+		path = filepath.ToSlash(path)
+		h := strings.TrimRight(filepath.ToSlash(home), "/")
 		if path == h {
 			return "$HOME"
 		}

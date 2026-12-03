@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // The meeting reporter (design 045): a silent bot that hears the whole
@@ -263,7 +265,7 @@ func (r *reportTaker) keepLine(at time.Duration, speaker, text string) {
 }
 
 func openTranscript(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -718,26 +720,10 @@ func (r *reportTaker) writeReport(md string) (string, error) {
 
 // writePrivate writes a 0600 file atomically in a 0700 directory.
 func writePrivate(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(filepath.Dir(path)); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return privfile.WriteFile(path, b)
 }
 
 // RecoverReport writes report.md from a notes checkpoint left by a reporter

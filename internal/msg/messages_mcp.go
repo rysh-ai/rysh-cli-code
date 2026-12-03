@@ -2,7 +2,13 @@
 
 package msg
 
-import "encoding/json"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strconv"
+	"time"
+)
 
 // Messages for `rysh mcp serve` (design 067): an outside MCP client driving a
 // running session. Reads use the existing snapshot, VT and board-query
@@ -15,9 +21,12 @@ import "encoding/json"
 // The workspace answers from ITS loaded policy (project file merged with the
 // org or central file) — the daemon's view, not a copy the MCP process loaded
 // on its own. A refusal comes back as MsgCLIResponse{OK:false} naming the rule.
-// Nothing is auto-approved and no approval prompt is raised: a gated call
-// fails. A daemon that predates this message does not answer it, so the call
-// fails too (fail closed).
+// Nothing is auto-approved. A gated call fails, unless it sets WaitApproval
+// (T3-5b): then a call an approval.always_gate rule holds raises an approval
+// pane in the session and waits for the human there; an approval comes back
+// as OK with Output = MCPGateDigest of the call that was shown. A daemon that
+// predates this message does not answer it, so the call fails too (fail
+// closed).
 type MsgCLIMCPGate struct {
 	// Tool is the MCP tool name ("send_input"); policy rules see it as
 	// "mcp_<tool>", so `approval.always_gate: ["mcp_*"]` gates every MCP write.
@@ -28,8 +37,41 @@ type MsgCLIMCPGate struct {
 	// ShellCommand is set for a shell-mode send_input. It is evaluated as a
 	// bash call as well, so bash.deny rules apply to what would be typed.
 	ShellCommand string `json:"shell_command,omitempty"`
-	// Caller is always "mcp"; it is carried so the audit line says who asked.
+	// Caller says who asked, for the audit line: "mcp" (stdio, hosted agent
+	// API) or "mcp-http" (`rysh mcp serve --http`, any local token holder).
 	Caller string `json:"caller"`
+	// WaitApproval asks the daemon to wait for the human instead of refusing
+	// a held call at once (send_input and stop_pane only; never for a
+	// bash.deny match, a broken or blocked policy).
+	WaitApproval bool `json:"wait_approval,omitempty"`
+}
+
+// MCPApprovalWaitMax bounds how long one MCP approval may stay open; the
+// gate request itself is given this plus a margin.
+const MCPApprovalWaitMax = 300 * time.Second
+
+// MCPGateDigest names one MCP write exactly: the tool, the target pane, its
+// arguments as sent and the shell line, each length-prefixed so no two writes
+// share a digest.
+// The approval pane shows it and the daemon answers an approval with it; the
+// MCP server runs the call only if its own digest matches (AW-2).
+func MCPGateDigest(tool, target string, args []byte, shell string) string {
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte(tool), []byte(target), args, []byte(shell)} {
+		h.Write([]byte(strconv.Itoa(len(part)) + ":"))
+		h.Write(part)
+	}
+	return "sha256=" + hex.EncodeToString(h.Sum(nil))
+}
+
+// MsgCLIMCPRedact asks the WorkspaceActor to redact text an MCP read tool is
+// about to return (E7-SRCH SR-4), as it redacts chat output: SecretNAT
+// detectors plus the session's registered values, credential-shaped lines
+// withheld. Answered with MsgCLIResponse{OK:true, Output: the redacted text}.
+// The registered values never leave the daemon. A daemon that predates this
+// message does not answer it, so the read fails (fail closed).
+type MsgCLIMCPRedact struct {
+	Text string `json:"text"`
 }
 
 // MsgHumanoidMCPSend asks a humanoid to send one message on one of its

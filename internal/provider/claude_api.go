@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 const (
@@ -89,6 +90,15 @@ type messagesResponse struct {
 	Content []contentItem `json:"content"`
 	Model   string        `json:"model"`
 	Error   *apiError     `json:"error,omitempty"`
+	Usage   *apiUsage     `json:"usage,omitempty"`
+}
+
+// apiUsage is the response's token counts (G14 seat usage).
+type apiUsage struct {
+	InputTokens         int `json:"input_tokens"`
+	OutputTokens        int `json:"output_tokens"`
+	CacheReadTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationTokens int `json:"cache_creation_input_tokens"`
 }
 
 type contentItem struct {
@@ -108,7 +118,13 @@ type apiErrorResponse struct {
 }
 
 func (c *ClaudeAPI) Complete(ctx context.Context, prompt string) (string, error) {
-	out, err := c.completeOnce(ctx, prompt)
+	out, _, err := c.CompleteUsage(ctx, prompt)
+	return out, err
+}
+
+// CompleteUsage is Complete plus the response's token counts (UsageCompleter).
+func (c *ClaudeAPI) CompleteUsage(ctx context.Context, prompt string) (string, UsageReport, error) {
+	out, u, err := c.completeOnce(ctx, prompt)
 	// Effort self-heal: some models (e.g. Haiku 4.5) reject
 	// output_config.effort with a 400 — strip it and retry once instead of
 	// failing every judge/completion that paired effort with such a model.
@@ -117,13 +133,13 @@ func (c *ClaudeAPI) Complete(ctx context.Context, prompt string) (string, error)
 		bare.effort = ""
 		return bare.completeOnce(ctx, prompt)
 	}
-	return out, err
+	return out, u, err
 }
 
-func (c *ClaudeAPI) completeOnce(ctx context.Context, prompt string) (string, error) {
+func (c *ClaudeAPI) completeOnce(ctx context.Context, prompt string) (string, UsageReport, error) {
 	systemPromptText, err := c.loadSystemPrompt()
 	if err != nil {
-		return "", fmt.Errorf("claude-api: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: %w", err)
 	}
 
 	reqBody := messagesRequest{
@@ -140,13 +156,16 @@ func (c *ClaudeAPI) completeOnce(ctx context.Context, prompt string) (string, er
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", fmt.Errorf("claude-api: marshal request: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: marshal request: %w", err)
 	}
 
+	if err := localonly.CheckURL("model provider", c.apiURL); err != nil {
+		return "", UsageReport{}, err
+	}
 	endpoint := c.apiURL + "/v1/messages"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", fmt.Errorf("claude-api: create request: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -155,27 +174,27 @@ func (c *ClaudeAPI) completeOnce(ctx context.Context, prompt string) (string, er
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("claude-api: request failed: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("claude-api: read response: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: read response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp apiErrorResponse
 		if json.Unmarshal(respBytes, &errResp) == nil && errResp.Error != nil {
-			return "", fmt.Errorf("claude-api: %s (HTTP %d): %s",
+			return "", UsageReport{}, fmt.Errorf("claude-api: %s (HTTP %d): %s",
 				errResp.Error.Type, resp.StatusCode, errResp.Error.Message)
 		}
-		return "", fmt.Errorf("claude-api: HTTP %d: %s", resp.StatusCode, string(respBytes))
+		return "", UsageReport{}, fmt.Errorf("claude-api: HTTP %d: %s", resp.StatusCode, string(respBytes))
 	}
 
 	var msgResp messagesResponse
 	if err := json.Unmarshal(respBytes, &msgResp); err != nil {
-		return "", fmt.Errorf("claude-api: unmarshal response: %w", err)
+		return "", UsageReport{}, fmt.Errorf("claude-api: unmarshal response: %w", err)
 	}
 
 	// Extract all text content blocks.
@@ -185,11 +204,17 @@ func (c *ClaudeAPI) completeOnce(ctx context.Context, prompt string) (string, er
 			parts = append(parts, block.Text)
 		}
 	}
+	u := UsageReport{Provider: "anthropic", Model: msgResp.Model}
+	if msgResp.Usage != nil {
+		u.InTokens, u.OutTokens = msgResp.Usage.InputTokens, msgResp.Usage.OutputTokens
+		u.CacheRead, u.CacheWrite = msgResp.Usage.CacheReadTokens, msgResp.Usage.CacheCreationTokens
+		u.Known = true
+	}
 	if len(parts) == 0 {
-		return "", fmt.Errorf("claude-api: response contained no text content")
+		return "", u, fmt.Errorf("claude-api: response contained no text content")
 	}
 
-	return strings.Join(parts, "\n"), nil
+	return strings.Join(parts, "\n"), u, nil
 }
 
 func (c *ClaudeAPI) loadSystemPrompt() (string, error) {

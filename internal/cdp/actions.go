@@ -269,6 +269,9 @@ func (b *Browser) doNavigate(p actionParams) (json.RawMessage, string, error) {
 	if p.URL == "" {
 		return nil, "", fmt.Errorf("navigate requires params.url")
 	}
+	if err := b.checkURL(p.URL); err != nil {
+		return nil, "", err
+	}
 	if _, err := b.Page("Page.navigate", map[string]any{"url": p.URL}); err != nil {
 		return nil, "", err
 	}
@@ -800,6 +803,9 @@ func (b *Browser) doNewTab(p actionParams) (json.RawMessage, string, error) {
 	url := p.URL
 	if url == "" {
 		url = "about:blank"
+	}
+	if err := b.checkURL(url); err != nil {
+		return nil, "", err
 	}
 	res, err := b.call("", "Target.createTarget", map[string]any{"url": url})
 	if err != nil {

@@ -8,6 +8,8 @@ import (
 	"go/token"
 	"sort"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Guard for the persist-ordering invariant.
@@ -40,6 +42,7 @@ func TestAsyncForwardMustBarrierOrDeferPersist(t *testing.T) {
 		defer_  = "persistToKVDeferred"
 	)
 
+	wintest.NeedSourceTree(t) // parses this package's workspace.go
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "workspace.go", nil, 0)
 	if err != nil {

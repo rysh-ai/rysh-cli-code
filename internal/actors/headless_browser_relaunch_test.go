@@ -76,18 +76,23 @@ func TestHeadlessBrowserRelaunchesAWedgedStart(t *testing.T) {
 	}
 	defer func() { _ = os.RemoveAll(profileDir) }()
 
+	openEgressForTest(t) // design 120 S3b: no egress source, no browser
 	hb := NewHeadlessBrowserActor("relaunchpane", "e2e", "about:blank", profileDir, pub, nc)
 	hb.binPath = stub
-	// The wedged first attempt is cut short; the real relaunch gets the
-	// production bound, so a slow cold start under load is not a failure.
-	hb.launchWaits = []time.Duration{2 * time.Second, headlessLaunchWaits[1]}
+	// The wedged first attempt is cut short (long enough for the stub itself
+	// to start on a stalled host); the real relaunch gets the test bound, so a
+	// slow cold start under load is not a failure.
+	hb.launchWaits = []time.Duration{15 * time.Second, testLaunchWaits[1]}
+	var browserW childWatch
+	hb.onLaunch = browserW.set
+	hb.onLaunchTimeout = browserW.atKill
 	pid := system.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return hb }))
 	defer func() {
 		_ = system.Root.StopFuture(pid).Wait()
 		time.Sleep(500 * time.Millisecond)
 	}()
 
-	waitBrowserReady(t, nc, pub, "relaunchpane")
+	waitBrowserReady(t, nc, pub, "relaunchpane", &browserW)
 
 	b, _ := os.ReadFile(state)
 	if n := strings.Count(string(b), "x"); n != 2 {

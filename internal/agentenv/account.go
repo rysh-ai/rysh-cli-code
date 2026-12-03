@@ -39,6 +39,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // ClaudeOAuthTokenEnv is the name claude reads a subscription token from.
@@ -78,6 +80,13 @@ func envValue(env []string, name string) string {
 	return ""
 }
 
+// ReadClaudeAccountToken returns the active account's token under home, with
+// the same file checks exec-clean applies (regular file, 0600). The governance
+// proxy calls it per request to follow `##claude account use`.
+func ReadClaudeAccountToken(home string) (token string, ok bool, err error) {
+	return readClaudeAccountToken([]string{"HOME=" + home})
+}
+
 // readClaudeAccountToken returns the active token for env's HOME. ok is false
 // when no account is active (no file). A file that exists but cannot be
 // trusted is an error, so exec-clean can say so instead of silently using the
@@ -111,8 +120,10 @@ func readClaudeAccountToken(env []string) (token string, ok bool, err error) {
 	if !os.SameFile(lfi, fi) {
 		return "", false, fmt.Errorf("%s changed while it was being opened; not using it", path)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return "", false, fmt.Errorf("%s is readable by others (mode %o); not using it — run ##claude account use <name> again", path, fi.Mode().Perm())
+	// P8b (ledger 479 P8-6): owner-only — mode bits and owner on Unix, the
+	// DACL on Windows, where every file reads 0666.
+	if err := privfile.Check(path); err != nil {
+		return "", false, fmt.Errorf("%s is readable by others (mode %o: %v); not using it — run ##claude account use <name> again", path, fi.Mode().Perm(), err)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
 	if err != nil {

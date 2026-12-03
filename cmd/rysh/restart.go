@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/cli"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
@@ -81,7 +82,7 @@ func restartSession(cfg config.Config, sessionName, configPath string, shared bo
 		return err
 	}
 	if old.PID > 0 && session.ProcessAlive(old.PID) {
-		if err := upgradeDaemon(sessionName, old, true); err != nil {
+		if err := upgradeDaemon(store, sessionName, old, true); err != nil {
 			return fmt.Errorf("restart: %w", err)
 		}
 	}
@@ -90,11 +91,36 @@ func restartSession(cfg config.Config, sessionName, configPath string, shared bo
 		return err
 	}
 	defer h.cleanup()
-	rec, err := waitForSession(store, sessionName, 10*time.Second, h)
+	rec, err := waitForSession(store, sessionName, daemonStartTimeout(), h)
 	if err != nil {
 		return daemonStartError(sessionName, err)
 	}
 	fmt.Printf("[session %q restarted: daemon PID %d, %s]\n", sessionName, rec.PID, describeBuild(rec.Version, rec.BinHash))
 	fmt.Printf(progname.Rewrite("[terminals that were attached must reattach: rysh attach %s]\n"), sessionName)
 	return nil
+}
+
+// snapshotBeforeStop asks the running daemon to write a session snapshot
+// (`##rysh snapshot --reason restart`) before it is stopped, so whatever the
+// next daemon fails to restore can be put back with `##rysh restore`
+// (session-persist, rr-order-193). Best effort: a daemon older than the
+// command, or one that does not answer, is stopped all the same — the
+// session manifest it keeps on its minute tick is the fallback.
+func snapshotBeforeStop(store *session.Store, sessionName string) {
+	if store == nil {
+		return
+	}
+	resp, err := cli.RyshCommandQuiet(store, sessionName, "", "", "##rysh snapshot --reason restart")
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "[no snapshot before the restart: %v]\n", err)
+	case !resp.OK:
+		fmt.Fprintf(os.Stderr, "[no snapshot before the restart: the running daemon does not support ##rysh snapshot]\n")
+	default:
+		for _, line := range strings.Split(resp.Output, "\n") {
+			if strings.Contains(line, "session snapshot written") {
+				fmt.Println(strings.TrimSpace(line))
+			}
+		}
+	}
 }

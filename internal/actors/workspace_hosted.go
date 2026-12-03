@@ -157,7 +157,7 @@ func hostedUp(ctx context.Context, api hostedAPI, st hosted.Store, o hostedUpOpt
 	alias := hosted.Alias(run.ID)
 	return hostedUpResult{
 		Run: run, Alias: alias, Paths: paths,
-		RemoteAddArgs: []string{alias, "--ssh-config", paths.SSHConfig, "--session", hosted.SessionName, "--dir", hosted.WorkDir, "--bin", "/usr/local/bin/rysh_local"},
+		RemoteAddArgs: hostedRemoteArgs(run.ID, paths.SSHConfig),
 	}, nil
 }
 
@@ -285,7 +285,7 @@ func (w *WorkspaceActor) handleHostedCommand(out *strings.Builder, args []string
 		if _, dup := w.remoteHosts[alias]; dup {
 			return fmt.Errorf("run %s is already attached (see ##remote list)", id)
 		}
-		return w.remoteAdd(out, []string{alias, "--ssh-config", paths.SSHConfig, "--session", hosted.SessionName, "--dir", hosted.WorkDir, "--bin", "/usr/local/bin/rysh_local"})
+		return w.remoteAdd(out, hostedRemoteArgs(run.ID, paths.SSHConfig))
 	case "stop":
 		api, st, err := w.hostedTools()
 		if err != nil {

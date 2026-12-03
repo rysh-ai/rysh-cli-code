@@ -108,7 +108,7 @@ func sessionRecordExists(dir, name string) bool {
 	if dir == "" {
 		return false
 	}
-	file := strings.ReplaceAll(strings.TrimSpace(name), string(filepath.Separator), "-") + ".json"
+	file := session.FileStem(strings.TrimSpace(name)) + ".json"
 	info, err := os.Stat(filepath.Join(dir, file))
 	return err == nil && info.Mode().IsRegular()
 }

@@ -45,9 +45,12 @@ func (d *Draft) Approved() bool { return !d.ApprovedAt.IsZero() }
 
 // DraftStore provides thread-safe in-memory draft storage.
 type DraftStore struct {
-	mu     sync.Mutex
-	drafts map[string]*Draft
-	seq    int
+	// OnCreate, when set, sees each draft Create makes (a role agent asks
+	// for its approval). It runs outside the store lock.
+	OnCreate func(Draft)
+	mu       sync.Mutex
+	drafts   map[string]*Draft
+	seq      int
 }
 
 // NewDraftStore creates a new empty DraftStore.
@@ -58,10 +61,9 @@ func NewDraftStore() *DraftStore {
 // Create adds a new draft for the given channel type and returns its ID.
 func (ds *DraftStore) Create(channel, to, subject, body, inReplyTo string) string {
 	ds.mu.Lock()
-	defer ds.mu.Unlock()
 	ds.seq++
 	id := fmt.Sprintf("draft-%d", ds.seq)
-	ds.drafts[id] = &Draft{
+	d := &Draft{
 		ID:        id,
 		Channel:   channel,
 		To:        to,
@@ -69,6 +71,12 @@ func (ds *DraftStore) Create(channel, to, subject, body, inReplyTo string) strin
 		Body:      body,
 		InReplyTo: inReplyTo,
 		CreatedAt: time.Now(),
+	}
+	ds.drafts[id] = d
+	onCreate, cp := ds.OnCreate, *d
+	ds.mu.Unlock()
+	if onCreate != nil {
+		onCreate(cp)
 	}
 	return id
 }

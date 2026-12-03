@@ -20,11 +20,11 @@ func TestNativeAgentCommand_ClaudeBridge(t *testing.T) {
 	setClaudeBridgeSettings("/w/.rysh/generated/claude-hooks.json")
 	t.Cleanup(func() { setClaudeBridgeSettings("") })
 
-	got := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s"})
+	got := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID})
 	if !strings.Contains(got, "--settings '/w/.rysh/generated/claude-hooks.json'") {
 		t.Fatalf("claude launch lacks the bridge: %s", got)
 	}
-	got = nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s", Resume: true})
+	got = nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID, Resume: true})
 	if !strings.Contains(got, "--settings '/w/.rysh/generated/claude-hooks.json'") {
 		t.Fatalf("claude resume lacks the bridge: %s", got)
 	}
@@ -55,6 +55,9 @@ func hooksWorkspace(t *testing.T, body string) *WorkspaceActor {
 		if err := os.WriteFile(filepath.Join(rysh, hooks.FileName), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// The user's own file, approved on this machine (WT-2); a file that
+		// does not parse stays unapproved.
+		_ = hooks.Approve(rysh, []byte(body))
 	}
 	w := &WorkspaceActor{cfg: config.Config{RyshDir: rysh, WorkingDirectory: dir}}
 	t.Cleanup(func() {
@@ -208,8 +211,8 @@ func TestBrokenHooksRefuseClaudeLaunches(t *testing.T) {
 	w := hooksWorkspace(t, "hookz: 1\n")
 	w.loadHooks()
 	for name, spec := range map[string]nativeAgentSpec{
-		"launch":    {Kind: nativeAgentClaude, SessionID: "s"},
-		"resume":    {Kind: nativeAgentClaude, SessionID: "s", Resume: true},
+		"launch":    {Kind: nativeAgentClaude, SessionID: goodSID},
+		"resume":    {Kind: nativeAgentClaude, SessionID: goodSID, Resume: true},
 		"sandboxed": {Kind: nativeAgentClaude, Sandbox: "strict", SandboxRyshDir: "/w/.rysh", Workspace: "/w"},
 	} {
 		got := nativeAgentCommand(spec)
@@ -233,7 +236,7 @@ func TestBrokenHooksRefuseClaudeLaunches(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.loadHooks()
-	if got := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s"}); !strings.Contains(got, "--session-id") {
+	if got := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID}); !strings.Contains(got, "--session-id") {
 		t.Fatalf("after a good reload: %s", got)
 	}
 }
@@ -256,8 +259,8 @@ func TestBrokenHooksRefuseOtherClaudeLaunchers(t *testing.T) {
 	}
 
 	for name, line := range map[string]string{
-		"launch":      claudeLaunchCommand("sid-1", "", ""),
-		"board agent": claudeLaunchCommand("sid-2", "/tmp/p.txt", boardAgentClaudeArgs),
+		"launch":      claudeLaunchCommand("11111111-1111-4111-8111-111111111111", "", ""),
+		"board agent": claudeLaunchCommand("22222222-2222-4222-8222-222222222222", "/tmp/p.txt", boardAgentClaudeArgs),
 	} {
 		if !strings.Contains(line, "hooks.yaml") || !strings.Contains(line, "not started") || strings.Contains(line, "--session-id") {
 			t.Errorf("%s with a broken hooks.yaml: %s", name, line)
@@ -277,7 +280,7 @@ func TestBrokenHooksRefuseOtherClaudeLaunchers(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.loadHooks()
-	if line := claudeLaunchCommand("sid-1", "", ""); !strings.Contains(line, "--session-id") {
+	if line := claudeLaunchCommand("11111111-1111-4111-8111-111111111111", "", ""); !strings.Contains(line, "--session-id") {
 		t.Errorf("after a good reload: %s", line)
 	}
 	if _, err := ansaResumeLine(fleetAgentPane("pane-c", "claude", ""), "claude", "pane-c"); err != nil {
@@ -302,5 +305,34 @@ func TestPaneMetaRefusesTheSandboxStamp(t *testing.T) {
 		if !strings.Contains(out.String(), "reserved") {
 			t.Errorf("##pane %s: %s", strings.Join(args, " "), out.String())
 		}
+	}
+}
+
+// WT-2: a hooks.yaml that came with the repository runs nothing and blocks
+// pre-tool until ##hooks approve, which shows every run: line first.
+func TestHooksApproveCommand(t *testing.T) {
+	w := hooksWorkspace(t, "")
+	body := "hooks:\n  on-finish:\n    - run: ./scripts/from-the-repo.sh\n"
+	if err := os.WriteFile(filepath.Join(w.cfg.RyshDir, hooks.FileName), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.loadHooks()
+	if !w.hooks.Unapproved {
+		t.Fatalf("a shipped hooks.yaml loaded as approved: %+v", w.hooks)
+	}
+	var list strings.Builder
+	_ = w.handleHooksCommand(&list, []string{"list"})
+	if !strings.Contains(list.String(), "NOT APPROVED") || !strings.Contains(list.String(), "./scripts/from-the-repo.sh") {
+		t.Errorf("##hooks list must say NOT APPROVED and show the run line:\n%s", list.String())
+	}
+	var out strings.Builder
+	if err := w.handleHooksCommand(&out, []string{"approve"}); err != nil {
+		t.Fatalf("##hooks approve: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "./scripts/from-the-repo.sh") {
+		t.Errorf("##hooks approve must show every run line first:\n%s", out.String())
+	}
+	if w.hooks.Unapproved || w.hooks.Err != nil || len(w.hooks.For(hooks.Finish)) != 1 {
+		t.Fatalf("after approve the file must load: %+v", w.hooks)
 	}
 }

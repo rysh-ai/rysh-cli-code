@@ -14,6 +14,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
@@ -303,6 +304,11 @@ func (r *RemoteUpstreamActor) connectRemote() {
 	}
 	opts = append(opts, nats.ReconnectWait(reconnectInterval))
 
+	if err := localonly.Check("upstream"); err != nil {
+		slog.Warn("remote-upstream: not connecting", "err", err)
+		r.connected = false
+		return
+	}
 	nc, err := nats.Connect(wsURL, opts...)
 	if err != nil {
 		slog.Error("remote-upstream: connect failed",

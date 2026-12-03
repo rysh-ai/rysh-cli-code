@@ -32,6 +32,9 @@ func fleetAgentPane(id, agent, worktree string) ansaPane {
 	}}
 }
 
+// The cd names the worktree as posixShellPath writes it: the path itself on
+// unix, C:/… with forward slashes on Windows (WIN-P).
+
 func mustResumeLine(t *testing.T, p ansaPane, agent, sid string) string {
 	t.Helper()
 	line, err := ansaResumeLine(p, agent, sid)
@@ -60,7 +63,7 @@ func TestTwoCodexFleetPanesResumeIntoTheirOwnWorktrees(t *testing.T) {
 			"take whichever conversation is newest where the shell stands:\n  %q", la)
 	}
 	for _, c := range []struct{ line, dir string }{{la, a}, {lb, b}} {
-		cd := "cd " + shellQuote(c.dir) + " && "
+		cd := "cd -- " + shellQuote(posixShellPath(c.dir)) + " && "
 		want := cd + "codex resume --last"
 		if !strings.HasPrefix(c.line, cd) || !strings.HasPrefix(cd+agentCommandOf(strings.TrimPrefix(c.line, cd)), want) {
 			t.Errorf("resume must cd into the agent's own worktree first:\n  got  %q\n  want prefix %q", c.line, want)
@@ -72,9 +75,9 @@ func TestTwoCodexFleetPanesResumeIntoTheirOwnWorktrees(t *testing.T) {
 // under the current directory.
 func TestAClaudeFleetPaneAlsoResumesInItsWorktree(t *testing.T) {
 	wt := t.TempDir()
-	line := mustResumeLine(t, fleetAgentPane("pane-c", "claude", wt), "claude", "pane-c")
-	cd := "cd " + shellQuote(wt) + " && "
-	want := cd + "claude --resume pane-c"
+	line := mustResumeLine(t, fleetAgentPane("33333333-3333-4333-8333-333333333333", "claude", wt), "claude", "33333333-3333-4333-8333-333333333333")
+	cd := "cd -- " + shellQuote(posixShellPath(wt)) + " && "
+	want := cd + "claude --resume 33333333-3333-4333-8333-333333333333"
 	if !strings.HasPrefix(line, cd) || !strings.HasPrefix(cd+agentCommandOf(strings.TrimPrefix(line, cd)), want) {
 		t.Errorf("got %q, want prefix %q", line, want)
 	}
@@ -94,7 +97,7 @@ func TestTheFleetWorktreeWinsOverAStaleAgentCwd(t *testing.T) {
 	p.Meta["agent.cwd"] = stale
 	p.Meta["agent.native"] = "1"
 	line := mustResumeLine(t, p, "codex", "")
-	if !strings.HasPrefix(line, "cd "+shellQuote(wt)+" && ") {
+	if !strings.HasPrefix(line, "cd -- "+shellQuote(posixShellPath(wt))+" && ") {
 		t.Errorf("fleet.worktree must win over a stale agent.cwd:\n  got %q\n  want cd into %s", line, wt)
 	}
 }
@@ -106,7 +109,7 @@ func TestAgentCwdIsTheFallbackWhenNoWorktreeIsRecorded(t *testing.T) {
 	p := fleetAgentPane("pane-h", "codex", "")
 	p.Meta["agent.cwd"] = cwd
 	line := mustResumeLine(t, p, "codex", "")
-	if !strings.HasPrefix(line, "cd "+shellQuote(cwd)+" && ") {
+	if !strings.HasPrefix(line, "cd -- "+shellQuote(posixShellPath(cwd))+" && ") {
 		t.Errorf("with no worktree, agent.cwd should be used: %q", line)
 	}
 }
@@ -145,7 +148,33 @@ func TestAWorktreePathWithAQuoteIsShellQuoted(t *testing.T) {
 		t.Fatal(err)
 	}
 	line := mustResumeLine(t, fleetAgentPane("pane-g", "codex", wt), "codex", "")
-	if !strings.HasPrefix(line, "cd "+shellQuote(wt)+" && ") {
+	if !strings.HasPrefix(line, "cd -- "+shellQuote(posixShellPath(wt))+" && ") {
 		t.Errorf("path not quoted as a single word: %q", line)
+	}
+}
+
+// security-lead ledger 450: the fleet resume's cd is checked when the line is
+// built, but it runs later; a cd that fails then must start nothing, so the
+// typed line's static fallback carries the dir stop.
+func TestAFleetResumeLineStopsItsFallbackOnAFailedCd(t *testing.T) {
+	wt := t.TempDir()
+	for _, agent := range []string{"claude", "codex"} {
+		line := mustResumeLine(t, fleetAgentPane("44444444-4444-4444-8444-444444444444", agent, wt), agent, "44444444-4444-4444-8444-444444444444")
+		if !strings.HasPrefix(line, "cd -- "+shellQuoteAnyShell(posixShellPath(wt))+" && ") {
+			t.Errorf("%s: no cd -- first: %q", agent, line)
+		}
+		if strings.Contains(line, " || test -x ") && !strings.Contains(line, " || "+nativeAgentDirStop(wt)+" || ") {
+			t.Errorf("%s: the fallback is not stopped by the dir: %q", agent, line)
+		}
+	}
+}
+
+// The stop compares with the cleaned dir, the $PWD a cd leaves.
+func TestTheDirStopUsesTheCleanedPath(t *testing.T) {
+	if got, want := nativeAgentDirStop("/w/x/"), `test "$PWD" != '/w/x'`; got != want {
+		t.Errorf("stop = %q, want %q", got, want)
+	}
+	if got := nativeAgentDirStop("  "); got != "" {
+		t.Errorf("no dir: stop = %q, want none", got)
 	}
 }

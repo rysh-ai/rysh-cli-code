@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -90,6 +91,7 @@ func TestSubmoduleWorktreeOutsideWorkspaceIsNotPinned(t *testing.T) {
 }
 
 func TestMacOSHoldsSubmodulesAndRedirection(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	_, sub, _ := submoduleLayout(t, l.ws)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
@@ -197,8 +199,10 @@ func TestModuleWalkCapRefusesLaunch(t *testing.T) {
 			submoduleLayout(t, l.ws)
 			decoys(t, l.ws)
 			agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
-			if _, err := macPlan(t, l, agent, nil); err == nil || !strings.Contains(err.Error(), "submodule") {
-				t.Errorf("macOS: launch not refused: %v", err)
+			if macOSPartChecked(t) {
+				if _, err := macPlan(t, l, agent, nil); err == nil || !strings.Contains(err.Error(), "submodule") {
+					t.Errorf("macOS: launch not refused: %v", err)
+				}
 			}
 			if _, err := bwrapPlan(t, l, func(p *Profile, _ *Spec) { p.Network = false }); err == nil || !strings.Contains(err.Error(), "submodule") {
 				t.Errorf("bwrap: launch not refused: %v", err)
@@ -222,6 +226,9 @@ func TestModuleWalkCapRefusesLaunch(t *testing.T) {
 func TestModuleWalkUnreadableDirRefusesLaunch(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads a mode-000 directory")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("SKIP on windows (NOT a pass): chmod cannot make a directory unreadable there (no POSIX bits), so the walk's refusal of an unreadable modules dir is not checked")
 	}
 	cases := map[string]func(t *testing.T, git, sub, inner string) string{
 		"modules mode 000":        func(t *testing.T, git, _, _ string) string { return filepath.Join(git, "modules") },
@@ -283,13 +290,15 @@ func TestModuleParentDirsArePinned(t *testing.T) {
 	writeFile(t, filepath.Join(git, "modules", "a", "b", "HEAD"), "ref: refs/heads/main\n")
 	parents := []string{filepath.Join(git, "modules"), filepath.Join(git, "modules", "a"), filepath.Join(sub, "modules")}
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
-	plan, err := macPlan(t, l, agent, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range parents {
-		if !strings.Contains(plan.SBPL, `(deny file-write* (literal "`+d+`"))`) {
-			t.Errorf("macOS: %s not pinned", d)
+	if macOSPartChecked(t) {
+		plan, err := macPlan(t, l, agent, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range parents {
+			if !strings.Contains(plan.SBPL, `(deny file-write* (literal "`+d+`"))`) {
+				t.Errorf("macOS: %s not pinned", d)
+			}
 		}
 	}
 	cargs := strings.Join(containerPlan(t, l, nil).Argv, " ")
@@ -319,6 +328,7 @@ func TestModuleParentDirsArePinned(t *testing.T) {
 // modules dir built elsewhere and renamed into place would carry module
 // configs no rule named).
 func TestMacOSPinsAbsentModulesDir(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	writeFile(t, filepath.Join(l.ws, ".git", "HEAD"), "ref: refs/heads/main\n")
 	writeFile(t, filepath.Join(l.ws, ".git", "config"), "[core]\n")

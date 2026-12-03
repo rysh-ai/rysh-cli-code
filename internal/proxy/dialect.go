@@ -75,6 +75,7 @@ func init() {
 	registerDialect(anthropicDialect{})
 	registerDialect(openaiDialect{})
 	registerDialect(geminiDialect{})
+	registerDialect(xaiDialect{})
 }
 
 // lookupDialect returns the dialect registered under name, or a passthrough
@@ -295,6 +296,20 @@ func (openaiDialect) WriteRateLimited(w http.ResponseWriter, message string, ret
 		},
 	}), retryAfter)
 }
+
+// ---- xai ----
+
+// xaiDialect is xAI's OpenAI-compatible API, grok's API-key endpoint
+// (T3-1 (a); GROK_XAI_API_BASE_URL, default https://api.x.ai/v1:
+// docs.x.ai/build/settings/reference). Auth and error shapes are OpenAI's. The
+// body goes up as grok sent it: xAI documents no stream_options, so the usage
+// injection the openai dialect does is not assumed here.
+type xaiDialect struct{ openaiDialect }
+
+func (xaiDialect) Name() string     { return "xai" }
+func (xaiDialect) Upstream() string { return "https://api.x.ai" }
+
+func (xaiDialect) AdaptRequestBody(_ string, body []byte) []byte { return body }
 
 // ---- gemini ----
 

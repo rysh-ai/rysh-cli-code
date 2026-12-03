@@ -68,6 +68,9 @@ type Policy struct {
 	ProxyStrict bool
 	// SNATRequired names registered secrets that must be present.
 	SNATRequired []string
+	// SecretEnvOff is `agents: secret_env: false` (E1-CX): no pane hands an
+	// agent a provider key through exec-clean --secret-env.
+	SecretEnvOff bool
 	// FS is the fs: section (design 068); OrgFS the org file's, set by Merge.
 	FS    FSSpec
 	OrgFS FSSpec
@@ -75,6 +78,29 @@ type Policy struct {
 	// file's, set by Merge. Read them through MemoryRules.
 	Memory    MemorySpec
 	OrgMemory MemorySpec
+	// Search is the search: section (E7-SRCH); OrgSearch the org file's, set
+	// by Merge. Read them through SearchRules.
+	Search    SearchSpec
+	OrgSearch SearchSpec
+	// Managed is the project file's managed: section (never applied: see
+	// ManagedRules); OrgManaged the org file's, set by Merge.
+	Managed    ManagedSpec
+	OrgManaged ManagedSpec
+	// Merge is the merge: section (SC-C2); OrgMerge the org file's, set by
+	// Merge. Read them through MergeRules.
+	Merge    MergeSpec
+	OrgMerge MergeSpec
+	// Remote is the remote: section (design 119); OrgRemote the org file's,
+	// set by Merge. Read them through RemoteRules.
+	Remote    RemoteSpec
+	OrgRemote RemoteSpec
+	// Browser is the browser: section (design 120); OrgBrowser the org
+	// file's, set by Merge. Read them through BrowserRules.
+	Browser    BrowserSpec
+	OrgBrowser BrowserSpec
+	// Hash is the sha256 of the policy file's bytes; OrgHash the org file's.
+	Hash    string
+	OrgHash string
 
 	// Org overlay (design 013 §1), populated by Merge when an org policy is
 	// active. Restrictive org rules are evaluated before any project rule;
@@ -119,8 +145,16 @@ type yamlPolicy struct {
 	SNAT struct {
 		Required []string `yaml:"required"`
 	} `yaml:"snat"`
-	FS     yaml.Node `yaml:"fs"`     // decoded strictly by parseFS (design 068)
-	Memory yaml.Node `yaml:"memory"` // decoded strictly by parseMemory (design 010 §3a)
+	Agents struct {
+		SecretEnv *bool `yaml:"secret_env"`
+	} `yaml:"agents"`
+	FS      yaml.Node `yaml:"fs"`      // decoded strictly by parseFS (design 068)
+	Memory  yaml.Node `yaml:"memory"`  // decoded strictly by parseMemory (design 010 §3a)
+	Search  yaml.Node `yaml:"search"`  // decoded strictly by parseSearch (E7-SRCH)
+	Managed yaml.Node `yaml:"managed"` // decoded strictly by parseManaged (SC-E8)
+	Merge   yaml.Node `yaml:"merge"`   // decoded strictly by parseMerge (SC-C2)
+	Remote  yaml.Node `yaml:"remote"`  // decoded strictly by parseRemote (design 119)
+	Browser yaml.Node `yaml:"browser"` // decoded strictly by parseBrowser (design 120)
 }
 
 // Empty returns an empty policy (no file present).
@@ -197,9 +231,35 @@ func parse(data []byte, path string) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
+	search, err := parseSearch(&yp.Search)
+	if err != nil {
+		return nil, err
+	}
+	managed, err := parseManaged(&yp.Managed)
+	if err != nil {
+		return nil, err
+	}
+	merge, err := parseMerge(&yp.Merge)
+	if err != nil {
+		return nil, err
+	}
+	remote, err := parseRemote(&yp.Remote)
+	if err != nil {
+		return nil, err
+	}
+	browser, err := parseBrowser(&yp.Browser)
+	if err != nil {
+		return nil, err
+	}
 	p := &Policy{
 		FS:             fs,
 		Memory:         mem,
+		Search:         search,
+		Managed:        managed,
+		Merge:          merge,
+		Remote:         remote,
+		Browser:        browser,
+		Hash:           fileHash(data),
 		BashAllow:      yp.Bash.Allow,
 		BashDeny:       yp.Bash.Deny,
 		AutoApprove:    yp.Approval.AutoApprove,
@@ -208,6 +268,7 @@ func parse(data []byte, path string) (*Policy, error) {
 		ProxyRequired:  yp.Proxy.Required,
 		ProxyStrict:    yp.Proxy.Strict,
 		SNATRequired:   yp.SNAT.Required,
+		SecretEnvOff:   yp.Agents.SecretEnv != nil && !*yp.Agents.SecretEnv,
 		Path:           path,
 		Loaded:         true,
 	}
@@ -259,10 +320,23 @@ func Merge(org, project *Policy) *Policy {
 		// switch off an org's strict mode by omitting it.
 		ProxyStrict:   org.ProxyStrict || project.ProxyStrict,
 		SNATRequired:  unionStrings(org.SNATRequired, project.SNATRequired),
+		SecretEnvOff:  org.SecretEnvOff || project.SecretEnvOff,
 		FS:            project.FS,
 		OrgFS:         org.FS,
 		Memory:        project.Memory,
 		OrgMemory:     org.Memory,
+		Search:        project.Search,
+		OrgSearch:     org.Search,
+		Managed:       project.Managed,
+		OrgManaged:    org.Managed,
+		Merge:         project.Merge,
+		OrgMerge:      org.Merge,
+		Remote:        project.Remote,
+		OrgRemote:     org.Remote,
+		Browser:       project.Browser,
+		OrgBrowser:    org.Browser,
+		Hash:          project.Hash,
+		OrgHash:       org.Hash,
 		Path:          project.Path,
 		Loaded:        true,
 		OrgPath:       org.Path,
@@ -346,6 +420,9 @@ func (p *Policy) Summary() string {
 	}
 	out += p.fsSummary()
 	out += p.memorySummary()
+	out += p.searchSummary()
+	out += p.remoteSummary()
+	out += p.browserSummary()
 	if p.OrgActive {
 		if len(p.OrgBashAllow) > 0 {
 			out += fmt.Sprintf("  org bash allow:   %v (intersected with project allow)\n", p.OrgBashAllow)

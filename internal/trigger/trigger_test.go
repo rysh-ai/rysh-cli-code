@@ -5,8 +5,11 @@ package trigger
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 func TestValidate(t *testing.T) {
@@ -86,16 +89,24 @@ func TestSecretFiles(t *testing.T) {
 	if err := WriteSecret(dir, "gh-push"); err != nil {
 		t.Fatal(err)
 	}
-	st, err := os.Stat(filepath.Join(dir, "gh-push.secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("secret file mode = %o, want 600", st.Mode().Perm())
-	}
-	dst, _ := os.Stat(dir)
-	if dst.Mode().Perm() != 0o700 {
-		t.Fatalf("secret dir mode = %o, want 700", dst.Mode().Perm())
+	if runtime.GOOS == "windows" {
+		for _, p := range []string{filepath.Join(dir, "gh-push.secret"), dir} {
+			if err := privfile.Check(p); err != nil {
+				t.Fatalf("%s not owner-only: %v", p, err)
+			}
+		}
+	} else {
+		st, err := os.Stat(filepath.Join(dir, "gh-push.secret"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("secret file mode = %o, want 600", st.Mode().Perm())
+		}
+		dst, _ := os.Stat(dir)
+		if dst.Mode().Perm() != 0o700 {
+			t.Fatalf("secret dir mode = %o, want 700", dst.Mode().Perm())
+		}
 	}
 	first, ok := ReadSecret(dir, "gh-push")
 	if !ok || len(first) == 0 {

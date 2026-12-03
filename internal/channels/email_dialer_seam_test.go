@@ -16,9 +16,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestEmailDialerSeamIsTestOnly(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	const seam = "NewEmailAdapterWithDialerForTest"
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

@@ -35,6 +35,11 @@ func WebFSBrowse(pub *msg.NATSPublisher, op, paneID, path string, offset, length
 	if root == "" {
 		return nil, "io_error", "could not resolve browse root"
 	}
+	return fsBrowseRoot(root, op, path, offset, length)
+}
+
+// fsBrowseRoot is WebFSBrowse once the pane's folder is known.
+func fsBrowseRoot(root, op, path string, offset, length int64) (any, string, string) {
 	abs, rel, errCode, errMsg := resolveSandboxedPath(root, path, false)
 	if errCode != "" {
 		return nil, errCode, errMsg

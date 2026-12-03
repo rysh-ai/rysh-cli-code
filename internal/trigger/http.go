@@ -41,6 +41,8 @@ type FireRequest struct {
 	Name       string
 	DeliveryID string
 	BodyBytes  int
+	// Ticket is the matched ticket of a source-bound trigger (nil otherwise).
+	Ticket *Ticket
 	// Skip, when set, asks the workspace to record a skipped run with this
 	// reason and route nothing (the request was rate-limited).
 	Skip string
@@ -58,6 +60,8 @@ type FireResult struct {
 type Handler struct {
 	// Secret returns a trigger's secret; false for an unknown trigger.
 	Secret func(name string) ([]byte, bool)
+	// Spec returns a trigger's ticket source; false (or nil) for a plain one.
+	Spec func(name string) (Spec, bool)
 	// Fire runs on the workspace side and returns the recorded outcome.
 	Fire func(FireRequest) FireResult
 	// Now is the clock for the rate limit (nil: time.Now).
@@ -113,22 +117,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sig := r.Header.Get(SignatureHeader)
-	if sig == "" {
-		sig = r.Header.Get(GitHubSignatureHeader)
+	var spec Spec
+	bound := false
+	if h.Spec != nil {
+		spec, bound = h.Spec(name)
 	}
 	secret, known := h.Secret(name)
 	// Unknown and unauthenticated answer the same, so names cannot be probed.
-	if !known || !Verify(secret, body, sig) {
+	if !known || !h.authentic(spec, bound, secret, body, r) {
 		writeJSON(w, http.StatusUnauthorized, "unauthorized", "unknown trigger or bad signature")
 		return
 	}
-
-	delivery := r.Header.Get(DeliveryHeader)
-	if delivery == "" {
-		delivery = r.Header.Get(GitHubDeliveryHeader)
-	}
+	delivery := deliveryID(spec, bound, r)
 	req := FireRequest{Name: name, DeliveryID: delivery, BodyBytes: len(body)}
+
+	// A source-bound trigger fires only for a delivery its filter accepts.
+	// Anything else is answered 200 so the sender does not retry, and uses no
+	// rate slot or delivery id.
+	if bound {
+		var why string
+		switch spec.Source {
+		case SourceLinear:
+			req.Ticket, why = MatchLinear(spec, body)
+		case SourceJira:
+			req.Ticket, why = MatchJira(spec, body)
+		case SourceGitLabIssues:
+			req.Ticket, why = MatchGitLab(spec, r.Header.Get(GitLabEventHeader), body)
+		default:
+			req.Ticket, why = MatchGitHub(spec, r.Header.Get(GitHubEventHeader), body)
+		}
+		if req.Ticket == nil {
+			writeJSON(w, http.StatusOK, StatusIgnored, why)
+			return
+		}
+	}
 
 	// Reserve the delivery id and the rate slot under the lock BEFORE Fire, so
 	// two concurrent requests cannot both pass the checks. A fire that did not
@@ -192,6 +214,60 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusInternalServerError, cron.StatusError, res.Note)
 	}
+}
+
+// authentic checks a request with the scheme of the trigger's source. Each
+// source accepts only its own scheme, so a secret shared with one sender
+// cannot be replayed through another header.
+func (h *Handler) authentic(spec Spec, bound bool, secret, body []byte, r *http.Request) bool {
+	if !bound {
+		sig := r.Header.Get(SignatureHeader)
+		if sig == "" {
+			sig = r.Header.Get(GitHubSignatureHeader)
+		}
+		return Verify(secret, body, sig)
+	}
+	switch spec.Source {
+	case SourceLinear:
+		// The timestamp is inside the signed body.
+		return VerifyHex(secret, body, r.Header.Get(LinearSignatureHeader)) && LinearFresh(body, h.now())
+	case SourceJira:
+		return Verify(secret, body, r.Header.Get(JiraSignatureHeader))
+	case SourceGitLabIssues:
+		if spec.Auth == AuthSigned {
+			return r.Header.Get(GitLabTokenHeader) == "" &&
+				VerifyStandardWebhook(secret, r.Header.Get(WebhookIDHeader), r.Header.Get(WebhookTimestampHeader),
+					r.Header.Get(WebhookSignatureHeader), body, h.now())
+		}
+		return VerifyToken(secret, r.Header.Get(GitLabTokenHeader))
+	default: // GitHub Issues
+		sig := r.Header.Get(SignatureHeader)
+		if sig == "" {
+			sig = r.Header.Get(GitHubSignatureHeader)
+		}
+		return Verify(secret, body, sig)
+	}
+}
+
+// deliveryID is the sender's delivery id for dedupe.
+func deliveryID(spec Spec, bound bool, r *http.Request) string {
+	if bound {
+		switch spec.Source {
+		case SourceLinear:
+			return r.Header.Get(LinearDeliveryHeader)
+		case SourceJira:
+			return r.Header.Get(JiraDeliveryHeader)
+		case SourceGitLabIssues:
+			if spec.Auth == AuthSigned {
+				return r.Header.Get(WebhookIDHeader)
+			}
+			return r.Header.Get(GitLabDeliveryHeader)
+		}
+	}
+	if d := r.Header.Get(DeliveryHeader); d != "" {
+		return d
+	}
+	return r.Header.Get(GitHubDeliveryHeader)
 }
 
 // ---------------------------------------------------------------------------

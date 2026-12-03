@@ -35,7 +35,7 @@ func writeBinding(t *testing.T, body string) string {
 }
 
 func TestReadCompanyBinding(t *testing.T) {
-	b, err := ReadCompanyBinding(writeBinding(t, goodBinding))
+	b, err := ReadCompanyBinding(writeBinding(t, goodBinding), false)
 	if err != nil {
 		t.Fatalf("ReadCompanyBinding: %v", err)
 	}
@@ -58,18 +58,18 @@ func TestReadCompanyBindingRefusesTheQuietFailures(t *testing.T) {
 		"not yaml":                            "{{{{",
 	}
 	for name, body := range cases {
-		if _, err := ReadCompanyBinding(writeBinding(t, body)); err == nil {
+		if _, err := ReadCompanyBinding(writeBinding(t, body), false); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
 	}
-	if _, err := ReadCompanyBinding(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+	if _, err := ReadCompanyBinding(filepath.Join(t.TempDir(), "missing.yaml"), false); err == nil {
 		t.Errorf("missing file: expected an error")
 	}
 }
 
 func TestReadCompanyBindingDefaultsServerAndName(t *testing.T) {
 	body := strings.Replace(strings.Replace(goodBinding, `  server: "https://rysh.ai"`+"\n", "", 1), `  name: "Pera Bistro"`+"\n", "", 1)
-	b, err := ReadCompanyBinding(writeBinding(t, body))
+	b, err := ReadCompanyBinding(writeBinding(t, body), false)
 	if err != nil {
 		t.Fatal(err)
 	}

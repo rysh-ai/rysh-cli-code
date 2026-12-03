@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // F-32 (reopened 2026-08-11, recommendation (a), approved under the founder's
@@ -46,6 +48,7 @@ func TestF32TheStarIsExplainedAndPointsAtTheVerifiedStop(t *testing.T) {
 // for the reason TestEveryInterruptReceiptStatesTheQueueLimit gives: a new door
 // that forgets it would pass any behavioural test of the old one.
 func TestF32EveryDoorWithDrainLabelsPrintsTheNote(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	src, err := os.ReadFile("workspace_ansa.go")
 	if err != nil {
 		t.Fatal(err)

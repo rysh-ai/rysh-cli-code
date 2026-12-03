@@ -205,6 +205,7 @@ func (a *RemoteHostActor) Receive(ctx actor.Context) {
 			return
 		}
 		a.client, a.conn = m.client, m.conn
+		registerRemoteQuerier(a.host, m.client) // row TL: Boat pane timelines
 		a.backoff = a.backoffMin
 		a.sendQ = make(chan remote.Command, 1024)
 		a.connStop = make(chan struct{})
@@ -330,6 +331,7 @@ func (a *RemoteHostActor) dropConn() {
 		a.connStop = nil
 	}
 	if a.client != nil {
+		unregisterRemoteQuerier(a.host, a.client)
 		_ = a.client.Close()
 		a.client = nil
 	}
@@ -563,6 +565,9 @@ func (a *RemoteHostActor) handleScreen(f remote.Frame) {
 	if share == "" {
 		return
 	}
+	// Row TL: a Boat pane's agent shows its work on screen; a client watching
+	// its timeline is told to fetch (the remote reads the transcript).
+	timelineWatchTouch(mirrorPaneID(share, src))
 	pv := a.vts[src]
 	if pv == nil {
 		pv = &remotePaneVT{}

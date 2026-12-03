@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/company"
+	"github.com/rysh-ai/rysh-cli-code/internal/mcpserve"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -70,11 +71,7 @@ func (t *companyTools) snapshot(ctx context.Context) (*msg.CompanySnapshot, erro
 	return snap, nil
 }
 
-type companyToolSpec struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-}
+type companyToolSpec = mcpserve.ToolSpec
 
 var companyToolSpecs = []companyToolSpec{
 	{
@@ -483,6 +480,75 @@ type stdioMCPServer struct {
 	// callTimeout bounds one tools/call. A tool that waits (wait_for_pane_state)
 	// applies its own, shorter deadline inside this one.
 	callTimeout time.Duration
+	// versions are the protocol versions initialize may agree, the default
+	// first; a client asking for one of them gets it. Empty means only
+	// companyMCPProtocolVersion (the stdio servers).
+	versions []string
+}
+
+// protocolVersion is the version initialize answers for a client that asked
+// for want.
+func (srv stdioMCPServer) protocolVersion(want string) string {
+	if len(srv.versions) == 0 {
+		return companyMCPProtocolVersion
+	}
+	for _, v := range srv.versions {
+		if v == want {
+			return v
+		}
+	}
+	return srv.versions[0]
+}
+
+// answer runs one request (not a notification) and returns its response. The
+// stdio loop and the HTTP transport (mcp_http.go) both call it, so the
+// methods are written once.
+func (srv stdioMCPServer) answer(req companyRPCRequest) companyRPCResponse {
+	fail := func(code int, message string) companyRPCResponse {
+		return companyRPCResponse{ID: req.ID, Error: &companyRPCError{Code: code, Message: message}}
+	}
+	switch req.Method {
+	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return companyRPCResponse{ID: req.ID, Result: map[string]any{
+			"protocolVersion": srv.protocolVersion(p.ProtocolVersion),
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+			"serverInfo":      map[string]any{"name": srv.name, "version": companyMCPServerVersion},
+		}}
+	case "ping":
+		return companyRPCResponse{ID: req.ID, Result: map[string]any{}}
+	case "tools/list":
+		return companyRPCResponse{ID: req.ID, Result: map[string]any{"tools": srv.tools()}}
+	case "tools/call":
+		var p struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
+			return fail(-32602, "tools/call needs a tool name")
+		}
+		timeout := srv.callTimeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		text, isErr := srv.call(ctx, p.Name, p.Arguments)
+		cancel()
+		return companyRPCResponse{ID: req.ID, Result: map[string]any{
+			"content": []map[string]any{{"type": "text", "text": text}},
+			"isError": isErr,
+		}}
+	default:
+		return fail(-32601, "method not found: "+req.Method)
+	}
+}
+
+// isNotification: a message with no id (or a null one) gets no answer.
+func (req companyRPCRequest) isNotification() bool {
+	return len(req.ID) == 0 || bytes.Equal(bytes.TrimSpace(req.ID), []byte("null"))
 }
 
 // serveStdioMCP reads requests from in until EOF and answers on out.
@@ -509,10 +575,6 @@ func serveStdioMCP(in io.Reader, out io.Writer, srv stdioMCPServer) error {
 		}
 		write(companyRPCResponse{ID: id, Error: &companyRPCError{Code: code, Message: message}})
 	}
-	timeout := srv.callTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	var inflight sync.WaitGroup
 	defer inflight.Wait()
 
@@ -526,44 +588,19 @@ func serveStdioMCP(in io.Reader, out io.Writer, srv stdioMCPServer) error {
 			fail(nil, -32700, "parse error: "+err.Error())
 			continue
 		}
-		if len(req.ID) == 0 || bytes.Equal(bytes.TrimSpace(req.ID), []byte("null")) {
+		if req.isNotification() {
 			continue // notification: initialized, cancelled, …
 		}
-		switch req.Method {
-		case "initialize":
-			write(companyRPCResponse{ID: req.ID, Result: map[string]any{
-				"protocolVersion": companyMCPProtocolVersion,
-				"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-				"serverInfo":      map[string]any{"name": srv.name, "version": companyMCPServerVersion},
-			}})
-		case "ping":
-			write(companyRPCResponse{ID: req.ID, Result: map[string]any{}})
-		case "tools/list":
-			write(companyRPCResponse{ID: req.ID, Result: map[string]any{"tools": srv.tools()}})
-		case "tools/call":
-			var p struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}
-			if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
-				fail(req.ID, -32602, "tools/call needs a tool name")
-				continue
-			}
-			id := append(json.RawMessage(nil), req.ID...)
-			inflight.Add(1)
-			go func() {
-				defer inflight.Done()
-				ctx, cancel := context.WithTimeout(context.Background(), timeout)
-				text, isErr := srv.call(ctx, p.Name, p.Arguments)
-				cancel()
-				write(companyRPCResponse{ID: id, Result: map[string]any{
-					"content": []map[string]any{{"type": "text", "text": text}},
-					"isError": isErr,
-				}})
-			}()
-		default:
-			fail(req.ID, -32601, "method not found: "+req.Method)
+		if req.Method != "tools/call" {
+			write(srv.answer(req))
+			continue
 		}
+		req.ID = append(json.RawMessage(nil), req.ID...)
+		inflight.Add(1)
+		go func() {
+			defer inflight.Done()
+			write(srv.answer(req))
+		}()
 	}
 	return sc.Err()
 }

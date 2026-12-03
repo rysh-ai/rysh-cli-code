@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package familytest is an in-process fake of rysh-server's /api/family
+// Package familytest is an in-process fake of rysh-server's /api/mates
 // routes and family socket (rysh-family docs/API.md), for tests only. It is
 // imported by the familyclient and cmd/rysh tests and by nothing else.
 package familytest
@@ -217,7 +217,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !strings.HasPrefix(p, "/api/family/") {
+	// The cli calls /api/mates (hm-order-010 M2, on prod 11-26 16:23Z); the
+	// fake serves only that prefix, so a client left on /api/family fails here.
+	if !strings.HasPrefix(p, "/api/mates/") {
 		http.NotFound(w, r)
 		return
 	}
@@ -225,7 +227,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, 401, "unauthorized")
 		return
 	}
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(p, "/api/family/"), "/"), "/")
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(p, "/api/mates/"), "/"), "/")
 	// families | families/:fid | families/:fid/tasks | families/:fid/ws |
 	// families/:fid/avatars/:aid/messages
 	if parts[0] != "families" {

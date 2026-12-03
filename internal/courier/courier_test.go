@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/board"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func sockSet(paths ...string) func(string) bool {
@@ -229,7 +231,11 @@ func TestCourierDoesNotRetryAPermanentRefusal(t *testing.T) {
 }
 
 func TestSendClaudeInboxWritesTheWireFormat(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "crt") // unix socket paths are short on macOS
+	base := "/tmp" // unix socket paths are short on macOS
+	if runtime.GOOS == "windows" {
+		base = "" // no /tmp on Windows (WIN-P P4); its temp dir is short enough
+	}
+	dir, err := os.MkdirTemp(base, "crt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,6 +291,7 @@ func TestSendClaudeInboxWritesTheWireFormat(t *testing.T) {
 }
 
 func TestSendCodexQueue(t *testing.T) {
+	wintest.NeedScriptExec(t)
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
 	ok := filepath.Join(dir, "codex-ok")

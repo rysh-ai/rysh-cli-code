@@ -41,7 +41,8 @@ var ptylessCommands = map[string]bool{
 	// `rysh board` with the session-start guidance, even for a session running
 	// in WSL. Caught the first time anything ever executed the Windows binary.
 	"board":     true,
-	"heymates":  true, // an HTTP/WebSocket client of rysh-server; no pane, no PTY
+	"mates":     true, // an HTTP/WebSocket client of rysh-server; no pane, no PTY
+	"heymates":  true, // mates' older name, an alias
 	"family":    true, // heymates' old name, an alias for one release
 	"eval":      true,
 	"forge":     true,

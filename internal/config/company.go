@@ -99,7 +99,7 @@ type CompanyBinding struct {
 // that would otherwise fail later and quietly: a workspace name where the id
 // belongs (a session that connects and sees nothing), a key with the wrong
 // shape, a company with no id.
-func ReadCompanyBinding(path string) (*CompanyBinding, error) {
+func ReadCompanyBinding(path string, allowRef bool) (*CompanyBinding, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -125,6 +125,13 @@ func ReadCompanyBinding(path string) (*CompanyBinding, error) {
 	// Only ${RYSH_UPSTREAM_API_KEY} may stand for it (ledger 167 X1);
 	// unresolved, it is refused below like a missing key.
 	if strings.Contains(b.APIKey, "${") {
+		// HF2-a (ledger 368): only the session's OWN trusted config may name
+		// the key. A downloaded file carries a plain key; a reference in one
+		// would resolve to the user's own key (the env fallback) and bind the
+		// FILE's server with it.
+		if !allowRef {
+			return nil, fmt.Errorf("%s: upstream.api_key names a key reference; a downloaded config carries its own key - download it again from the company page", path)
+		}
 		key, kerr := ResolveUpstreamKey(RyshDirForConfigFile(path), b.APIKey)
 		if kerr != nil {
 			return nil, fmt.Errorf("%s: %w", path, kerr)

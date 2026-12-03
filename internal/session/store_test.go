@@ -228,3 +228,18 @@ func TestDegradationSummary(t *testing.T) {
 		t.Errorf("DegradationSummary with no notes = %q, want \"\"", got)
 	}
 }
+
+// G10: a session name's record file stays inside sessions/ on every OS. On
+// Windows "/" is a separator too, so "../x" escaped the directory there.
+func TestFileStemKeepsTheRecordInsideSessions(t *testing.T) {
+	for _, name := range []string{"../x", `..\x`, "a/b", `a\b`, "..", "plain"} {
+		stem := FileStem(name)
+		if strings.ContainsRune(stem, filepath.Separator) || strings.ContainsRune(stem, '/') {
+			t.Errorf("FileStem(%q) = %q still holds a separator", name, stem)
+		}
+		dir := t.TempDir()
+		if p := filepath.Join(dir, stem+".json"); filepath.Dir(p) != dir {
+			t.Errorf("%q: record %q is outside %q", name, p, dir)
+		}
+	}
+}

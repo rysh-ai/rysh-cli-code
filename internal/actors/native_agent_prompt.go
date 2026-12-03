@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 )
 
 // native_agent_prompt.go — design 029, amendment C. A ONE-SHOT first prompt for
@@ -272,10 +274,16 @@ const nativeAgentPromptVar = "__rysh_prompt"
 // outcome this feature must never produce. Reading into a variable first and
 // chaining with `&&` means a read that fails starts nothing and leaves cat's
 // error on the pane's screen. The variable is unset once the agent exits.
+//
+// cmd is GROUPED in `{ …; }`: the scrubbed line ends in `|| test -x BIN ||
+// env -u … claude "$v"`, and `&&`/`||` chain left to right, so ungrouped a
+// failed read fell through to that static fallback and started claude with
+// an empty prompt on a host without rysh. The line is for sh, bash and zsh
+// (the `v=…` assignment already is); fish never runs it.
 func nativeAgentWithPrompt(cmd, path string) string {
-	q := shellQuote(path)
+	q := shellQuote(agentenv.ShellSlashes(path)) // the pane shell reads it: '/' on Windows too (WIN-P, posixShellPath)
 	v := nativeAgentPromptVar
 	// cmd already carries the "$v" argument (nativeAgentCommand puts it inside
 	// the agent command, so both branches of the scrubbed line get it).
-	return v + `="$(cat -- ` + q + `)" && rm -f -- ` + q + ` && ` + cmd + `; unset ` + v
+	return v + `="$(cat -- ` + q + `)" && rm -f -- ` + q + ` && { ` + cmd + `; }; unset ` + v
 }

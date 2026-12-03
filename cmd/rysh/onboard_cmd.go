@@ -940,7 +940,7 @@ func launchOnboardSession(cfg config.Config, logger *slog.Logger, store *session
 			return err
 		}
 		defer h.cleanup()
-		if _, err := waitForSession(store, out.SessionName, 10*time.Second, h); err != nil {
+		if _, err := waitForSession(store, out.SessionName, daemonStartTimeout(), h); err != nil {
 			return daemonStartError(out.SessionName, err)
 		}
 	}

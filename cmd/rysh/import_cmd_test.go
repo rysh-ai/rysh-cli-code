@@ -12,12 +12,14 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/importer"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // importTestEnv runs `rysh import` against a temp project with a fake tmux
 // and a synthetic home. No test here runs the real tmux binary or reads the
 // real home directory.
 func importTestEnv(t *testing.T) (root string, run func(args ...string) (string, error), tmuxCalls *int) {
+	wintest.NeedSourceTree(t) // reads the importer testdata of the repository
 	t.Helper()
 	root = t.TempDir()
 	live, err := os.ReadFile(filepath.Join("..", "..", "internal", "importer", "testdata", "tmux-list-panes.txt"))
@@ -57,6 +59,7 @@ func listFiles(t *testing.T, root string) []string {
 }
 
 func TestImportTmuxPreviewWritesNothing(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	root, run, calls := importTestEnv(t)
 	out, err := run("tmux")
 	if err != nil {
@@ -76,6 +79,7 @@ func TestImportTmuxPreviewWritesNothing(t *testing.T) {
 }
 
 func TestImportJSON(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	_, run, _ := importTestEnv(t)
 	out, err := run("tmux", "--json", "--session", "api")
 	if err != nil {
@@ -124,6 +128,7 @@ func TestImportApplyAndUndo(t *testing.T) {
 }
 
 func TestImportUsageErrors(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	_, run, calls := importTestEnv(t)
 	for _, args := range [][]string{{}, {"nosuch"}, {"zellij"}, {"tmux", "a", "b"}, {"tmux", "--bogus"}} {
 		if _, err := run(args...); err == nil {
@@ -136,6 +141,7 @@ func TestImportUsageErrors(t *testing.T) {
 }
 
 func TestImportTmuxFileDoesNotRunTmux(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	root, run, calls := importTestEnv(t)
 	src, err := os.ReadFile(filepath.Join("..", "..", "internal", "importer", "testdata", "tmuxp-shop.yaml"))
 	if err != nil {
@@ -158,6 +164,7 @@ func TestImportTmuxFileDoesNotRunTmux(t *testing.T) {
 }
 
 func TestImportMCPApplyAndUndo(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	root, run, _ := importTestEnv(t)
 	src, err := os.ReadFile(filepath.Join("..", "..", "internal", "importer", "testdata", "mcp-project.json"))
 	if err != nil {
@@ -203,6 +210,7 @@ func TestImportMCPApplyAndUndo(t *testing.T) {
 }
 
 func TestImportWarpAndITerm2(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	root, run, calls := importTestEnv(t)
 	td := filepath.Join("..", "..", "internal", "importer", "testdata")
 	for _, c := range []struct {
@@ -296,4 +304,309 @@ func shown[T string | []byte](text T) string {
 		return "(output withheld: it contains a fixture secret value)"
 	}
 	return string(text)
+}
+
+// conductorTestEnv is a project dir (where the import writes) plus a repo
+// with one legacy Conductor workspace, read through a fake git.
+func conductorTestEnv(t *testing.T) (root, repo string, run func(args ...string) (string, error), gitCalls *[]string) {
+	t.Helper()
+	return conductorTestEnvHome(t, "/fixture-home")
+}
+
+// conductorTestEnvHome is conductorTestEnv with home as the home directory.
+func conductorTestEnvHome(t *testing.T, home string) (root, repo string, run func(args ...string) (string, error), gitCalls *[]string) {
+	t.Helper()
+	root, repo = t.TempDir(), filepath.Join(t.TempDir(), "shop")
+	ws := filepath.Join(repo, ".conductor", "lima")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "conductor.json"), []byte(`{"scripts":{"setup":"npm ci","run":"npm start"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	porcelain := "worktree " + repo + "\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n" +
+		"worktree " + ws + "\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/lima\n\n"
+	var calls []string
+	deps := importDeps{
+		home: home,
+		git: func(dir string, args []string) (string, error) {
+			calls = append(calls, strings.Join(args, " "))
+			switch strings.Join(args, " ") {
+			case "rev-parse --path-format=absolute --git-common-dir":
+				// Like git: the repository and anything below it (its
+				// workspaces under .conductor/ included).
+				if dir != repo && !strings.HasPrefix(dir, repo+string(filepath.Separator)) {
+					return "", errors.New("not a git repository")
+				}
+				return filepath.Join(repo, ".git") + "\n", nil
+			case "worktree list --porcelain":
+				if dir != repo {
+					return "", errors.New("worktree list must run in the main checkout, ran in " + dir)
+				}
+				return porcelain, nil
+			}
+			return "", errors.New("unexpected git args")
+		},
+	}
+	run = func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runImport(append([]string{"--dir", root}, args...), &out, deps)
+		return out.String(), err
+	}
+	return root, repo, run, &calls
+}
+
+func TestImportConductor(t *testing.T) {
+	root, repo, run, calls := conductorTestEnv(t)
+	// Run from inside a workspace: the import finds the main checkout itself.
+	out, err := run("conductor", filepath.Join(repo, ".conductor", "lima"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"rysh import conductor", `tab 1 "conductor shop"`, `pane 1 "lima"  cwd`, "npm start", `setup script "npm ci" was not run`, ".rysh/imports/conductor-shop.rysh"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview lacks %q:\n%s", want, out)
+		}
+	}
+	if files := listFiles(t, root); len(files) != 0 {
+		t.Errorf("preview wrote %q", files)
+	}
+	for _, c := range *calls {
+		if !strings.HasPrefix(c, "rev-parse ") && c != "worktree list --porcelain" {
+			t.Errorf("the import ran git %q; it may only read", c)
+		}
+	}
+	if _, err := run("conductor", repo, "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile(filepath.Join(root, ".rysh", "imports", "conductor-shop.rysh"))
+	if err != nil || !strings.Contains(string(script), "npm start") {
+		t.Errorf("applied script: %v\n%s", err, script)
+	}
+}
+
+func TestImportConductorFlags(t *testing.T) {
+	_, repo, run, _ := conductorTestEnv(t)
+	if _, err := run("tmux", "--workspaces", "/x"); err == nil || !strings.Contains(err.Error(), "conductor and t3code only") {
+		t.Errorf("--workspaces on tmux: %v", err)
+	}
+	if _, err := run("conductor", repo, "--workspaces", filepath.Join(repo, "elsewhere")); err == nil || !strings.Contains(err.Error(), "no Conductor workspaces") {
+		t.Errorf("--workspaces with nothing there: %v", err)
+	}
+	if _, err := run("conductor", t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Errorf("a non-repo dir: %v", err)
+	}
+}
+
+// Conductor reads ~/.conductor/settings.toml and an organization's
+// ~/.conductor/settings.managed.toml as well as the repository's files, and
+// gives scripts CONDUCTOR_DEFAULT_BRANCH, origin's HEAD. All three are read
+// from disk; git is not asked for any of them.
+func TestImportConductorReadsUserAndManagedSettingsAndDefaultBranch(t *testing.T) {
+	home := t.TempDir()
+	_, repo, run, calls := conductorTestEnvHome(t, home)
+	for rel, body := range map[string]string{
+		filepath.Join(home, ".conductor", "settings.toml"):               "[scripts]\nsetup = \"make deps\"\n",
+		filepath.Join(home, ".conductor", "settings.managed.toml"):       "[scripts]\nrun_mode = \"nonconcurrent\"\n",
+		filepath.Join(repo, ".git", "refs", "remotes", "origin", "HEAD"): "ref: refs/remotes/origin/trunk\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rel, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := run("conductor", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"$HOME/.conductor/settings.toml", "$HOME/.conductor/settings.managed.toml",
+		"nonconcurrent", "CONDUCTOR_DEFAULT_BRANCH='trunk'",
+		// conductor.json's setup wins over the user's: the user layer only
+		// fills what the repository leaves out.
+		`setup script "npm ci"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview lacks %q:\n%s", want, out)
+		}
+	}
+	if len(*calls) != 2 {
+		t.Errorf("git calls = %q, want the same two read-only ones", *calls)
+	}
+}
+
+// S1 CI: --dry-run is an explicit preview — the same output, nothing written —
+// and refusing it together with --apply.
+func TestImportDryRun(t *testing.T) {
+	root, repo, run, _ := conductorTestEnv(t)
+	preview, err := run("conductor", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dry, err := run("conductor", repo, "--dry-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry != preview {
+		t.Errorf("--dry-run output differs from the preview:\n--- dry ---\n%s\n--- preview ---\n%s", dry, preview)
+	}
+	if files := listFiles(t, root); len(files) != 0 {
+		t.Errorf("--dry-run wrote %q", files)
+	}
+	if _, err := run("conductor", repo, "--dry-run", "--apply"); err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Errorf("--dry-run with --apply: %v", err)
+	}
+	if _, err := run("conductor", repo, "--dry-run", "--json"); err != nil {
+		t.Errorf("--dry-run --json: %v", err)
+	}
+}
+
+// From a subdirectory of the main checkout, the import finds the repository.
+func TestImportConductorFromASubdirectory(t *testing.T) {
+	_, repo, run, _ := conductorTestEnv(t)
+	sub := filepath.Join(repo, "web", "src")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("conductor", sub)
+	if err != nil || !strings.Contains(out, `tab 1 "conductor shop"`) {
+		t.Errorf("from a subdirectory: %v\n%s", err, out)
+	}
+}
+
+// T3-11: `rysh import t3code [repo-dir]` reads the repo-root t3.json through the same fake git as conductor.
+func t3codeTestEnv(t *testing.T, root string) (repo, wts string, run func(args ...string) (string, error)) {
+	t.Helper()
+	repo, wts = filepath.Join(t.TempDir(), "shop"), filepath.Join(t.TempDir(), "t3wt")
+	ws := filepath.Join(wts, "alpha")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t3 := `{"defaultThreadEnvMode":"worktree","scripts":[{"name":"Setup","command":"npm ci","runOnWorktreeCreate":true},{"name":"Dev","command":"npm start"}]}`
+	if err := os.WriteFile(filepath.Join(repo, "t3.json"), []byte(t3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if root == "" {
+		root = repo
+	}
+	porcelain := "worktree " + repo + "\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\n" +
+		"worktree " + ws + "\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/t3/alpha\n\n"
+	deps := importDeps{
+		home: "/fixture-home",
+		git: func(dir string, args []string) (string, error) {
+			switch strings.Join(args, " ") {
+			case "rev-parse --path-format=absolute --git-common-dir":
+				if dir != repo && !strings.HasPrefix(dir, repo+string(filepath.Separator)) {
+					return "", errors.New("not a git repository")
+				}
+				return filepath.Join(repo, ".git") + "\n", nil
+			case "worktree list --porcelain":
+				return porcelain, nil
+			}
+			return "", errors.New("unexpected git args " + strings.Join(args, " "))
+		},
+	}
+	run = func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runImport(append([]string{"--dir", root}, args...), &out, deps)
+		return out.String(), err
+	}
+	return repo, wts, run
+}
+
+func TestImportT3CodePreviewApplyUndo(t *testing.T) {
+	repo, wts, run := t3codeTestEnv(t, "")
+	out, err := run("t3code", repo, "--workspaces", wts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"rysh import t3code", `tab 1 "t3code shop"`, `"alpha (t3/alpha)"`, "npm start", ".rysh/t3code-setup.sh", ".rysh/workspace.yaml", ".rysh/imports/t3code-shop.rysh"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview lacks %q:\n%s", want, out)
+		}
+	}
+	if files := listFiles(t, repo); strings.Join(files, ",") != "t3.json" {
+		t.Errorf("preview wrote %q", files)
+	}
+	if _, err := run("t3code", repo, "--workspaces", wts, "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(repo, ".rysh", "t3code-setup.sh"))
+	if err != nil || wintest.PermDiffers(t, fi.Mode(), 0o755) {
+		t.Fatalf("setup script: %v %v", fi, err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(repo, ".rysh", "workspace.yaml")); !strings.Contains(string(data), "setup: .rysh/t3code-setup.sh") {
+		t.Errorf("workspace.yaml = %q", data)
+	}
+	if data, _ := os.ReadFile(filepath.Join(repo, ".rysh", "imports", "t3code-shop.rysh")); !strings.Contains(string(data), "npm start") {
+		t.Errorf("layout script = %q", data)
+	}
+	if _, err := run("--undo"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"t3code-setup.sh", "workspace.yaml", filepath.Join("imports", "t3code-shop.rysh")} {
+		if _, err := os.Stat(filepath.Join(repo, ".rysh", rel)); !os.IsNotExist(err) {
+			t.Errorf("undo left .rysh/%s: %v", rel, err)
+		}
+	}
+}
+
+func TestImportT3CodeOutsideTheRepoWritesNoSetup(t *testing.T) {
+	root := t.TempDir()
+	repo, wts, run := t3codeTestEnv(t, root)
+	out, err := run("t3code", repo, "--workspaces", wts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "t3code-setup.sh") && !strings.Contains(out, "inside the repository") {
+		t.Errorf("outside the repo the setup must not be written:\n%s", out)
+	}
+	if _, err := run("t3code", repo, "--workspaces", wts, "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".rysh", "workspace.yaml")); !os.IsNotExist(err) {
+		t.Errorf("workspace.yaml written in a dir that is not the repository: %v", err)
+	}
+}
+
+func TestImportT3CodeErrorsAndFlags(t *testing.T) {
+	repo, _, run := t3codeTestEnv(t, "")
+	if err := os.Remove(filepath.Join(repo, "t3.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("t3code", repo); err == nil || !strings.Contains(err.Error(), "no t3.json") {
+		t.Errorf("no t3.json: %v", err)
+	}
+	if _, err := run("tmux", "--workspaces", "/x"); err == nil || !strings.Contains(err.Error(), "t3code") {
+		t.Errorf("--workspaces on tmux must name the sources that take it: %v", err)
+	}
+	if _, err := run("t3code", t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Errorf("a non-repo dir: %v", err)
+	}
+}
+
+// TS-1: under the `ry` build the preview's own words say ry, but a command is shown exactly as t3.json has it.
+func TestImportT3CodePreviewShowsCommandsUnrewritten(t *testing.T) {
+	orig := os.Args[0]
+	os.Args[0] = "/usr/local/bin/ry"
+	t.Cleanup(func() { os.Args[0] = orig })
+	repo, wts, run := t3codeTestEnv(t, "")
+	t3 := `{"scripts":[{"name":"Setup","command":"rysh script .rysh/boot.rysh","runOnWorktreeCreate":true},{"name":"Dev","command":"rysh serve"}]}`
+	if err := os.WriteFile(filepath.Join(repo, "t3.json"), []byte(t3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("t3code", repo, "--workspaces", wts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ry import t3code", `"Setup": "rysh script .rysh/boot.rysh"`, "start: rysh serve"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview lacks %q:\n%s", want, out)
+		}
+	}
 }

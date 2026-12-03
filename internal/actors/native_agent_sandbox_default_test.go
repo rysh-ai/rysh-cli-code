@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // gap01 E4: sandbox by default, and sandbox required.
@@ -65,11 +65,13 @@ func TestResolveNativeAgentSandbox(t *testing.T) {
 // The restore sweep honours required: an unsandboxed agent pane comes back in
 // the default profile, or does not come back at all.
 func TestResumeHonoursRequiredSandbox(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
-	meta := map[string]string{metaAgentNative: "1", metaAgentKind: "claude", metaAgentCwd: "/work/p"}
-	panes := []ansaPane{agentPane("p1", meta)}
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
+	// A sandboxed line needs an absolute workspace and rysh dir; /work/p is
+	// not absolute on Windows (no drive), so they are made absolute per host.
+	meta := map[string]string{metaAgentNative: "1", metaAgentKind: "claude", metaAgentCwd: wintest.AbsPath("/work/p")}
+	panes := []ansaPane{agentPane("66666666-6666-4666-8666-666666666666", meta)}
 
-	d, _, _ := nativeResumePlanWith(panes, idleProbe, sessionAlwaysExists, nil, nativeSandboxPolicy{RyshDir: "/work/p/.rysh", Settings: sandbox.Settings{Default: "dflt", Required: true}})
+	d, _, _ := nativeResumePlanWith(panes, idleProbe, sessionAlwaysExists, nil, nativeSandboxPolicy{RyshDir: wintest.AbsPath("/work/p/.rysh"), Settings: sandbox.Settings{Default: "dflt", Required: true}})
 	if len(d) != 1 || !strings.Contains(d[0].Command, "--sandbox 'dflt'") || strings.Contains(d[0].Command, "env -u") {
 		t.Fatalf("required+default: %+v", d)
 	}
@@ -98,12 +100,15 @@ func TestResumeHonoursRequiredSandbox(t *testing.T) {
 
 // gap01 E3: ##codex --sandbox.
 func TestCodexSandboxedCommand(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
 	line := nativeAgentCommand(nativeAgentSpec{
-		Kind: nativeAgentCodex, SessionID: "c1", Resume: true,
-		Sandbox: "box", SandboxRyshDir: "/w/.rysh", Workspace: "/w",
+		Kind: nativeAgentCodex, SessionID: goodSID, Resume: true,
+		Sandbox: "box", SandboxRyshDir: wintest.AbsPath("/w/.rysh"), Workspace: wintest.AbsPath("/w"),
 	})
-	if !strings.Contains(line, "exec-clean --agent codex --sandbox 'box' --rysh-dir '/w/.rysh' --workspace '/w' -- codex") {
+	// Absolute on every host; the line writes them with '/' (C:/w on Windows).
+	want := "exec-clean --agent codex --sandbox 'box' --rysh-dir '" + posixShellPath(wintest.AbsPath("/w/.rysh")) +
+		"' --workspace '" + posixShellPath(wintest.AbsPath("/w")) + "' -- codex"
+	if !strings.Contains(line, want) {
 		t.Fatalf("line:\n%s", line)
 	}
 	if strings.Contains(line, "env -u") || strings.HasPrefix(line, "printf") {

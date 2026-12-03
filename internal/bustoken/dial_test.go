@@ -61,7 +61,10 @@ func TestDialPresentsTheToken(t *testing.T) {
 func TestNoTokenlessSessionDials(t *testing.T) {
 	root := filepath.Join("..", "..")
 	call := regexp.MustCompile(`nats\.Connect\(`)
-	allowed := []string{"bustoken.", "tokOpt", "InProcessServer", "wsURL", "WebSocketURL", "cfg.URL"}
+	// embeddedConnectOptions( is the daemon's in-process dial (internal/bus);
+	// TestEmbeddedConnectOptionsCarryTheTokenAndServer (internal/bus) checks it
+	// carries the token.
+	allowed := []string{"bustoken.", "tokOpt", "InProcessServer", "embeddedConnectOptions(", "wsURL", "WebSocketURL", "cfg.URL"}
 	var bad []string
 	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {

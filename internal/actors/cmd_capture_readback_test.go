@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 )
@@ -294,7 +295,8 @@ func TestSkipNoteExplainsTheImpliedFilter(t *testing.T) {
 // reader depends on, now that writer and reader live in one file.
 func TestCaptureCommandStillWritesTheSentinel(t *testing.T) {
 	got := captureCommand("/ws", "pane-1", "git status")
-	if !strings.Contains(got, capturePath("/ws", "pane-1")) {
+	// The shell reads the path, so it is written with '/' (WIN-P); unchanged on unix.
+	if !strings.Contains(got, agentenv.ShellSlashes(capturePath("/ws", "pane-1"))) {
 		t.Errorf("capture path missing from %q", got)
 	}
 	// Round-trip: what the writer emits is what the reader understands.

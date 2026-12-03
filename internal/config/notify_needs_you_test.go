@@ -16,6 +16,9 @@ func loadNotify(t *testing.T, body string) Config {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := TrustWorkspace(ryshDirForConfig(path), path); err != nil { // the user's own file (WT-3)
+		t.Fatal(err)
+	}
 	return LoadFrom(path)
 }
 

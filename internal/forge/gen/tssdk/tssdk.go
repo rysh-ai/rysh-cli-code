@@ -93,7 +93,14 @@ func tsClient(api *ir.API) string {
 	b.WriteString("  username?: string;\n")
 	b.WriteString("  password?: string;\n")
 	b.WriteString("  fetch?: typeof fetch;\n")
+	b.WriteString("  /** Retries of a 503 that carries Retry-After (seconds); default 3, 0 turns them off. */\n")
+	b.WriteString("  maxRetries?: number;\n")
+	b.WriteString("  /** Cap on one wait before a retry, in seconds; default 60 (each wait is at least 1). */\n")
+	b.WriteString("  maxRetryDelay?: number;\n")
+	b.WriteString("  /** Waits that many milliseconds; default setTimeout. */\n")
+	b.WriteString("  sleep?: (ms: number) => Promise<void>;\n")
 	b.WriteString("}\n\n")
+	b.WriteString(tsServiceUnavailable)
 
 	fmt.Fprintf(&b, "const DEFAULT_BASE_URL = %s;\n\n", jsonString(api.BaseURL()))
 
@@ -126,7 +133,10 @@ func tsClient(api *ir.API) string {
 	b.WriteString("  private apiKey?: string;\n")
 	b.WriteString("  private username?: string;\n")
 	b.WriteString("  private password?: string;\n")
-	b.WriteString("  private fetchImpl: typeof fetch;\n\n")
+	b.WriteString("  private fetchImpl: typeof fetch;\n")
+	b.WriteString("  private maxRetries: number;\n")
+	b.WriteString("  private maxRetryDelay: number;\n")
+	b.WriteString("  private sleepImpl: (ms: number) => Promise<void>;\n\n")
 
 	b.WriteString("  constructor(opts: ClientOptions = {}) {\n")
 	b.WriteString("    this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\\/+$/, \"\");\n")
@@ -134,9 +144,13 @@ func tsClient(api *ir.API) string {
 	b.WriteString("    this.username = opts.username;\n")
 	b.WriteString("    this.password = opts.password;\n")
 	b.WriteString("    this.fetchImpl = opts.fetch ?? fetch;\n")
+	b.WriteString("    this.maxRetries = opts.maxRetries ?? 3;\n")
+	b.WriteString("    this.maxRetryDelay = opts.maxRetryDelay ?? 60;\n")
+	b.WriteString("    this.sleepImpl = opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));\n")
 	b.WriteString("  }\n\n")
 
 	writeTSAuth(&b, api)
+	b.WriteString(tsSendHelper)
 	writeTSRequest(&b)
 	if len(streams) > 0 {
 		b.WriteString(tsStreamHelper)
@@ -230,10 +244,10 @@ func writeTSRequest(b *strings.Builder) {
 	b.WriteString("      headers[\"Content-Type\"] = \"application/json\";\n")
 	b.WriteString("      init.body = JSON.stringify(body);\n")
 	b.WriteString("    }\n")
-	b.WriteString("    const resp = await this.fetchImpl(url, init);\n")
+	b.WriteString("    const resp = await this.send(url, init);\n")
 	b.WriteString("    const text = await resp.text();\n")
 	b.WriteString("    if (!resp.ok) {\n")
-	b.WriteString("      throw new Error(`${method} ${path} -> HTTP ${resp.status}: ${text}`);\n")
+	b.WriteString("      throw httpError(method, path, resp, text);\n")
 	b.WriteString("    }\n")
 	b.WriteString("    return text ? JSON.parse(text) : null;\n")
 	b.WriteString("  }\n\n")
@@ -408,14 +422,63 @@ const tsBinaryHelper = `  private async requestBinary(
       headers["Content-Type"] = "application/octet-stream";
       init.body = typeof body === "string" ? new TextEncoder().encode(body) : body;
     }
-    const resp = await this.fetchImpl(url, init);
+    const resp = await this.send(url, init);
     if (!resp.ok) {
       const text = await resp.text();
-      throw new Error(` + "`${method} ${path} -> HTTP ${resp.status}: ${text}`" + `);
+      throw httpError(method, path, resp, text);
     }
     if (binaryResponse) return new Uint8Array(await resp.arrayBuffer());
     const text = await resp.text();
     return text ? JSON.parse(text) : null;
+  }
+
+`
+
+// tsServiceUnavailable is the 503 error and the module-scope helpers behind
+// send and every failed call (always emitted).
+const tsServiceUnavailable = `/** HTTP 503: the service has no room right now. The client already waited as the
+ * server's Retry-After asked and retried up to maxRetries times. retryAfter is that
+ * Retry-After in seconds (undefined when the server sent none); body is the raw answer. */
+export class ServiceUnavailableError extends Error {
+  readonly status = 503;
+  readonly retryAfter: number | undefined;
+  readonly body: string;
+  constructor(message: string, retryAfter: number | undefined, body: string) {
+    super(message);
+    this.name = "ServiceUnavailableError";
+    this.retryAfter = retryAfter;
+    this.body = body;
+  }
+}
+
+function retryAfterSeconds(resp: Response): number | undefined {
+  const v = (resp.headers.get("Retry-After") ?? "").trim();
+  return /^[0-9]+$/.test(v) ? Number(v) : undefined;
+}
+
+function httpError(method: string, path: string, resp: Response, text: string): Error {
+  if (resp.status !== 503) return new Error(` + "`${method} ${path} -> HTTP ${resp.status}: ${text}`" + `);
+  let msg = text;
+  try {
+    const v = JSON.parse(text);
+    if (v && typeof v.error === "string") msg = v.error;
+  } catch {
+    // not JSON: keep the text
+  }
+  return new ServiceUnavailableError(` + "`${method} ${path} -> HTTP 503: ${msg}`" + `, retryAfterSeconds(resp), text);
+}
+
+`
+
+// tsSendHelper fetches, waiting out a 503 with Retry-After (always emitted).
+const tsSendHelper = `  private async send(url: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      const resp = await this.fetchImpl(url, init);
+      const wait = resp.status === 503 ? retryAfterSeconds(resp) : undefined;
+      if (wait === undefined || attempt >= this.maxRetries) return resp;
+      await resp.text().catch(() => "");
+      await this.sleepImpl(Math.min(Math.max(wait, 1), this.maxRetryDelay) * 1000);
+    }
   }
 
 `
@@ -444,10 +507,10 @@ const tsStreamHelper = `  private async *stream(
     const qs = query.toString();
     const url = this.baseUrl + path + (qs ? ` + "`?${qs}`" + ` : "");
     headers["Accept"] = "text/event-stream";
-    const resp = await this.fetchImpl(url, { method, headers, signal });
+    const resp = await this.send(url, { method, headers, signal });
     if (!resp.ok || !resp.body) {
       const text = await resp.text();
-      throw new Error(` + "`${method} ${path} -> HTTP ${resp.status}: ${text}`" + `);
+      throw httpError(method, path, resp, text);
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();

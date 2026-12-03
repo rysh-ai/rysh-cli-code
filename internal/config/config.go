@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"strconv"
 	"strings"
@@ -113,6 +114,20 @@ type NATSConfig struct {
 	OwnPort bool `yaml:"-"`
 }
 
+// AgentLimits bounds agent panes (SC-E3). Zero means no limit.
+type AgentLimits struct {
+	// MaxAgentPanes caps the open agent panes rysh started (##claude, ##codex …).
+	MaxAgentPanes int
+	// MaxChildren caps the open agent panes one pane started (agent.parent).
+	MaxChildren int
+}
+
+// ryshAgents is the `agents:` section (SC-E3).
+type ryshAgents struct {
+	MaxAgentPanes int `yaml:"max_agent_panes"`
+	MaxChildren   int `yaml:"max_children"`
+}
+
 // UpstreamConfig holds settings for the remote upstream server connection.
 type UpstreamConfig struct {
 	Enabled bool `yaml:"enabled"`
@@ -146,6 +161,8 @@ type UpstreamConfig struct {
 	DefaultShareMode       string   `yaml:"default_share_mode"`
 	AllowedCommands        []string `yaml:"allowed_commands"`
 	CommandApproval        bool     `yaml:"command_approval"`
+	TeamApprovals          bool     `yaml:"team_approvals"` // T1b: send approvals upstream from panes not shared in control mode (trusted Team workspaces only)
+	AgentAPI               string   `yaml:"agent_api"`      // SC-C3 (ledger 439 C3-3): "read" or "steer" lets the hosted agent API reach this daemon; "" (default) is off; read never implies steer
 	CommandBlocklist       []string `yaml:"command_blocklist"`
 	MaxSubscribersPerShare int      `yaml:"max_subscribers_per_share"`
 	// ForgedAPIAllow / ForgedAPIBlock are glob lists governing which forge-origin
@@ -225,8 +242,15 @@ type ProfileConfig struct {
 // VoiceControlConfig holds the speech-to-text provider settings for voice
 // prompting (the [voice_control] section).
 type VoiceControlConfig struct {
-	TTSProviderName string `yaml:"tts_provider_name"` // "deepgram" (default) | "whisper" (alias: "openai")
-	APIKey          string `yaml:"api_key"`           // API key for the selected provider
+	TTSProviderName string `yaml:"tts_provider_name"` // "local" (default, whisper.cpp) | "deepgram" | "whisper" (alias: "openai")
+	APIKey          string `yaml:"api_key"`           // literal key (works; prefer APIKeyEnv)
+	// VO (ledger 443): the key by environment variable NAME, the local
+	// whisper.cpp binary and model, and the owner's opt-in to send audio to a
+	// cloud provider. Reset for an untrusted workspace config (VO-1).
+	APIKeyEnv  string `yaml:"api_key_env"`
+	LocalBin   string `yaml:"local_bin"`
+	LocalModel string `yaml:"local_model"`
+	CloudAudio bool   `yaml:"cloud_audio"`
 }
 
 // VoiceConfig holds the recording / TUI behaviour for voice prompting (the
@@ -319,6 +343,17 @@ func (wc WorkspaceConfig) ResolveUpstream(session UpstreamConfig) UpstreamConfig
 
 // Config is the main configuration for Rysh.
 type Config struct {
+	// WorkspaceUntrusted: the project's config files (rysh.config.yaml and the
+	// .rysh config files) are not trusted on this machine as they are now
+	// (WT-3, security-lead ledger 326). Keys that run a command or send a
+	// credential then keep their defaults; WorkspaceTrustWhy says why.
+	WorkspaceUntrusted bool
+	WorkspaceTrustWhy  string
+	// WorkspaceTrustEnforced: set by Load. Files read again later (policy,
+	// plugin manifests, SKILL.md) re-check the trust then (WT-6), so a pull
+	// after the trust does not ride on it. Unset in hand-built Configs.
+	WorkspaceTrustEnforced bool
+
 	NATS     NATSConfig
 	Upstream UpstreamConfig
 	// RemoteHosts are `##remote add` entries to connect at start (design 070,
@@ -355,7 +390,25 @@ type Config struct {
 	// typed at their own shell stays theirs. Defaults to true; config
 	// `[rysh] agent_autoresume` or RYSH_AGENT_AUTORESUME.
 	AgentAutoresume bool
-	DefaultShell    string
+	// ActivationReport lets the daemon tell the signed-in user's rysh server,
+	// once, that their first agent pane started (A1; one fixed word, no
+	// content). Defaults to true; config `[rysh] activation_report: false` or
+	// RYSH_NO_ACTIVATION=1 turns it off.
+	ActivationReport bool
+	// SkillsInstall lets the daemon put the bundled rysh skills into
+	// ~/.claude/skills and the Codex skills dir on first run and after an
+	// upgrade (row SK; internal/skills). Defaults to true; config `[rysh]
+	// skills_install: false` or RYSH_NO_SKILLS=1 turns it off, before any
+	// write. `rysh skills install` still works when it is off.
+	SkillsInstall bool
+	// LocalOnly (SC-E9) turns off every path that talks to a rysh server
+	// (internal/localonly). Config `[rysh] local_only: true` or
+	// RYSH_LOCAL_ONLY=1; no file turns it back off.
+	LocalOnly    bool
+	DefaultShell string
+	// Agents limits agents starting agents (SC-E3): `agents:` max_agent_panes,
+	// max_children. Zero = no limit.
+	Agents AgentLimits
 	// InteractiveShell, when true, launches each pane's shell with the
 	// interactive flag (e.g. `bash -i`) so it sources the user's rc files
 	// (~/.bashrc, ~/.zshrc) and uses the user's real prompt (PS1). rysh then
@@ -665,6 +718,7 @@ type ryshRemote struct {
 
 type ryshConfigFile struct {
 	Rysh         ryshRysh                     `yaml:"rysh"`
+	Agents       ryshAgents                   `yaml:"agents"`
 	Remote       ryshRemote                   `yaml:"remote"`
 	Notify       ryshNotify                   `yaml:"notify"`
 	NATS         ryshNATS                     `yaml:"nats"`
@@ -716,6 +770,10 @@ type ryshEmail struct {
 type ryshVoiceControl struct {
 	TTSProviderName string `yaml:"tts_provider_name"`
 	APIKey          string `yaml:"api_key"`
+	APIKeyEnv       string `yaml:"api_key_env"`
+	LocalBin        string `yaml:"local_bin"`
+	LocalModel      string `yaml:"local_model"`
+	CloudAudio      bool   `yaml:"cloud_audio"`
 }
 
 type ryshVoice struct {
@@ -745,6 +803,12 @@ type ryshRysh struct {
 	// AgentAutoresume is a pointer so "unset" (nil → keep the default of true)
 	// is distinguishable from an explicit `agent_autoresume: false`.
 	AgentAutoresume *bool `yaml:"agent_autoresume"`
+	// ActivationReport: nil keeps the default (true); only `false` counts.
+	ActivationReport *bool `yaml:"activation_report"`
+	// SkillsInstall: nil keeps the default (true); only `false` counts.
+	SkillsInstall *bool `yaml:"skills_install"`
+	// LocalOnly: any file may turn it on; none turns it off (SC-E9).
+	LocalOnly bool `yaml:"local_only"`
 }
 
 type ryshProfile struct {
@@ -788,6 +852,10 @@ type ryshUpstream struct {
 	DefaultShareMode       string   `yaml:"default_share_mode"`
 	AllowedCommands        []string `yaml:"allowed_commands"`
 	CommandApproval        bool     `yaml:"command_approval"`
+	TeamApprovals          bool     `yaml:"team_approvals"`
+	AgentAPI               string   `yaml:"agent_api"`
+	Governance             bool     `yaml:"governance"`              // GW-FWD: was dropped at the top level
+	GovernanceOnPartition  string   `yaml:"governance_on_partition"` // with it
 	CommandBlocklist       []string `yaml:"command_blocklist"`
 	MaxSubscribersPerShare int      `yaml:"max_subscribers_per_share"`
 	ForgedAPIAllow         []string `yaml:"forged_api_allow"`
@@ -887,6 +955,11 @@ type ProxyConfig struct {
 	// Enabled turns on env injection + the loopback proxy. Default false
 	// (safe: existing panes are untouched until opted in via config or ##proxy on).
 	Enabled bool
+	// Listen is the loopback address the proxy binds (e.g. "127.0.0.1:47321").
+	// Empty ⇒ a free port, reused on a later ##proxy off/on in the same
+	// daemon. A fixed address keeps every pane's ANTHROPIC_BASE_URL valid
+	// across a proxy restart.
+	Listen string
 	// InjectKey injects a dummy provider key into pane env; the real key is
 	// injected proxy-side from config.APIKey. Off ⇒ the pane's own key is used.
 	InjectKey bool
@@ -941,6 +1014,10 @@ type ProxyConfig struct {
 	// boundary against the user's own machine: a copy run from an unlisted
 	// location is unknown, so it is not watched (F-13).
 	Strict bool
+	// BudgetFailClosed (SC-E6) refuses a request when the usage ledger cannot
+	// answer the budget check, instead of the default fail-open. Opt-in: with it
+	// on, a metering problem stops governed agents; `[proxy] budget_fail_closed`.
+	BudgetFailClosed bool
 	// Models bounds which models a governed pane may call (design 001 §4.7).
 	// Empty ⇒ every model is allowed, which is the default.
 	Models ProxyModelRules
@@ -1131,11 +1208,29 @@ func (c Config) ProxyKeyFor(dialect string) string {
 		return k
 	}
 	// Back-compat: the single top-level api_key serves whichever dialect the
-	// configured provider speaks, and only that one.
-	if c.APIKey != "" && c.APIKey != ProxyDummyKey && d == c.providerDialect() {
+	// configured provider speaks, and only that one — and only while every
+	// upstream it could reach is official (WT-3: the key may come from the
+	// environment, and a config can name any proxy upstream).
+	if c.APIKey != "" && c.APIKey != ProxyDummyKey && d == c.providerDialect() && c.proxyUpstreamsOfficial(d) {
 		return c.APIKey
 	}
 	return ""
+}
+
+// proxyUpstreamsOfficial reports whether the dialect's proxy upstream and
+// every failover upstream without its own key are official API URLs (or
+// unset, which means the official one).
+func (c Config) proxyUpstreamsOfficial(dialect string) bool {
+	fam := providerKeyFamilyOf(dialect)
+	if !fam.envAllowed(c.Proxy.Upstreams[dialect]) {
+		return false
+	}
+	for _, u := range c.Proxy.Failover.Upstreams[dialect] {
+		if strings.TrimSpace(u.Key) == "" && !fam.envAllowed(u.URL) {
+			return false
+		}
+	}
+	return true
 }
 
 // providerDialect maps the configured provider name onto a proxy dialect.
@@ -1156,6 +1251,7 @@ func (c Config) providerDialect() string {
 type ryshProxy struct {
 	Keys         map[string]string         `yaml:"keys"`
 	Enabled      bool                      `yaml:"enabled"`
+	Listen       string                    `yaml:"listen"`
 	InjectKey    bool                      `yaml:"inject_key"`
 	AuditContent bool                      `yaml:"audit_content"`
 	Upstreams    map[string]string         `yaml:"upstreams"`
@@ -1163,6 +1259,7 @@ type ryshProxy struct {
 	Failover     ryshProxyFailover         `yaml:"failover"`
 	Adapters     []string                  `yaml:"adapters"`
 	Strict       bool                      `yaml:"strict"`
+	BudgetClosed bool                      `yaml:"budget_fail_closed"`
 	Models       ryshProxyModels           `yaml:"models"`
 	TenantHeader string                    `yaml:"tenant_header"`
 	TrustTenant  bool                      `yaml:"trust_tenant_header"`
@@ -1402,6 +1499,13 @@ func loadFrom(explicitPath string, w io.Writer) (Config, error) {
 				"Note that YAML is indentation-sensitive (use spaces, not tabs) and values must have the expected type, e.g. working_directory: \"~/projects/app\".\n")
 		}
 	}
+	// WT-3: an untrusted workspace keeps the defaults of every key that runs
+	// a command or sends a credential; the environment's overrides still apply.
+	cfg.WorkspaceTrustEnforced = true
+	if ok, why := WorkspaceTrust(ryshDir, cfg.ConfigFile); !ok {
+		cfg.WorkspaceUntrusted, cfg.WorkspaceTrustWhy = true, why
+		applyUntrusted(&cfg, applyDefaults())
+	}
 	// The provider api_key may be a ${ENV} secret reference written by
 	// `rysh onboard` (design 004 G4: references in YAML, never literals).
 	// Resolve it BEFORE applyEnvOverrides: an unresolved reference degrades to
@@ -1466,6 +1570,13 @@ func loadFrom(explicitPath string, w io.Writer) (Config, error) {
 		fmt.Fprintf(w, progname.Rewrite("rysh: warning: %s names its own provider.api_url; RYSH_API_KEY is not used for it\n"), file)
 	}
 	cfg = applyEnvOverrides(cfg)
+	if localonly.Enabled() {
+		cfg.LocalOnly = true
+	}
+	if cfg.LocalOnly {
+		cfg.ActivationReport = false
+		localonly.Set(true)
+	}
 	// Fold the automation model-seat defaults into every kind (recipe >
 	// automation.<kind> > automation.loop > built-ins), so the internal loop
 	// (do/step legs) and the until-judge always have a resolved model.
@@ -1566,7 +1677,7 @@ func applyDefaults() Config {
 			MaxSeconds: 120,
 		},
 		VoiceControl: VoiceControlConfig{
-			TTSProviderName: "deepgram",
+			TTSProviderName: "local", // VO: no audio leaves the machine by default
 		},
 		Email:                   EmailConfig{Provider: "imap-smtp", IMAPPort: 993, SMTPPort: 587, MailgunBaseURL: "https://api.mailgun.net"},
 		LogLevel:                "off",
@@ -1574,6 +1685,8 @@ func applyDefaults() Config {
 		ClaudeCommand:           "claude",
 		SystemPrompt:            "system-prompt.md",
 		AgentAutoresume:         true,
+		ActivationReport:        true,
+		SkillsInstall:           true,
 		DefaultShell:            shellDefault(),
 		InteractiveShell:        true,
 		ShellColorOutput:        true,
@@ -1604,11 +1717,17 @@ func applyDefaults() Config {
 }
 
 func loadFromFile(path string, cfg Config) (Config, error) {
-	var f ryshConfigFile
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, err
 	}
+	return loadFromBytes(path, data, cfg)
+}
+
+// loadFromBytes is loadFromFile on bytes already read (the trust preview shows
+// the config it hashed).
+func loadFromBytes(path string, data []byte, cfg Config) (Config, error) {
+	var f ryshConfigFile
 	if err := yaml.Unmarshal(data, &f); err != nil {
 		// If the file cannot be parsed, fall back to defaults and surface the
 		// error so callers can warn the user instead of silently ignoring it.
@@ -1761,8 +1880,26 @@ func loadFromFile(path string, cfg Config) (Config, error) {
 	if v := normalizeUpgradeMode(f.Rysh.UpgradeOnAttach); v != "" {
 		cfg.UpgradeOnAttach = v
 	}
+	if f.Agents.MaxAgentPanes > 0 {
+		cfg.Agents.MaxAgentPanes = f.Agents.MaxAgentPanes
+	}
+	if f.Agents.MaxChildren > 0 {
+		cfg.Agents.MaxChildren = f.Agents.MaxChildren
+	}
 	if f.Rysh.AgentAutoresume != nil {
 		cfg.AgentAutoresume = *f.Rysh.AgentAutoresume
+	}
+	// Any file may turn the report off; none turns it back on, so a project's
+	// file cannot override the user's own `false`.
+	if f.Rysh.ActivationReport != nil && !*f.Rysh.ActivationReport {
+		cfg.ActivationReport = false
+	}
+	// Same rule for the skills install: a file may only turn it off.
+	if f.Rysh.SkillsInstall != nil && !*f.Rysh.SkillsInstall {
+		cfg.SkillsInstall = false
+	}
+	if f.Rysh.LocalOnly {
+		cfg.LocalOnly = true
 	}
 
 	// Humanoid defaults (R7)
@@ -1884,6 +2021,9 @@ func loadFromFile(path string, cfg Config) (Config, error) {
 	if f.Proxy.Enabled {
 		cfg.Proxy.Enabled = true
 	}
+	if l := strings.TrimSpace(f.Proxy.Listen); l != "" {
+		cfg.Proxy.Listen = l
+	}
 	if f.Proxy.InjectKey {
 		cfg.Proxy.InjectKey = true
 	}
@@ -1920,6 +2060,9 @@ func loadFromFile(path string, cfg Config) (Config, error) {
 	}
 	if f.Proxy.Strict {
 		cfg.Proxy.Strict = true
+	}
+	if f.Proxy.BudgetClosed {
+		cfg.Proxy.BudgetFailClosed = true
 	}
 	if len(f.Proxy.Models.Allow) > 0 {
 		cfg.Proxy.Models.Allow = f.Proxy.Models.Allow
@@ -2037,6 +2180,18 @@ func loadFromFile(path string, cfg Config) (Config, error) {
 	if f.Upstream.CommandApproval {
 		cfg.Upstream.CommandApproval = true
 	}
+	if f.Upstream.TeamApprovals {
+		cfg.Upstream.TeamApprovals = true
+	}
+	if v := AgentAPILevel(f.Upstream.AgentAPI); v != "" {
+		cfg.Upstream.AgentAPI = v
+	}
+	if f.Upstream.Governance {
+		cfg.Upstream.Governance = true
+	}
+	if v := strings.TrimSpace(f.Upstream.GovernanceOnPartition); v != "" {
+		cfg.Upstream.GovernanceOnPartition = v
+	}
 	if len(f.Upstream.CommandBlocklist) > 0 {
 		cfg.Upstream.CommandBlocklist = f.Upstream.CommandBlocklist
 	}
@@ -2103,6 +2258,18 @@ func loadFromFile(path string, cfg Config) (Config, error) {
 	}
 	if f.VoiceControl.APIKey != "" {
 		cfg.VoiceControl.APIKey = f.VoiceControl.APIKey
+	}
+	if f.VoiceControl.APIKeyEnv != "" {
+		cfg.VoiceControl.APIKeyEnv = f.VoiceControl.APIKeyEnv
+	}
+	if f.VoiceControl.LocalBin != "" {
+		cfg.VoiceControl.LocalBin = f.VoiceControl.LocalBin
+	}
+	if f.VoiceControl.LocalModel != "" {
+		cfg.VoiceControl.LocalModel = f.VoiceControl.LocalModel
+	}
+	if f.VoiceControl.CloudAudio {
+		cfg.VoiceControl.CloudAudio = true
 	}
 
 	// Voice section (recording / TUI behaviour).
@@ -2585,6 +2752,7 @@ func ConfigPath(explicit string) string {
 // comments and formatting. The entry is appended to the top-level `workspace:`
 // sequence, which is created if absent. Used by the ##ws create command.
 func AppendWorkspace(path, name, apiKey string) error {
+	defer KeepTrustAcrossOwnWrite(ryshDirForConfig(path), path)()
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read config: %w", err)
@@ -2695,6 +2863,7 @@ func loadConfigDoc(path string) (root *yaml.Node, doc *yaml.Node, err error) {
 
 // writeConfigDoc marshals root and writes it back to path.
 func writeConfigDoc(path string, root *yaml.Node) error {
+	defer KeepTrustAcrossOwnWrite(ryshDirForConfig(path), path)()
 	out, err := yaml.Marshal(root)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -2911,4 +3080,16 @@ func envBool(key string) (bool, bool) {
 		return false, false
 	}
 	return b, true
+}
+
+// AgentAPILevel normalises upstream.agent_api: "read" or "steer", else ""
+// (off). Nothing else turns it on.
+func AgentAPILevel(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "read":
+		return "read"
+	case "steer":
+		return "steer"
+	}
+	return ""
 }

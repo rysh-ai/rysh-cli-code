@@ -45,6 +45,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 const (
@@ -85,6 +87,7 @@ type wsProtocol struct {
 }
 
 func TestWSProtocolGoldenVector(t *testing.T) {
+	wintest.NeedSourceTree(t) // extracts the protocol from this package source
 	got := extractWSProtocol(t, ".")
 
 	if len(got.Outbound) == 0 || len(got.Inbound) == 0 {
@@ -131,6 +134,7 @@ func TestWSProtocolGoldenVector(t *testing.T) {
 // golden without writing the change into the spec leaves the document as the
 // stale half of exactly the drift this task exists to stop.
 func TestWSProtocolSpecCoverage(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	spec, err := os.ReadFile(wsSpecPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", wsSpecPath, err)

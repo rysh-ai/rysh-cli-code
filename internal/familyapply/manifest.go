@@ -25,6 +25,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/rysh-ai/rysh-cli-shared/knowledge"
 )
 
 // Limits on the manifest. The server builds it; these bound what a bad or
@@ -56,10 +58,19 @@ const (
 const RetiredPrompt = "This pane belonged to a family member who has left the family. It is not in use. " +
 	"Do not call any tool. To anything you receive, reply only: \"This family member is no longer here.\""
 
-// Tools is every avatar's tool allow-list. It is fixed here, not taken from
-// the manifest or a flag: an avatar can ask, reply and report status, and
-// nothing else (no shell, no files, no web).
+// Tools is the family tools every avatar has, and a retired pane's whole
+// allow-list. It is fixed here, not taken from the manifest or a flag: an
+// avatar can ask, reply and report status, and nothing else (no shell, no
+// files, no web) except its kind's knowledge lookups (ToolsFor).
 var Tools = []string{"family_ask", "family_reply", "family_status"}
+
+// ToolsFor is one avatar's allow-list: Tools plus the read-only heymates
+// knowledge tools of its kind (rysh-shared knowledge; none for a kind
+// without a pack). Derived from the kind here, never taken from the
+// manifest; rysh-server's hosted engine builds the same list. A fresh slice.
+func ToolsFor(kind string) []string {
+	return append(append([]string(nil), Tools...), knowledge.ToolNames(kind)...)
+}
 
 // Avatar is one family member.
 type Avatar struct {

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // gap01 slice 2 P2: `rysh sandbox-bridge` (host end) and `rysh sandbox-forward`
@@ -29,7 +31,8 @@ func TestBridgeMainRefusesBadInput(t *testing.T) {
 func TestForwardMainRunsTheAgentAndPassesItsExitCode(t *testing.T) {
 	sock := shortTempDir(t) + "/none.sock"
 	var stderr bytes.Buffer
-	rc := ForwardMain([]string{"--listen", "127.0.0.1:0", "--socket", sock, "--", "/bin/sh", "-c", "exit 3"}, &stderr)
+	sh := wintest.Program(t, "/bin/sh", "sh") // the agent here is sh; the Windows host has none
+	rc := ForwardMain([]string{"--listen", "127.0.0.1:0", "--socket", sock, "--", sh, "-c", "exit 3"}, &stderr)
 	if rc != 3 {
 		t.Fatalf("rc = %d, want the agent's 3 (stderr %s)", rc, stderr.String())
 	}

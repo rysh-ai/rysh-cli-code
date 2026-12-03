@@ -9,10 +9,12 @@
 package worktree
 
 import (
+	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // Info describes one worktree from `git worktree list`.
@@ -24,7 +26,7 @@ type Info struct {
 
 func git(dir string, args ...string) (string, error) {
 	full := append([]string{"-C", dir}, args...)
-	out, err := exec.Command("git", full...).CombinedOutput()
+	out, err := safegit.Command(context.Background(), full...).CombinedOutput()
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -33,6 +35,9 @@ func git(dir string, args ...string) (string, error) {
 
 // IsGitRepo reports whether dir is inside a git work tree.
 func IsGitRepo(dir string) bool {
+	if !safegit.InWorkTree(dir) { // CC1-F1: answered without running git
+		return false
+	}
 	out, err := git(dir, "rev-parse", "--is-inside-work-tree")
 	return err == nil && out == "true"
 }
@@ -64,6 +69,38 @@ func Add(repoRoot, path, branch string) error {
 		return err
 	}
 	_, err := git(repoRoot, "worktree", "add", path, "-b", branch)
+	return err
+}
+
+// CurrentBranch is the branch checked out in dir ("" when HEAD is detached).
+func CurrentBranch(dir string) string {
+	out, err := git(dir, "symbolic-ref", "-q", "--short", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+// RefExists reports whether ref (a full ref name) exists in repoRoot.
+func RefExists(repoRoot, ref string) bool {
+	_, err := git(repoRoot, "rev-parse", "--verify", "-q", ref)
+	return err == nil
+}
+
+// BranchExists reports whether repoRoot has a local branch of that name.
+func BranchExists(repoRoot, branch string) bool {
+	_, err := git(repoRoot, "rev-parse", "--verify", "-q", "refs/heads/"+branch)
+	return err == nil
+}
+
+// AddAt creates a worktree at path on a new branch starting at start. Unlike
+// Add it never checks out an existing branch: a branch of that name is an
+// error, so a caller cannot adopt someone else's work by accident.
+func AddAt(repoRoot, path, branch, start string) error {
+	if BranchExists(repoRoot, branch) {
+		return fmt.Errorf("branch %s already exists", branch)
+	}
+	_, err := git(repoRoot, "worktree", "add", "-q", "-b", branch, path, start)
 	return err
 }
 

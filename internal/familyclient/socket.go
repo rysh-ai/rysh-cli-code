@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // FollowOptions tunes Client.Follow. The zero value is usable.
@@ -34,7 +36,7 @@ type FollowOptions struct {
 
 // ErrSocketGone is wrapped by Follow when the server refuses the socket for
 // good (404: the family is gone or not ours; 401 that a refresh cannot fix).
-var ErrSocketGone = errors.New("family socket refused")
+var ErrSocketGone = errors.New("mates socket refused")
 
 // WSURL is the socket URL for family fid. It carries no token: Follow sends
 // the access token in the Authorization header of the upgrade, so it never
@@ -55,7 +57,7 @@ func (c *Client) WSURL(fid string) (string, error) {
 	default:
 		return "", fmt.Errorf("server url %q: want http(s)://", c.base())
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/family/families/" + url.PathEscape(fid) + "/ws"
+	u.Path = strings.TrimRight(u.Path, "/") + apiPrefix + "/families/" + url.PathEscape(fid) + "/ws"
 	return u.String(), nil
 }
 
@@ -67,6 +69,9 @@ func (c *Client) WSURL(fid string) (string, error) {
 // retry; a 401 that survives the refresh, or a 404, ends Follow with an error
 // wrapping ErrSocketGone. Follow returns ctx.Err() when ctx ends.
 func (c *Client) Follow(ctx context.Context, fid string, opts FollowOptions, fn func(Event)) error {
+	if err := localonly.Check("family"); err != nil {
+		return err
+	}
 	if opts.PingInterval <= 0 {
 		opts.PingInterval = 25 * time.Second
 	}

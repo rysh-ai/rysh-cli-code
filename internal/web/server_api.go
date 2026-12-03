@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -34,6 +33,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 	"github.com/rysh-ai/rysh-cli-code/internal/tui"
 	"github.com/rysh-ai/rysh-cli-code/internal/voice"
 )
@@ -43,10 +43,21 @@ import (
 // actor via SetVoice before Start. The APIKey never leaves the server.
 type VoiceSettings struct {
 	Enabled  bool
-	Provider string // "deepgram" (default) | "whisper"
+	Provider string // "local" (default) | "deepgram" | "whisper"
 	APIKey   string
 	Hotkey   string // e.g. "ctrl+r"
 	Language string // optional BCP-47 hint
+	// VO (ledger 443): key by env name, local whisper.cpp, cloud opt-in.
+	APIKeyEnv  string
+	LocalBin   string
+	LocalModel string
+	CloudAudio bool
+}
+
+// voiceSettings maps the web settings onto internal/voice's.
+func (v VoiceSettings) voice() voice.Settings {
+	return voice.Settings{Provider: v.Provider, APIKey: v.APIKey, APIKeyEnv: v.APIKeyEnv, Language: v.Language,
+		LocalBin: v.LocalBin, LocalModel: v.LocalModel, CloudAudio: v.CloudAudio}
 }
 
 // WorkspaceEntry is one workspace visible to the web UI: the current one, or
@@ -129,7 +140,7 @@ func (s *Server) workspaceInfo() (string, string) {
 // configured and voice is not explicitly disabled. Mirrors the desktop app's
 // publicVoiceConfig (a configured key implies enabled).
 func (v VoiceSettings) usable() bool {
-	return strings.TrimSpace(v.APIKey) != ""
+	return v.Enabled
 }
 
 // registerParityAPI mounts the read-only parity endpoints (W8/W9/W10).
@@ -163,6 +174,8 @@ func (s *Server) handleEnv(c *gin.Context) {
 			// Server-side embedded web panes (W12): need a workspace root for
 			// the browser profile and a Chromium binary on this machine.
 			"web_pane": s.webPaneAvailable(),
+			// W5: "agent needs you" notifications in this browser (notify.needs_you.push: rysh).
+			"push": s.pushAvailable(),
 			// Genuinely-native Electron controls — never available from a page.
 			"restart_daemon": false,
 			"native_open":    false,
@@ -176,6 +189,8 @@ func publicVoice(v VoiceSettings) gin.H {
 	return gin.H{
 		"enabled":  v.usable(),
 		"provider": v.Provider,
+		"where":    v.voice().Where(), // where the audio goes (VO)
+		"cloud":    v.voice().IsCloud(),
 		"hotkey":   v.Hotkey,
 		"language": v.Language,
 	}
@@ -217,11 +232,19 @@ const maxTranscribeBody = 24 << 20 // 24 MiB
 // TUI's voice feature uses — so the API key never reaches the page. The reply
 // mirrors the Electron bridge: 200 + {"transcript": ...} or {"error": ...}.
 func (s *Server) handleVoiceTranscribe(c *gin.Context) {
+	// VO-3 (ledger 443): only through the owner's private door, never a shared,
+	// forwarded or tunnelled one.
+	door := s.voiceDoor
+	if door == nil {
+		door = s.privateDoorOpen
+	}
+	if !door(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "voice: transcription is only available on this machine's own rysh window"})
+		return
+	}
 	v := s.voiceSettings()
 	if !v.usable() {
-		c.JSON(http.StatusOK, gin.H{
-			"error": "voice: no API key configured (set [voice_control].api_key in rysh.config.yaml)",
-		})
+		c.JSON(http.StatusOK, gin.H{"error": "voice: voice is off (set [voice] enabled: true in rysh.config.yaml)"})
 		return
 	}
 
@@ -238,19 +261,17 @@ func (s *Server) handleVoiceTranscribe(c *gin.Context) {
 	// The transcriber takes a file path (and derives the provider content type
 	// from its extension), so stage the upload in a temp file.
 	ext := audioExtForMime(c.ContentType())
-	f, err := os.CreateTemp("", "rysh-voice-*"+ext)
+	// VO-2: a 0600 file in a private 0700 directory, removed either way.
+	tmp, cleanup, err := voice.PrivateTempFile(ext)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"error": "voice: " + err.Error()})
 		return
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(body); err != nil {
-		f.Close()
+	defer cleanup()
+	if err := privfile.WriteFile(tmp, body); err != nil {
 		c.JSON(http.StatusOK, gin.H{"error": "voice: " + err.Error()})
 		return
 	}
-	f.Close()
 
 	transcribe := s.transcribeFn
 	if transcribe == nil {
@@ -263,13 +284,13 @@ func (s *Server) handleVoiceTranscribe(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"error": "voice: " + err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"transcript": text})
+	c.JSON(http.StatusOK, gin.H{"transcript": voice.CleanTranscript(text)}) // VO-4
 }
 
 // realTranscribe is the production transcription path (overridden in tests
 // via Server.transcribeFn).
 func realTranscribe(ctx context.Context, v VoiceSettings, audioPath string) (string, error) {
-	tr, err := voice.NewTranscriber(v.Provider, v.APIKey, v.Language)
+	tr, err := voice.New(v.voice()) // local by default; cloud only with cloud_audio
 	if err != nil {
 		return "", err
 	}
@@ -414,6 +435,12 @@ func (s *Server) releasePaneSizes(c *wsClient) {
 // for the rest.
 func (s *Server) handleClientCommand(c *wsClient, action string, data json.RawMessage) {
 	switch action {
+	case "share_control":
+		s.handleShareControl(c, data)
+	case "share_follow":
+		s.handleShareFollow(c, data)
+	case "artifact_publish":
+		s.handleArtifactPublish(c, data)
 	case "completion_get":
 		s.handleCompletionGet(c, data)
 	case "pane_resize":
@@ -422,17 +449,26 @@ func (s *Server) handleClientCommand(c *wsClient, action string, data json.RawMe
 		s.handleVisiblePanes(c, data)
 	case "clipboard_copy":
 		s.handleClipboardCopy(c, data)
+	case "diff_files", "diff_file", "comment_list", "comment_add", "comment_state", "comment_delete", "review_send", "review_approve", "review_plan",
+		"pr_status", "pr_conflicts", "conflict_send", "merge_plan", "merge_approve", "merge_records":
+		s.handleReview(c, action, data)
+	case "pane_timeline":
+		s.handleTimeline(c, data)
 	case "board_get":
 		s.handleBoardGet(c, data)
 	case "company_query":
 		s.handleCompanyQuery(c)
+	case "company_write":
+		s.handleCompanyWrite(c, data)
 	case "meeting_token":
 		s.handleMeetingToken(c, data)
 	case "meeting_command":
 		s.handleMeetingCommand(c, data)
+	case "task_command":
+		s.handleTaskCommand(c, data)
 	case "webpane_open", "webpane_navigate", "webpane_back", "webpane_forward",
-		"webpane_reload", "webpane_close", "webpane_input":
-		s.handleWebPaneCommand(action, data)
+		"webpane_reload", "webpane_close", "webpane_input", "webpane_take_control", "webpane_release":
+		s.handleWebPaneCommand(c, action, data)
 	default:
 		s.handleCommand(action, data)
 	}

@@ -26,9 +26,12 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/cli"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/gateway"
+	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
 	"github.com/rysh-ai/rysh-cli-code/internal/needsyou"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
+	"github.com/rysh-ai/rysh-cli-code/internal/teamapprove"
 )
 
 const notifyUsage = "usage: rysh notify test"
@@ -64,8 +67,36 @@ func buildNeedsYouSinks(cfg config.Config, ryshDir string, session needsyou.Requ
 		}
 		sinks = append(sinks, needsyou.NewAssistantSink(session, n.Assistant))
 	}
+	if n.Push == "rysh" {
+		// W5: the browsers that turned notifications on in the web UI, through the rysh server named by
+		// upstream (its workspace key; the same checks as the hosted runner: https, key, workspace id).
+		conn := hosted.Conn{URL: cfg.Upstream.URL, APIKey: cfg.Upstream.APIKey, WorkspaceID: cfg.Upstream.Workspace}
+		if err := conn.Validate(); err != nil {
+			return nil, fmt.Errorf("notify.needs_you.push: %w", err)
+		}
+		store := needsyou.NewSubscriptionStore(needsyou.SubscriptionsPath(ryshDir))
+		pc := needsyou.PushConn{URL: conn.URL, APIKey: conn.APIKey, WorkspaceID: conn.WorkspaceID}
+		sinks = append(sinks, needsyou.NewPushSink(store, pc))
+		// PWA C1: also the signed-in user's own phone through rysh.ai (S3),
+		// as this daemon's server-minted id; a reply comes back through the
+		// daemon's reply runner against the wait S3 opens.
+		mctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		id, err := mintDaemonID(mctx, cfg.Upstream, ryshDir, cfg.SessionName)
+		cancel()
+		if err != nil {
+			// Said once (notify test, and the daemon's first alert), never silently left out.
+			sinks = append(sinks, needsyou.NewOffSink("account-push", "no daemon id: "+err.Error()))
+		} else {
+			ap := needsyou.NewAccountPushSink(pc, id, needsyou.DaemonWaits())
+			ap.ApprovalFor = teamapprove.OpenApprovalFor
+			sinks = append(sinks, ap)
+		}
+	}
 	return sinks, nil
 }
+
+// mintDaemonID is the PWA account push's daemon id (tests stub it).
+var mintDaemonID = gateway.MintDaemonID
 
 // notifyHost names this machine in an alert, so a phone can tell hosts apart.
 func notifyHost() string {
@@ -174,14 +205,12 @@ func runNotifyCmd(cfg config.Config, args []string, out io.Writer) error {
 	failed := 0
 	for _, s := range sinks {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := s.Send(ctx, a)
+		line, ok := needsyou.Probe(ctx, s, a)
 		cancel()
-		if err != nil {
+		if !ok {
 			failed++
-			fmt.Fprintf(out, "%s: FAILED: %v\n", s.Name(), err)
-			continue
 		}
-		fmt.Fprintf(out, "%s: sent\n", s.Name())
+		fmt.Fprintf(out, "%s: %s\n", s.Name(), line)
 	}
 	if failed > 0 {
 		return fmt.Errorf("notify: %d of %d sink(s) failed", failed, len(sinks))

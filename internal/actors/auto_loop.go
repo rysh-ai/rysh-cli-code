@@ -404,14 +404,33 @@ func (l *AutoLoopActor) appendRunHistory(cause string) {
 // so pass boundaries are the only reliable read points; a failed or empty
 // sample is simply skipped.
 func (l *AutoLoopActor) sampleRunAccounting() {
-	reply, err := l.pub.Request(msg.T("pane", l.execID, "llm_prompt_execution", "inbox"),
-		&msg.MsgGetRunStatus{}, 1200*time.Millisecond)
-	if err != nil {
+	a, ok := sampleExecAccounting(l.pub, l.execID)
+	if !ok {
 		return
+	}
+	l.acctTokens += a.tokens
+	l.acctRead += a.read
+	l.acctWrite += a.write
+	l.acctFresh += a.fresh
+	l.acctSamples++
+}
+
+// execAccountingTimeout bounds one accounting sample (a var so tests without
+// an exec need not wait it out).
+var execAccountingTimeout = 1200 * time.Millisecond
+
+// sampleExecAccounting reads one exec's live token/cache accounting (the loop
+// and the plan supervisor both sample it at pass boundaries). ok is false on
+// a failed or empty sample.
+func sampleExecAccounting(pub *msg.NATSPublisher, execID string) (runAccounting, bool) {
+	reply, err := pub.Request(msg.T("pane", execID, "llm_prompt_execution", "inbox"),
+		&msg.MsgGetRunStatus{}, execAccountingTimeout)
+	if err != nil {
+		return runAccounting{}, false
 	}
 	st, ok := reply.(*msg.MsgRunStatusReply)
 	if !ok {
-		return
+		return runAccounting{}, false
 	}
 	// Prefer the whole-life total: it survives finalizer takeover and disarm
 	// (a user cancel disarms BEFORE the abort sample — the enforcement counter
@@ -421,13 +440,9 @@ func (l *AutoLoopActor) sampleRunAccounting() {
 		tokens = st.TokensUsed
 	}
 	if tokens == 0 && st.CacheReadTokens == 0 && st.CacheWriteTokens == 0 && st.FreshInputTokens == 0 {
-		return
+		return runAccounting{}, false
 	}
-	l.acctTokens += tokens
-	l.acctRead += st.CacheReadTokens
-	l.acctWrite += st.CacheWriteTokens
-	l.acctFresh += st.FreshInputTokens
-	l.acctSamples++
+	return runAccounting{tokens: tokens, read: st.CacheReadTokens, write: st.CacheWriteTokens, fresh: st.FreshInputTokens}, true
 }
 
 // report prints one loop progress line to the source pane's rysh output.
@@ -546,10 +561,12 @@ func buildIteratePrompt(iterateWith, outputDir, judgeReason string) string {
 			"Address these specific gaps in this pass.\n\n%s", strings.TrimSpace(judgeReason), prompt)
 	}
 	if fname, content, ok := latestResultFile(outputDir); ok {
+		// filepath.Join, as resume names it: one separator on every OS (a
+		// literal "/" gave C:\x\dir/f.md on Windows, G10).
 		return fmt.Sprintf("[Loop iteration] You already produced the results below (from %q). "+
-			"Continue the SAME task per the instructions that follow; save the updated results back to this exact path: %s/%s\n\n"+
+			"Continue the SAME task per the instructions that follow; save the updated results back to this exact path: %s\n\n"+
 			"--- previously saved results ---\n%s\n--- end of previous results ---\n\n%s",
-			fname, outputDir, fname, string(content), prompt)
+			fname, filepath.Join(outputDir, fname), string(content), prompt)
 	}
 	return prompt
 }

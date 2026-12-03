@@ -26,6 +26,7 @@ func TestProfileParsesNetworkProxy(t *testing.T) {
 }
 
 func TestMacOSNetworkProxyAllowsOnlyTheProxyPort(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, func(p *Profile, _ *Spec) { p.Network, p.Proxy = false, true })
@@ -60,6 +61,7 @@ func TestNetworkProxyNeedsTheGovernanceProxy(t *testing.T) {
 }
 
 func TestNetworkProxyKeepsTheKeyHostSide(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, func(p *Profile, s *Spec) {

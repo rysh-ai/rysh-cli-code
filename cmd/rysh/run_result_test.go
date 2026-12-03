@@ -12,6 +12,7 @@ import (
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // ---------------------------------------------------------------------------
@@ -118,6 +119,7 @@ func TestRunCollector_UnparseableStepTitleSkipped(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func gitT(t *testing.T, dir string, args ...string) {
+	wintest.NeedTool(t, "git") // G10: the Windows host has no git; a stated skip, never a pass
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(),

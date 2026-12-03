@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The terminal half of Company Connect (design 037): claim a code, write the
@@ -91,7 +92,7 @@ func TestWriteCompanyWorkspaceWritesAndRefusesForeignDirectories(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	info, err := os.Stat(cfgPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Fatalf("config must exist and be owner-only: %v %v", err, info.Mode())
 	}
 	cfg := config.LoadFrom(cfgPath)
@@ -129,6 +130,11 @@ func TestWriteCompanyWorkspaceKeepsTheKeyOutOfTheYAML(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "rysh.config.yaml"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The user's own (older) company workspace, trusted: an untrusted one keeps
+	// its upstream reset (ledger 368) and connect does not trust it for them.
+	if err := config.TrustWorkspace(config.RyshDirForConfigFile(filepath.Join(dir, "rysh.config.yaml")), filepath.Join(dir, "rysh.config.yaml")); err != nil {
+		t.Fatal(err)
+	}
 	srv := fakeClaimServer(t)
 	defer srv.Close()
 	claim, err := claimCompany(srv.URL, "rysh_ct_good", "terminal", "x")
@@ -155,7 +161,7 @@ func TestWriteCompanyWorkspaceKeepsTheKeyOutOfTheYAML(t *testing.T) {
 		filepath.Join(dir, ".rysh", "secrets", "default"): 0o700,
 	} {
 		info, err := os.Lstat(p)
-		if err != nil || !(info.Mode().IsRegular() || info.IsDir()) || info.Mode().Perm() != mode {
+		if err != nil || !(info.Mode().IsRegular() || info.IsDir()) || wintest.PermDiffers(t, info.Mode(), mode) {
 			t.Fatalf("%s: %v mode %v, want %o", p, err, info.Mode(), mode)
 		}
 	}
@@ -309,6 +315,12 @@ func TestEnvUpstreamKeyNeverGoesToAFileChosenServer(t *testing.T) {
 	body := "upstream:\n  enabled: true\n  url: " + srv.URL + "\n  api_key: rysh_file_key\n  workspace: 11111111-1111-1111-1111-111111111111\n" +
 		"company:\n  id: 22222222-2222-2222-2222-222222222222\n  slug: firat\n  server: " + srv.URL + "\n"
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Trusted on purpose: an UNTRUSTED file's upstream block is reset since
+	// ledger 368 (nothing is sent at all); the point here is that even a
+	// trusted file never receives the ENVIRONMENT's key.
+	if err := config.TrustWorkspace(config.RyshDirForConfigFile(p), p); err != nil {
 		t.Fatal(err)
 	}
 	_ = runCompanyCLI(config.Config{}, []string{"status", "--json", "--config", p})

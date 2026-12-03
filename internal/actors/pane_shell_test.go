@@ -5,6 +5,7 @@ package actors
 import (
 	"os/exec"
 	"github.com/rysh-ai/rysh-cli-code/internal/web"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 	"strings"
 	"testing"
 	"time"
@@ -120,7 +121,7 @@ func TestPaneIdentityEnv(t *testing.T) {
 // pane, and every command a program sent "to itself" would land elsewhere.
 func TestPaneIdentityEnvOverridesInherited(t *testing.T) {
 	inherited := []string{"RYSH_PANE=parent-pane", "RYSH_SESSION=parent-session"}
-	cmd := exec.Command("sh", "-c", "printf '%s|%s' \"$RYSH_PANE\" \"$RYSH_SESSION\"")
+	cmd := exec.Command(wintest.NeedTool(t, "sh"), "-c", "printf '%s|%s' \"$RYSH_PANE\" \"$RYSH_SESSION\"")
 	cmd.Env = append(inherited,
 		paneIdentityEnv("child-session", "tab-1", "lane-2", "stack-3", "child-pane")...)
 	out, err := cmd.Output()

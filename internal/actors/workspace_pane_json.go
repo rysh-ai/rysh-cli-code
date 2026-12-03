@@ -138,7 +138,11 @@ func (w *WorkspaceActor) cmdPaneListJSON(out *strings.Builder, tabs []*tabInfo) 
 			w.failRysh("could not fetch tab snapshot for %s", tab.id)
 			return
 		}
-		all = append(all, recs...)
+		for _, r := range recs {
+			if strings.TrimSpace(r.Meta[metaPaneArchived]) == "" { // ARCH: ##pane archived lists it
+				all = append(all, r)
+			}
+		}
 	}
 	writeJSONLine(out, struct {
 		Panes []PaneRecord `json:"panes"`

@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func checkpointFixture(t *testing.T) (*Board, *Endpoint, *Execution, *pc.Task) {
+	wintest.NeedTool(t, "git") // G10: the Windows host has no git; a stated skip, never a pass
 	t.Helper()
 	ctx := context.Background()
 	root := t.TempDir()

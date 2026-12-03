@@ -147,6 +147,9 @@ func (p *Policy) MemoryRules() MemoryRules {
 	if p.Err != nil {
 		return MemoryRules{Reason: "the policy failed to load (fail-closed); fix it and run ##policy reload"}
 	}
+	if p.OrgActive && p.OrgManaged.Privacy.Memory == "off" {
+		r.Enabled = false // managed.privacy.memory (SC-E8)
+	}
 	for _, s := range []MemorySpec{p.Memory, p.OrgMemory} {
 		if s.Enabled != nil && !*s.Enabled {
 			r.Enabled = false

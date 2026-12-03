@@ -22,6 +22,8 @@ import (
 //	    webhook: ${RYSH_NOTIFY_URL}            # POST a JSON document
 //	    command: ["ntfy", "publish", "topic"]  # argv, no shell
 //	    assistant: assistant                   # tell the owner over their DM with this humanoid (E33, design 086)
+//	    push: rysh                             # browsers that turned on notifications in the web UI (W5)
+//	    approve: phone                         # your own held calls may be approved from rysh.ai (SC-C5b; deny always may)
 type NotifyNeedsYouConfig struct {
 	After    time.Duration
 	Cooldown time.Duration
@@ -35,6 +37,13 @@ type NotifyNeedsYouConfig struct {
 	// Assistant names a humanoid that tells its owner, over the owner's own
 	// DM with the bot (E33 slice E1, design 086).
 	Assistant string
+	// Push "rysh" sends to the browsers that subscribed in the web UI, through the rysh server named by
+	// upstream (row W5, W-G1). The only known value.
+	Push string
+	// ApprovePhone (`approve: phone`) lets rysh.ai approve the user's own
+	// held calls; without it they can only be denied there. Its own opt-in,
+	// never implied by Push (SC-C5b C5-1, security-lead ledger 437).
+	ApprovePhone bool
 	// Problems are values that were ignored (a bad duration). The daemon
 	// logs them and `rysh notify test` prints them; neither stops anything.
 	Problems []string
@@ -42,7 +51,7 @@ type NotifyNeedsYouConfig struct {
 
 // Enabled reports whether any sink is configured.
 func (n NotifyNeedsYouConfig) Enabled() bool {
-	return strings.TrimSpace(n.Webhook) != "" || len(n.Command) > 0 || n.Assistant != ""
+	return strings.TrimSpace(n.Webhook) != "" || len(n.Command) > 0 || n.Assistant != "" || n.Push != ""
 }
 
 func defaultNotifyNeedsYou() NotifyNeedsYouConfig {
@@ -60,6 +69,8 @@ type ryshNotifyNeedsYou struct {
 	Webhook   string   `yaml:"webhook"`
 	Command   []string `yaml:"command"`
 	Assistant string   `yaml:"assistant"`
+	Push      string   `yaml:"push"`
+	Approve   string   `yaml:"approve"`
 }
 
 func applyNotifyNeedsYou(n *NotifyNeedsYouConfig, f ryshNotifyNeedsYou) {
@@ -86,6 +97,20 @@ func applyNotifyNeedsYou(n *NotifyNeedsYouConfig, f ryshNotifyNeedsYou) {
 	}
 	if a := strings.TrimSpace(f.Assistant); a != "" {
 		n.Assistant = a
+	}
+	switch p := strings.TrimSpace(f.Push); p {
+	case "":
+	case "rysh":
+		n.Push = p
+	default:
+		n.Problems = append(n.Problems, fmt.Sprintf("notify.needs_you.push: %q is not known (use rysh); push is off", p))
+	}
+	switch a := strings.TrimSpace(f.Approve); a {
+	case "":
+	case "phone":
+		n.ApprovePhone = true
+	default:
+		n.Problems = append(n.Problems, fmt.Sprintf("notify.needs_you.approve: %q is not known (use phone); approve from the phone is off", a))
 	}
 }
 

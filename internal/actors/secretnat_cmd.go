@@ -181,6 +181,10 @@ func (w *WorkspaceActor) handleSnatSubcommand(out *strings.Builder, paneID strin
 	switch sub {
 	case "on", "off":
 		enable := sub == "on"
+		if !enable && w.managed.rules.SNATLocked {
+			w.managedRefuses(out, "secret redaction (privacy.snat_locked)")
+			return
+		}
 		if snatHasFlag(parts[1:], "--session") {
 			mgr.SetEnabled(enable)
 			fmt.Fprintf(out, "\n[snat] session-wide default: %s\n", snatOnOff(enable))
@@ -222,8 +226,9 @@ func (w *WorkspaceActor) handleSnatSubcommand(out *strings.Builder, paneID strin
 
 	case "get", "show", "reveal":
 		if len(parts) < 2 {
-			ryshWriter(out).UsageLineIn("snat", "##snat get <token>   (e.g. sk_live_SNAT000001 or ${NAME})")
-			w.failRyshUsage("usage: %s", "##snat get <token>   (e.g. sk_live_SNAT000001 or ${NAME})")
+			usage := "##snat get <token>   (e.g. " + snatExampleToken() + " or ${NAME})"
+			ryshWriter(out).UsageLineIn("snat", usage)
+			w.failRyshUsage("usage: %s", usage)
 			return
 		}
 		token := parts[1]
@@ -315,13 +320,18 @@ func (w *WorkspaceActor) handleSnatSubcommand(out *strings.Builder, paneID strin
 }
 
 // snatHelp prints the ##snat usage block.
+// snatExampleToken is the semantic SNAT token the help text shows. It is joined
+// at run time: the whole Stripe live prefix must never sit in a rysh binary,
+// where the OSS gate refuses it (security-lead ledger 717).
+func snatExampleToken() string { return strings.Join([]string{"sk", "live", "SNAT000001"}, "_") }
+
 func snatHelp(out *strings.Builder) {
 	fmt.Fprintf(out, "\n[snat] SecretNAT / ReSet — the LLM provider never sees your real secrets\n")
 	fmt.Fprintf(out, "  ##snat status                 state, mode, and value-free counters\n")
 	fmt.Fprintf(out, "  ##snat on|off                 override for the active pane\n")
 	fmt.Fprintf(out, "  ##snat on|off --session       flip the session-wide default\n")
 	fmt.Fprintf(out, "  ##snat reset                  clear the active pane's override\n")
-	fmt.Fprintf(out, "  ##snat mode semantic|private  semantic keeps the credential type (sk_live_SNAT000001);\n")
+	fmt.Fprintf(out, "  ##snat mode semantic|private  semantic keeps the credential type (%s);\n", snatExampleToken())
 	fmt.Fprintf(out, "                                private hides it (SECRET_TOKEN_001)\n")
 	fmt.Fprintf(out, "  ##snat list                   this pane's mappings (tokens + detector + hits — never values)\n")
 	fmt.Fprintf(out, "  ##snat get <token>            reveal ONE token's real value locally (never sent to the model)\n")

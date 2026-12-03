@@ -87,6 +87,7 @@ func TestBoardCmdKeepsCallerIDAndThread(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("command refused: %+v", resp)
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 	_, payloads := boardTraffic.seen()
 	if len(payloads) != 1 {
@@ -149,6 +150,7 @@ func TestBoardAckIsFiledOnTheCommandThread(t *testing.T) {
 	if resp == nil || !resp.OK {
 		t.Fatalf("ack refused: %+v", resp)
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 	_, payloads := boardTraffic.seen()
 	if len(payloads) != 1 {

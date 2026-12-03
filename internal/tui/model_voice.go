@@ -31,13 +31,11 @@ func (m *Model) initVoice() {
 	if !m.cfg.Voice.Enabled {
 		return
 	}
-	if strings.TrimSpace(m.cfg.VoiceControl.APIKey) == "" {
-		if m.logger != nil {
-			m.logger.Warn("voice prompting enabled but [voice_control] api_key is empty; disabling")
-		}
-		return
-	}
-	tr, err := voice.NewTranscriber(m.cfg.VoiceControl.TTSProviderName, m.cfg.VoiceControl.APIKey, m.cfg.Voice.Language)
+	// VO (ledger 443): local whisper.cpp by default; a cloud provider only with
+	// voice_control.cloud_audio, its key by env name.
+	vc := m.cfg.VoiceControl
+	tr, err := voice.New(voice.Settings{Provider: vc.TTSProviderName, APIKey: vc.APIKey, APIKeyEnv: vc.APIKeyEnv,
+		Language: m.cfg.Voice.Language, LocalBin: vc.LocalBin, LocalModel: vc.LocalModel, CloudAudio: vc.CloudAudio})
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Warn("voice prompting disabled", "error", err)

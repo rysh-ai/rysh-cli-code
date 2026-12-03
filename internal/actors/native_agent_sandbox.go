@@ -42,7 +42,7 @@ const (
 // would put them back on for a sandboxed agent.
 func paneMetaReserved(key string) string {
 	if strings.HasPrefix(key, metaAgentSandbox) {
-		return fmt.Sprintf("meta key %q is reserved: it is set only by ##claude --sandbox", key)
+		return fmt.Sprintf("meta key %q is reserved: it is set only by ##claude, ##codex or ##acp --sandbox", key)
 	}
 	if domain.IsPaneAgentProfileKey(key) {
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##pane profile", key)
@@ -108,7 +108,7 @@ func nativeAgentSandboxed(s nativeAgentSpec, cmd string) string {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return refuse("the pane's rysh directory is unknown; re-run ##claude --sandbox " + s.Sandbox)
 	}
-	return agentenv.SandboxedTypedLine(kind, s.Sandbox, dir, ws, cmd)
+	return agentenv.SandboxedTypedLine(kind, s.Sandbox, dir, ws, cmd, s.SandboxBusDataDir)
 }
 
 // claudeSandboxSessionExists is claudeSessionExists for a sandboxed pane: its
@@ -188,12 +188,41 @@ func resolveNativeAgentSandbox(flag string, noSandbox bool, sticky string, set s
 // nativeSandboxPolicy is what the restore sweep needs to honour a workspace's
 // sandbox posture for panes that were started unsandboxed.
 type nativeSandboxPolicy struct {
-	RyshDir  string
-	Settings sandbox.Settings
-	Err      error
+	RyshDir string
+	// BusDataDir is the daemon's own bus store (design 101 PM-3b).
+	BusDataDir string
+	Settings   sandbox.Settings
+	Err        error
+	// ProxyStrict: the workspace proxy is strict (T3-1), so a restore does
+	// not bring back an agent the proxy cannot govern.
+	ProxyStrict bool
+	// ProxyAdapted reports whether [proxy] adapters names a CLI (T3-1 (a):
+	// strict restores ##grok when the grok adapter governs it); nil is none.
+	ProxyAdapted func(binary string) bool
+	// ProxyAdapterLogin is why a pane's adapter home cannot govern a CLI, or
+	// "" (GH-1: a login in it); nil checks nothing.
+	ProxyAdapterLogin func(paneID, binary string) string
 }
 
 // nativeAgentNotStarted is a pane line that starts nothing and says why.
 func nativeAgentNotStarted(why string) string {
 	return "printf '%s\\n' " + shellQuoteAnyShell("rysh: "+why+" (the agent was not started)") + " >&2"
+}
+
+// sandboxBusDataDir is this daemon's bus store, absolute, for sandboxed launch
+// lines (design 101 PM-3b): nats.data_dir, else <RyshDir>/nats (config's
+// default). "" when neither is known.
+func (w *WorkspaceActor) sandboxBusDataDir() string {
+	d := w.cfg.NATS.DataDir
+	if d == "" {
+		if w.cfg.RyshDir == "" {
+			return ""
+		}
+		d = filepath.Join(w.cfg.RyshDir, "nats")
+	}
+	abs, err := filepath.Abs(d)
+	if err != nil {
+		return ""
+	}
+	return abs
 }

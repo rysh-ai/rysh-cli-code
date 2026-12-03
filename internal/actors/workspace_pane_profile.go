@@ -139,7 +139,7 @@ func (w *WorkspaceActor) handlePaneProfileCommand(out *strings.Builder, args []s
 }
 
 func (w *WorkspaceActor) sendPaneMeta(paneID, key, value string) {
-	_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetMeta{Key: key, Value: value})
+	_ = sendPaneMetaAsDaemon(w.pub, paneID, key, value)
 }
 
 // paneProfileDir is the pane-profiles directory, resolved exactly as the

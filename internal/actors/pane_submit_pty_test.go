@@ -12,7 +12,7 @@ import (
 func readWithin(t *testing.T, r *os.File, d time.Duration) string {
 	t.Helper()
 	if err := r.SetReadDeadline(time.Now().Add(d)); err != nil {
-		t.Skipf("read deadlines unsupported: %v", err)
+		t.Skipf("SKIP (NOT a pass): read deadlines unsupported: %v", err)
 	}
 	buf := make([]byte, 256)
 	n, err := r.Read(buf)
@@ -20,6 +20,31 @@ func readWithin(t *testing.T, r *os.File, d time.Duration) string {
 		t.Fatalf("read: %v", err)
 	}
 	return string(buf[:n])
+}
+
+// closeAfterSubmits closes the pipe standing in for p's PTY once p's submit
+// queue has run everything handed to it. Closed first, a queued write fails
+// into reportShellWriteError, which publishes, and these panes have no
+// publisher: on Windows (G10) readWithin skipped, the deferred close beat the
+// queued write, and the nil publisher panicked the whole package run.
+func closeAfterSubmits(t *testing.T, p *PaneActor, r, w *os.File) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.submitQ.mu.Lock()
+		idle := !p.submitQ.running
+		p.submitQ.mu.Unlock()
+		if idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("the submit queue was still writing after 5s")
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = r.Close()
+	_ = w.Close()
 }
 
 // readNWithin accumulates reads from r until it holds n bytes. Pipe reads can
@@ -48,11 +73,11 @@ func TestSubmitToPTYUsesCarriageReturn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	defer func() { _ = r.Close(); _ = w.Close() }()
 
 	// A plain pipe has no foreground process group, so computeInteractive falls
 	// back to the VTerm heuristics — all off here, i.e. a shell at its prompt.
 	p := &PaneActor{ptyFile: w}
+	defer closeAfterSubmits(t, p, r, w)
 	p.submitToPTY("echo hi")
 	if got, want := readNWithin(t, r, len("echo hi\r"), time.Second), "echo hi\r"; got != want {
 		t.Fatalf("shell submit wrote %q, want %q", got, want)
@@ -67,9 +92,9 @@ func TestSubmitToPTYDefersEnterForInteractivePane(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	defer func() { _ = r.Close(); _ = w.Close() }()
 
 	p := &PaneActor{ptyFile: w, rawMode: true} // alt screen ⇒ interactive
+	defer closeAfterSubmits(t, p, r, w)
 	p.submitToPTY("fix the tests")
 	if got, want := readWithin(t, r, time.Second), "fix the tests"; got != want {
 		t.Fatalf("interactive submit wrote %q first, want %q with no terminator", got, want)
@@ -88,9 +113,9 @@ func TestSubmitToPTYKeepsBackToBackCommandsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	defer func() { _ = r.Close(); _ = w.Close() }()
 
 	p := &PaneActor{ptyFile: w, rawMode: true}
+	defer closeAfterSubmits(t, p, r, w)
 	p.submitToPTY("first")
 	p.submitToPTY("second")
 

@@ -20,6 +20,9 @@ func TestCompanyWorkspaceConfigRoundTrip(t *testing.T) {
 	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := TrustWorkspace(ryshDirForConfig(path), path); err != nil { // the user's own file (WT-3; ledger 368: upstream is gated)
+		t.Fatal(err)
+	}
 	if err := SetUpstreamConnection(path, "https://letchat.ai", "rysh_key123", "11111111-1111-1111-1111-111111111111"); err != nil {
 		t.Fatalf("SetUpstreamConnection: %v", err)
 	}

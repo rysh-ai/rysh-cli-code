@@ -72,15 +72,6 @@ func (w *WorkspaceActor) handleConfigLoad(o ryshOut, paneID, arg string) {
 	} else {
 		path = configLoadExpandPath(arg)
 	}
-	binding, err := config.ReadCompanyBinding(path)
-	if err != nil {
-		o.Header("config load failed")
-		o.Row("  %v", err)
-		o.Row("  nothing changed")
-		w.failRysh("config load: %v", err)
-		return
-	}
-
 	// The session's own config file: write the binding there so the next
 	// start of this session comes up bound without the command. Loading the
 	// session's own file (rysh started in ~/Downloads, say) skips the write.
@@ -91,6 +82,15 @@ func (w *WorkspaceActor) handleConfigLoad(o ryshOut, paneID, arg string) {
 	sameFile := false
 	if abs, aerr := filepath.Abs(path); aerr == nil && abs == cfgFile {
 		sameFile = true
+	}
+	// HF2-a: a key reference resolves only in the session's own, trusted file.
+	binding, err := config.ReadCompanyBinding(path, sameFile && !w.workspaceUntrustedNow())
+	if err != nil {
+		o.Header("config load failed")
+		o.Row("  %v", err)
+		o.Row("  nothing changed")
+		w.failRysh("config load: %v", err)
+		return
 	}
 	// The key goes into the session's secrets tier and the YAML gets only the
 	// ${RYSH_UPSTREAM_API_KEY} reference (CD2). Loading the session's own file
@@ -104,12 +104,14 @@ func (w *WorkspaceActor) handleConfigLoad(o ryshOut, paneID, arg string) {
 		if !sameFile {
 			if _, serr := os.Stat(cfgFile); errors.Is(serr, fs.ErrNotExist) {
 				header := "# rysh.config.yaml — written by ##config load on " + time.Now().UTC().Format(time.RFC3339) + "\n"
+				keepTrust := config.KeepTrustAcrossOwnWrite(ryshDir, cfgFile) // rysh's own write (WT-3)
 				if werr := os.WriteFile(cfgFile, []byte(header), 0o600); werr != nil {
 					o.Header("config load failed")
 					o.Row("  could not create %s: %v", cfgFile, werr)
 					w.failRysh("config load: %v", werr)
 					return
 				}
+				keepTrust()
 			}
 		}
 		p, werr := config.WriteCompanyBinding(cfgFile, ryshDir, binding)

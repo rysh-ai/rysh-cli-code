@@ -116,13 +116,15 @@ func TestRecordResolvePath(t *testing.T) {
 	if got := (RecordSpec{Path: "clips/run.mp4"}).ResolvePath(out, "scout", at); got != filepath.Join(out, "clips", "run.mp4") {
 		t.Errorf("relative path = %q", got)
 	}
-	// Absolute file → used as-is.
-	if got := (RecordSpec{Path: "/videos/run.mp4"}).ResolvePath(out, "scout", at); got != "/videos/run.mp4" {
-		t.Errorf("absolute path = %q", got)
+	// Absolute file → used as-is (absolute on every OS, WIN-T).
+	videos := filepath.Join(t.TempDir(), "videos")
+	if abs := filepath.Join(videos, "run.mp4"); (RecordSpec{Path: abs}).ResolvePath(out, "scout", at) != abs {
+		t.Errorf("absolute path = %q", (RecordSpec{Path: abs}).ResolvePath(out, "scout", at))
 	}
 	// Directory-like (no extension) → generated filename inside it.
-	got = RecordSpec{Path: "/videos/scout"}.ResolvePath(out, "scout", at)
-	if !strings.HasPrefix(got, "/videos/scout/") || !strings.HasSuffix(got, ".mp4") {
-		t.Errorf("dir-like path = %q, want a .mp4 inside /videos/scout", got)
+	dirLike := filepath.Join(videos, "scout")
+	got = RecordSpec{Path: dirLike}.ResolvePath(out, "scout", at)
+	if !strings.HasPrefix(got, dirLike+string(filepath.Separator)) || !strings.HasSuffix(got, ".mp4") {
+		t.Errorf("dir-like path = %q, want a .mp4 inside %s", got, dirLike)
 	}
 }

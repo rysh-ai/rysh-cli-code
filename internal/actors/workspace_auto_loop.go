@@ -9,6 +9,7 @@ import (
 
 	"github.com/asynkron/protoactor-go/actor"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/autoplan"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
@@ -77,7 +78,7 @@ func (w *WorkspaceActor) startAutoLoop(out *strings.Builder, label, recipeName, 
 		// session defaults), on a self-contained provider config. SecretNAT
 		// wraps it so judge prompts (which embed pane output) never carry
 		// real secrets to the provider.
-		judge:       w.snatSimpleProvider(provider.NewOverride(judgeConfig(w.cfg), spec.JudgeModel, spec.JudgeEffort)),
+		judge:       seatUsageProvider(w.pub, execID, msg.SeatJudge, w.snatSimpleProvider(provider.NewOverride(judgeConfig(w.cfg), spec.JudgeModel, spec.JudgeEffort))),
 		historyPath: filepath.Join(w.browserWorkDir(), ".rysh", "automations", "run-history.jsonl"),
 		rearm:       rearm,
 		dispatch:    dispatch,
@@ -179,5 +180,75 @@ func (w *WorkspaceActor) loopPaneDispatchFunc(paneID string) func(string) {
 			&msg.MsgWebPromptDispatched{PaneID: paneID, Prompt: prompt})
 		_ = pub.Send(msg.T("pane", paneID, "inbox"),
 			&msg.MsgPaneSubmitInput{Text: prompt, Mode: "prompt"})
+	}
+}
+
+// autoPlanFor resolves the planner seat (G14) for one run: recipe >
+// automation.<kind>.loop > automation.loop. on is false when no tier has a
+// plan: block (today's path). ok is false, with the reason in out, when the
+// run must not start: a plan without a model, or a kind whose dispatch path
+// is not routed yet (web) — a routed recipe never runs silently unrouted.
+func (w *WorkspaceActor) autoPlanFor(out *strings.Builder, label string, a *webauto.Automation, kindLoop *webauto.LoopConfig) (plan webauto.PlanConfig, on, ok bool) {
+	plan, on, err := webauto.ResolvePlan(a.Loop, kindLoop, w.cfg.Automation.Loop)
+	if err != nil {
+		fmt.Fprintf(out, "\n[%s] %v\n", label, err)
+		w.failRysh("%v", err)
+		return webauto.PlanConfig{}, on, false
+	}
+	if on && label == "web" {
+		fmt.Fprintf(out, "\n[%s] plan: planner/worker routing is not available for web recipes yet — remove the plan: block to run it\n", label)
+		w.failRysh("plan: planner/worker routing is not available for web recipes yet")
+		return webauto.PlanConfig{}, on, false
+	}
+	return plan, on, true
+}
+
+// startAutoPlan spawns the AutoPlanActor for a routed run (G14). Nothing is
+// dispatched here: the actor plans first, then rearms and dispatches one
+// step at a time through rearm/dispatch (built by the caller exactly as for
+// a loop).
+func (w *WorkspaceActor) startAutoPlan(out *strings.Builder, label, recipeName, execID, sourcePaneID, outputDir, goal string,
+	a *webauto.Automation, kindLoop *webauto.LoopConfig, plan webauto.PlanConfig, rearm func(), dispatch func(prompt string)) {
+
+	if pid, ok := w.autoLoops[execID]; ok { // replace a stale supervisor only
+		w.actorSystem.Root.Stop(pid)
+		delete(w.autoLoops, execID)
+	}
+	if w.autoLoops == nil {
+		w.autoLoops = make(map[string]*actor.PID)
+	}
+	// The judge seat is the loop's (loop.while.model/effort, same tiers); the
+	// planner seat is plan.model/effort. Both are wrapped in SecretNAT: their
+	// prompts carry pane output.
+	whileSpec, _ := a.ResolveWhileWith(kindLoop, webauto.RunBudget{})
+	if whileSpec.JudgeModel == "" {
+		whileSpec.JudgeModel = webauto.DefaultJudgeModel
+	}
+	p := &AutoPlanActor{
+		label: label, recipeName: recipeName, execID: execID, sourcePaneID: sourcePaneID,
+		outputDir: outputDir, goal: goal,
+		limits:       autoplan.Limits{MaxSteps: plan.MaxSteps, MaxReplans: plan.MaxReplans, StepAttempts: plan.StepAttempts},
+		planner:      seatUsageProvider(w.pub, execID, msg.SeatPlanner, w.snatSimpleProvider(provider.NewOverride(judgeConfig(w.cfg), plan.Model, plan.Effort))),
+		judge:        seatUsageProvider(w.pub, execID, msg.SeatJudge, w.snatSimpleProvider(provider.NewOverride(judgeConfig(w.cfg), whileSpec.JudgeModel, whileSpec.JudgeEffort))),
+		pub:          w.pub,
+		nc:           w.nc,
+		rearm:        rearm,
+		dispatch:     dispatch,
+		notify:       a.Notify,
+		workspacePID: w.selfPID,
+		historyPath:  filepath.Join(w.browserWorkDir(), ".rysh", "automations", "run-history.jsonl"),
+	}
+	pid := w.actorSystem.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return p }))
+	w.autoLoops[execID] = pid
+
+	effort := ""
+	if plan.Effort != "" {
+		effort = " (effort " + plan.Effort + ")"
+	}
+	fmt.Fprintf(out, "[%s] plan: planner %s%s, at most %d steps, %d attempt(s) per step, %d re-plan(s); each step runs on this %s's own model\n",
+		label, plan.Model, effort, plan.MaxSteps, plan.StepAttempts, plan.MaxReplans, label)
+	fmt.Fprintf(out, "[%s] plan: ##auto %s status shows the step; ##auto %s stop ends the run after the in-flight step\n", label, label, label)
+	if !provider.HasUsage(p.planner) || !provider.HasUsage(p.judge) {
+		fmt.Fprintf(out, "[%s] plan: this provider does not report tokens, so the planner and judge calls are not in ##cost (the API provider reports them)\n", label)
 	}
 }

@@ -231,7 +231,7 @@ func InstallFromDir(srcDir, ryshDir string, opts Options) (*Manifest, []string, 
 	}
 
 	if m.Sensitive() && !opts.Force && !opts.Yes {
-		return m, warnings, fmt.Errorf("package requests sensitive capabilities (git_commit and/or env secrets) and is unsigned; re-run with --yes to accept or --force")
+		return m, warnings, &ConsentError{Manifest: m, Summary: m.ConsentSummary()}
 	}
 
 	typeDir, _ := TypeDir(m.Type)

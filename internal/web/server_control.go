@@ -115,6 +115,9 @@ func (s *Server) registerControlAPI(r gin.IRouter) {
 	api.GET("/status", s.handleControlStatus)
 	api.GET("/humanoids", s.handleControlHumanoids)
 	api.GET("/pairings", s.handleControlPairings)
+	api.GET("/panes/:pane/checkpoints", s.handleCheckpointList) // SC-E4
+	api.GET("/archived", s.handleArchivedPanes)                 // ARCH
+	api.GET("/usage-history", s.handleUsageHistory)             // design 096 H-4
 
 	// --- mutating (control mode only) ---
 	ctl := api.Group("", s.requireControl())
@@ -126,6 +129,9 @@ func (s *Server) registerControlAPI(r gin.IRouter) {
 	ctl.POST("/humanoids/deactivate", s.handleHumanoidDeactivate)
 	ctl.POST("/humanoids/governance", s.handleHumanoidGovernance)
 	ctl.POST("/humanoids/reply-mode", s.handleHumanoidReplyMode)
+	ctl.POST("/panes/:pane/checkpoints/:n/restore", s.handleCheckpointRestore) // SC-E4
+	ctl.POST("/panes/:pane/archive", s.handlePaneArchive)                      // ARCH
+	ctl.POST("/panes/:pane/unarchive", s.handlePaneUnarchive)                  // ARCH
 }
 
 // handleControlStatus reports whether control mode is enabled — the frontend

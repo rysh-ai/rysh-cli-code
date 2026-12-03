@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: RyshAI.Rysh
+PackageVersion: 0.2.22
+PackageLocale: en-US
+Publisher: PeraLabs Ltd (Rysh AI)
+PublisherUrl: https://rysh.ai
+PackageName: rysh
+PackageUrl: https://rysh.ai
+License: Proprietary (ry End User Licence Agreement, EULA.txt in the zip)
+Copyright: Copyright (c) 2026 PeraLabs Ltd (trading as Rysh AI)
+ShortDescription: Agentic development environment (rysh.ai private build)
+Moniker: ry
+Tags:
+  - cli
+  - terminal
+  - agents
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

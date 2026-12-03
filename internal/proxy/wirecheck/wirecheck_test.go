@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,9 @@ func fakeCLI(t *testing.T, binary, mode string) {
 		t.Fatalf("executable: %v", err)
 	}
 	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		binary += ".exe" // PATH lookup there finds only PATHEXT names
+	}
 	link := filepath.Join(dir, binary)
 	if err := os.Symlink(self, link); err != nil {
 		t.Fatalf("symlink: %v", err)

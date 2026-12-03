@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // definitelyDeadPID is far above any platform's pid_max, so Signal(0) against it
@@ -119,7 +121,7 @@ func TestList_ReconcilesDeadDaemon(t *testing.T) {
 // TestTerminate_Graceful verifies a process that honours SIGTERM is stopped
 // without escalating to SIGKILL.
 func TestTerminate_Graceful(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
+	cmd := exec.Command(wintest.NeedTool(t, "sleep"), "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep: %v", err)
 	}
@@ -176,7 +178,11 @@ func TestTerminate_EscalatesToSIGKILL(t *testing.T) {
 
 	// It ignored SIGTERM, so Terminate must have waited out the full grace before
 	// escalating to SIGKILL — proving the escalation path actually ran.
-	if elapsed < grace {
+	// Windows has no SIGTERM: Terminate ends the process at once there
+	// (hasGracefulSignal false), so there is no escalation to time (G10).
+	if !hasGracefulSignal {
+		t.Logf("%s: the grace wait before the kill (no SIGTERM on windows)", wintest.NotChecked)
+	} else if elapsed < grace {
 		t.Errorf("Terminate returned in %s, < grace %s — SIGTERM killed it, escalation not exercised", elapsed, grace)
 	}
 	waitReaped(t, reaped)

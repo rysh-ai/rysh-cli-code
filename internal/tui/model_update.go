@@ -112,6 +112,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if pane != nil && pane.MouseEnabled {
+				// A left-button drag selects and copies text in rysh, as it does
+				// in every other pane; claude turns mouse tracking on, so without
+				// this every drag went to claude and nothing was ever copied.
+				// Plain clicks, the wheel, hover and other buttons still reach
+				// the program, and Alt hands a drag to the program instead.
+				if next, cmd, ok := m.rawPaneSelectMouse(msg); ok {
+					return next, cmd
+				}
 				return m.forwardRawMouse(msg)
 			}
 			// Mouse tracking not enabled — fall through to normal mouse handling
@@ -538,6 +546,17 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// later lone Esc doesn't combine into a false mode-switch gesture.
 		return m.handleRawEscReset(msg)
 
+	case approvalResolvedMsg:
+		// Only the open dialog for THIS request closes (C6); the TUI's own
+		// answer already cleared it, so it arrives here as a no-op.
+		if m.pendingApproval != nil && m.pendingApproval.RequestID == msg.RequestID {
+			m.pendingApproval, m.approvalPaneID = nil, ""
+			m.mode = modeNormal
+			m.syncPaneInputFocus()
+			return m, tea.Batch(m.refreshCmd(), m.listenApprovalRequests(), m.listenApprovalResolved())
+		}
+		return m, m.listenApprovalResolved()
+
 	case approvalRequestMsg:
 		if msg.Request != nil {
 			// Only enter TUI approval mode for real panes (present in snapshot).
@@ -618,7 +637,23 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rehydrateSnapshot()
 		// Output for panes in other tabs is kept current but is not on screen.
 		m.viewSkip = !m.batchTouchesVisiblePane(msg.items)
+		ids := make([]string, 0, len(msg.items))
+		for _, it := range msg.items {
+			ids = append(ids, it.paneID)
+		}
+		if m.noteOutput(ids, time.Now()) {
+			return m, tea.Batch(m.listenContentCmd(), activityTickCmd())
+		}
 		return m, m.listenContentCmd()
+
+	case activityTickMsg:
+		// TUI-ACT: one step of the collapsed-pane name animation; the ticker
+		// stops itself once no collapsed pane has printed for 2 s (that last
+		// frame redraws the plain names).
+		if m.activityTick(time.Now()) {
+			return m, activityTickCmd()
+		}
+		return m, nil
 
 	case mcpStatusMsg:
 		// A live MCP server state transition (follow-up 6b). Fold it into the
@@ -897,6 +932,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{m.listenRawDirtyCmd()}
 		if c := m.scheduleRawFetch(); c != nil {
 			cmds = append(cmds, c)
+		}
+		if m.noteOutput(msg.paneIDs, time.Now()) {
+			cmds = append(cmds, activityTickCmd())
 		}
 		m.viewSkip = true
 		return m, tea.Batch(cmds...)
@@ -1415,6 +1453,11 @@ func (m Model) updateStackMode(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// mode so further digits/arrows can be pressed (esc|. exits).
 		idx := int(msg.String()[0] - '1')
 		m.sendMsg(&msgpkg.MsgStackedPaneSelect{Index: idx})
+		return m, m.refreshCmd()
+	case "s":
+		// TUI-PREV: jump to this stack's previously active pane (Alt+Tab
+		// style); 's' again toggles back. Stays in stack mode.
+		m.sendMsg(&msgpkg.MsgStackedPaneRotate{Direction: msgpkg.DirLast})
 		return m, m.refreshCmd()
 	}
 	return m, nil

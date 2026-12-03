@@ -4,12 +4,14 @@ package actors
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/courier"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
@@ -72,6 +74,16 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 	if paneID == "" {
 		fmt.Fprintf(out, "##%s: no active pane\n", kind)
 		return fmt.Errorf("##%s: no active pane", kind)
+	}
+	// --steerable (N3-CX Codex): rysh's flag, never the CLI's, never in agent.args;
+	// checked before any other kind takes its own path.
+	args, steerable := nativeAgentStripSteerable(args)
+	if steerable && kind != nativeAgentCodex {
+		fmt.Fprintf(out, "##%s: %s is for ##codex only\n  nothing was started and nothing was changed\n", kind, nativeAgentSteerableFlag)
+		return fmt.Errorf("##%s: %s is codex-only", kind, nativeAgentSteerableFlag)
+	}
+	if isSimpleAgent(kind) {
+		return w.handleSimpleAgentCommand(out, paneID, kind, args)
 	}
 
 	// `##claude account …` switches the subscription every claude launch uses
@@ -163,6 +175,20 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 	if prog := w.nativeAgentForeground(paneID); prog != "" {
 		fmt.Fprintf(out, "##%s: this pane is already running %q — exit it first, or open a new pane\n", kind, prog)
 		return fmt.Errorf("##%s: pane is running %s", kind, prog)
+	}
+
+	// SC-E3: the agent limits, before anything changes.
+	parent := nativeAgentParent(w.cliFrom, paneID)
+	if lim := w.cfg.Agents; lim.MaxAgentPanes > 0 || lim.MaxChildren > 0 {
+		panes, perr := w.ansaRouterFor().tr.Panes()
+		if perr != nil {
+			fmt.Fprintf(out, "##%s: cannot count agent panes for the agents: limits: %v\n  nothing was started and nothing was changed\n", kind, perr)
+			return fmt.Errorf("##%s: %v", kind, perr)
+		}
+		if why := agentLimitRefusal(panes, parent, paneID, lim); why != "" {
+			fmt.Fprintf(out, "##%s: %s\n  nothing was started and nothing was changed\n", kind, why)
+			return fmt.Errorf("##%s: %s", kind, why)
+		}
 	}
 
 	snap := w.paneSnapshotByID(paneID)
@@ -271,17 +297,38 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		account, accountNote = w.claudeAccountRefresh(paneID)
 	}
 
-	spec := nativeAgentSpec{Kind: kind, SessionID: sid, Args: extraArgs, Resume: resume, PromptFile: staged}
+	spec := nativeAgentSpec{Kind: kind, SessionID: sid, Args: extraArgs, Resume: resume, PromptFile: staged, Mode: agentModeFromMeta(meta)}
 	if sbxProfile != "" {
 		spec.Sandbox, spec.SandboxRyshDir, spec.Workspace = sbxProfile, w.cfg.RyshDir, cwd
+		spec.SandboxBusDataDir = w.sandboxBusDataDir()
 	}
+	var cxs codexSteerLaunch
+	switch {
+	case kind != nativeAgentCodex:
+	case steerable && sbxProfile != "":
+		forgetCodexSteerServer(paneID)
+		cxs = codexSteerLaunch{Meta: [][2]string{{courier.MetaCodexAppServer, ""}}, Note: "off (not under --sandbox): messages reach codex on its next turn"}
+	case steerable:
+		cxs = prepareCodexSteerLaunch(w.cfg.RyshDir, paneID)
+	default:
+		// A plain ##codex: any earlier --steerable server of this pane is gone.
+		forgetCodexSteerServer(paneID)
+		cxs = codexSteerLaunch{Meta: [][2]string{{courier.MetaCodexAppServer, ""}}}
+	}
+	spec.CodexSteer = cxs
 	// No cd at launch: the pane's shell is already where the user put it. See
 	// nativeAgentCommand.
 	command := nativeAgentCommand(spec)
 
 	w.stampNativeAgentMeta(paneID, kind, cwd, extraArgs, sid, fresh || freshSession, promptPath)
+	if parent != "" {
+		_ = sendPaneMetaAsDaemon(w.pub, paneID, metaAgentParent, parent)
+	}
 	for _, kv := range nativeAgentSandboxMeta(sbxProfile, w.cfg.RyshDir) {
-		_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetMeta{Key: kv[0], Value: kv[1]})
+		_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1])
+	}
+	for _, kv := range cxs.Meta {
+		_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1]) // reserved: granted
 	}
 	if err := w.sendPaneExec(paneID, command); err != nil {
 		dropStaged()
@@ -291,6 +338,19 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 
 	if kind == nativeAgentCodex {
 		w.scheduleCodexDiscovery(paneID, cwd, time.Now(), codexDiscoverRetries)
+	}
+	if cxs.Handoff != "" {
+		pub := w.pub
+		go func() {
+			meta, err := adoptCodexSteerHandoff(paneID, cxs.Handoff, codexSteerHandoffTimeout)
+			if err != nil {
+				slog.Info("codex: mid-turn delivery off for this pane", "pane", paneID, "err", err)
+				return
+			}
+			for _, kv := range meta {
+				_ = sendPaneMetaAsDaemon(pub, paneID, kv[0], kv[1]) // reserved: granted
+			}
+		}()
 	}
 
 	verb := "starting"
@@ -326,6 +386,13 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		fmt.Fprintf(out, "                (one-shot: not stored in agent.args, never replayed on restore)\n")
 	}
 	fmt.Fprintf(out, "  approvals  : %s\n", nativeAgentApprovalNote(kind, extraArgs))
+	if cxs.Note != "" {
+		fmt.Fprintf(out, "  mid-turn   : %s\n", cxs.Note)
+		fmt.Fprintf(out, "  restore    : after a restart codex comes back without mid-turn delivery; run ##codex --steerable to turn it back on\n")
+	}
+	if parent != "" {
+		fmt.Fprintf(out, "  started by : pane %s (as reported by the caller)\n", parent)
+	}
 	if account != "" {
 		fmt.Fprintf(out, "  account    : %s (##claude account)\n", account)
 	}
@@ -346,11 +413,26 @@ func nativeAgentApprovalNote(kind, extraArgs string) string {
 	if nativeAgentHasApprovalFlag(kind, strings.Fields(extraArgs)) {
 		return "yours — from the flags you passed"
 	}
-	flag := claudeAutonomyFlag
-	if nativeAgentKind(kind) == nativeAgentCodex {
-		flag = codexAutonomyFlag
+	switch nativeAgentKind(kind) {
+	case nativeAgentCodex:
+		return "off — launched with " + codexAutonomyFlag
+	case nativeAgentCursor:
+		return "off — launched with " + cursorAutonomyFlag
+	case nativeAgentOpenCode:
+		return "opencode's own permission settings (opencode.json); rysh adds no flag"
+	case nativeAgentGrok, nativeAgentKiro, nativeAgentAntigravity:
+		return "on — " + simpleAgentBinary(kind) + " asks before its tools run; rysh adds no bypass flag"
+	case nativeAgentACP:
+		return "on — the agent asks, and rysh asks you in this pane (Enter = reject); rysh grants no file or terminal access of its own, but the agent runs as you and its own tools can still read and write files: it is not sandboxed"
+	case nativeAgentPi:
+		// pi-mono docs/security.md: no approval before tool calls, no sandbox.
+		return "off — pi has no approval step: it runs its tools as you without asking, with no sandbox; rysh adds no flag (to confine it, use a rysh Sandbox: rysh sandbox create)"
+	case nativeAgentMuse:
+		return "on — muse asks by its own permission profile (Auto-review unless you set another); rysh adds no --yolo"
+	case nativeAgentFx:
+		return "on — fx uses its own permission mode (auto unless you set another; --ask asks before every tool); rysh adds no --full-access"
 	}
-	return "off — launched with " + flag
+	return "off — launched with " + claudeAutonomyFlag
 }
 
 // nativeAgentCwdNote explains a cwd that did not come from the shell itself, so
@@ -375,8 +457,10 @@ func nativeAgentCwdNote(source string) string {
 // empty pane.
 func (w *WorkspaceActor) stampNativeAgentMeta(paneID, kind, cwd, extraArgs, sid string, fresh bool, promptFrom string) {
 	for _, kv := range nativeAgentMeta(kind, cwd, extraArgs, sid, fresh, promptFrom) {
-		_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetMeta{Key: kv[0], Value: kv[1]})
+		// The session ids among them are reserved (PM-3d): granted.
+		_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1])
 	}
+	w.noteAgentStarted(paneID) // A1
 }
 
 // nativeAgentMeta is the stamp as key/value pairs, in the order they are sent.
@@ -398,6 +482,9 @@ func nativeAgentMeta(kind, cwd, extraArgs, sid string, fresh bool, promptFrom st
 		// user stopped asking for.
 		{metaAgentArgs, extraArgs},
 		{metaAgentPromptFrom, promptFrom},
+	}
+	if isSimpleAgent(kind) {
+		return out // no session id: see native_agent_simple.go
 	}
 	if kind == nativeAgentCodex {
 		if fresh {
@@ -460,9 +547,7 @@ func (w *WorkspaceActor) handleDiscoverCodexSession(m *msg.MsgDiscoverCodexSessi
 
 	id, ok := discoverCodexSession(codexSessionsDir(), m.Cwd, time.Unix(m.NotBefore, 0), w.claimedCodexSessions())
 	if ok {
-		_ = w.pub.Send(msg.T("pane", m.PaneID, "inbox"), &msg.MsgPaneSetMeta{
-			Key: metaCodexSessionID, Value: id,
-		})
+		_ = sendPaneMetaAsDaemon(w.pub, m.PaneID, metaCodexSessionID, id) // reserved (PM-3d)
 		return
 	}
 	if m.Retries > 1 {
@@ -511,6 +596,10 @@ func (w *WorkspaceActor) scheduleNativeAgentResume(delay time.Duration, retries 
 type nativeResumeDelivery struct {
 	PaneID  string
 	Command string
+	// Kind and SecretEnv are set when the line carries --secret-env: the
+	// one-shot files are staged just before it is typed (E1-CX).
+	Kind      string
+	SecretEnv []string
 }
 
 // resumableAgentPane reports whether the restart sweep owns this pane's agent.
@@ -525,6 +614,15 @@ type nativeResumeDelivery struct {
 // agent.args as well keeps the boundary: a pane that merely carries a fleet
 // role (a human's shell, a rysh in-daemon agent) has nothing to relaunch.
 func resumableAgentPane(p ansaPane) bool {
+	if strings.TrimSpace(p.meta(metaPaneArchived)) != "" {
+		// ARCH: archived until ##pane unarchive, which re-arms this sweep.
+		return false
+	}
+	if strings.TrimSpace(p.meta(boatMetaSandbox)) != "" {
+		// BP: this pane's agent runs in a Boat sandbox on the same session;
+		// starting it here too would fork the conversation.
+		return false
+	}
 	if strings.TrimSpace(p.meta(metaAgentNative)) != "" {
 		return true
 	}
@@ -603,6 +701,10 @@ func nativeResumePlanWith(
 		if p.meta(metaAgentKind) == "" {
 			kind = nativeAgentKind(p.meta("fleet.agent"))
 		}
+		if isSimpleAgent(kind) {
+			deliveries = append(deliveries, nativeResumeDelivery{PaneID: p.ID, Command: simpleAgentResumeLine(p, kind, pol), Kind: kind, SecretEnv: agentSecretNames(p.meta)})
+			continue
+		}
 		sid := nativeAgentSessionID(kind, p.ID, p.meta)
 		// A codex pane with no session id has NO CONVERSATION TO RESUME: codex
 		// records a session when the talking starts, so an id that never
@@ -656,11 +758,13 @@ func nativeResumePlanWith(
 				// directory finds nothing.
 				Cwd:    nativeAgentResumeCwd(p),
 				Resume: resume,
+				Mode:   agentModeFromMeta(p.meta),
 				// Design 066: a sandboxed pane comes back sandboxed, or not
 				// at all.
-				Sandbox:        sbx,
-				SandboxRyshDir: sbxDir,
-				Workspace:      nativeAgentResumeCwd(p),
+				Sandbox:           sbx,
+				SandboxRyshDir:    sbxDir,
+				SandboxBusDataDir: pol.BusDataDir,
+				Workspace:         nativeAgentResumeCwd(p),
 			}),
 		})
 	}
@@ -689,7 +793,7 @@ func (w *WorkspaceActor) handleResumeNativeAgents(m *msg.MsgResumeNativeAgents) 
 		w.nativeResumed = map[string]bool{}
 	}
 	set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
-	pol := nativeSandboxPolicy{RyshDir: w.cfg.RyshDir, Settings: set, Err: setErr}
+	pol := nativeSandboxPolicy{RyshDir: w.cfg.RyshDir, BusDataDir: w.sandboxBusDataDir(), Settings: set, Err: setErr, ProxyStrict: w.proxyStrict(), ProxyAdapted: w.cfg.Proxy.AdapterEnabled, ProxyAdapterLogin: w.proxyAdapterLogin}
 	deliveries, settled, pending := nativeResumePlanWith(panes, r.tr.Probe, claudeSessionExists, w.nativeResumed, pol)
 
 	for _, id := range settled {
@@ -700,7 +804,11 @@ func (w *WorkspaceActor) handleResumeNativeAgents(m *msg.MsgResumeNativeAgents) 
 		// pane at its shell; a delivery that succeeds but is retried leaves two
 		// agents resuming one session id, which is the worse of the two.
 		w.nativeResumed[d.PaneID] = true
+		if _, err := w.stageAgentSecrets(d.PaneID, d.Kind, d.SecretEnv); err != nil {
+			d.Command = nativeAgentNotStarted("##pane secret-env: " + err.Error())
+		}
 		_ = w.sendPaneExec(d.PaneID, d.Command)
+		w.noteAgentStarted(d.PaneID) // A1
 	}
 
 	if pending > 0 {

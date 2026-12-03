@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,6 +22,10 @@ type Browser struct {
 	cmd  *exec.Cmd
 	conn *websocket.Conn
 
+	// devToolsPort is the loopback port of the DevTools endpoint; the egress
+	// proxy never treats it as a pane port (design 120 S3b).
+	devToolsPort int
+
 	writeMu sync.Mutex // one CDP frame writer at a time
 
 	mu        sync.Mutex // guards nextID, pending, session/tab state
@@ -32,6 +38,18 @@ type Browser struct {
 	// ("" for headed launches). Close removes the pidfile so only orphaned
 	// Chromiums are ever swept.
 	pidFileDir string
+
+	// onEvent, when set, receives every CDP event (a frame with a method and
+	// no id). It runs on its own goroutine so a handler may issue calls
+	// (Fetch.continueRequest) without blocking the read loop that answers them.
+	onEvent func(method, sessionID string, params json.RawMessage)
+
+	// unwatchOwn stops the navigation guard's ownports subscription.
+	unwatchOwn func()
+	refreshMu  sync.Mutex // one intercept-pattern refresh at a time
+
+	// cast is the running screencast, if any (screencast.go).
+	cast *screencast
 
 	closed chan struct{}
 }
@@ -87,8 +105,21 @@ func (b *Browser) readLoop() {
 			return
 		}
 		var f cdpFrame
-		if json.Unmarshal(data, &f) != nil || f.ID == 0 {
-			continue // event or unparseable — rysh polls state, no event handling needed
+		if json.Unmarshal(data, &f) != nil {
+			continue
+		}
+		if f.ID == 0 && f.Method == "Page.screencastFrame" {
+			b.castFrame(f.SessionID, f.Params) // in order; acks without waiting
+			continue
+		}
+		if f.ID == 0 {
+			b.mu.Lock()
+			h := b.onEvent
+			b.mu.Unlock()
+			if h != nil && f.Method != "" {
+				go h(f.Method, f.SessionID, f.Params)
+			}
+			continue
 		}
 		b.mu.Lock()
 		ch, ok := b.pending[f.ID]
@@ -207,6 +238,7 @@ func (b *Browser) attach(targetID string) error {
 	b.sessionID = out.SessionID
 	b.targetID = targetID
 	b.mu.Unlock()
+	b.moveCast(out.SessionID)
 	// Bring it to the front so screenshots/interaction hit the visible tab.
 	_, _ = b.call("", "Target.activateTarget", map[string]any{"targetId": targetID})
 	return nil
@@ -246,6 +278,7 @@ func (b *Browser) CurrentTargetID() string {
 // after a short grace period. The headless pidfile is removed so the
 // orphan sweep never chases a browser that exited cleanly.
 func (b *Browser) Close() {
+	b.unguard()
 	_, _ = b.call("", "Browser.close", nil)
 	done := make(chan struct{})
 	go func() {
@@ -265,4 +298,21 @@ func (b *Browser) Close() {
 	if b.pidFileDir != "" {
 		removeHeadlessPidFile(b.pidFileDir)
 	}
+}
+
+// DevToolsPort is the loopback port the DevTools endpoint listens on (0 when
+// unknown).
+func (b *Browser) DevToolsPort() int { return b.devToolsPort }
+
+// wsPort is the port of a ws://host:port/... DevTools URL, 0 when it has none.
+func wsPort(wsURL string) int {
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(u.Port())
+	if err != nil || n <= 0 || n > 65535 {
+		return 0
+	}
+	return n
 }

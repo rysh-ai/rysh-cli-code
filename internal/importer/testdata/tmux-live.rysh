@@ -9,10 +9,57 @@ set -euo pipefail
 # The id of the newest tab: the last id= field that ##tab list printed.
 newest_tab() { printf '%s\n' "${RYSH_OUT:-}" | sed -n 's/.* id=\([^ ]*\).*/\1/p' | tail -n 1; }
 
+# The id of the session's only tab when it is still the one a new session
+# opens with ("tab-1", one pane), from ##tab list; empty otherwise.
+fresh_tab() {
+  local n id
+  n="$(printf '%s\n' "${RYSH_OUT:-}" | sed -n '/ id=.* panes=/p' | sed -n '$=')"
+  id="$(printf '%s\n' "${RYSH_OUT:-}" | sed -n 's/^[ >]*\[[0-9]*\] tab-1  *id=\([^ ]*\)  *panes=1 *$/\1/p')"
+  if [ "${n:-0}" -eq 1 ]; then printf '%s\n' "$id"; fi
+}
+
+# True when ##pane list --json showed one pane that nothing has run in yet.
+untouched_pane() {
+  case "${RYSH_OUT:-}" in
+    *'"id":'*'"id":'*) return 1 ;;
+    *'"program":'*) return 1 ;;
+    *'"status":"idle"'*) return 0 ;;
+  esac
+  return 1
+}
+
+# Waits until tab $1 has $2 panes (##new pane returns before its pane is up),
+# then keeps their ids in $pane_ids for pane_id: the ## lines after it
+# overwrite $RYSH_OUT.
+wait_panes() {
+  local tries=0
+  while :; do
+    ##pane list --tab $1
+    if [ "$(pane_count)" -ge "$2" ]; then pane_ids="$(pane_lines)"; return 0; fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 50 ] || { echo "rysh import: tab $1 has $(pane_count) of $2 panes; the panes were not named" >&2; return 1; }
+    sleep 0.2
+  done
+}
+
+# The panes ##pane list printed, one "[n] <name> id=<id>" line each, in lane
+# then stack order: the order the script created them in.
+pane_lines() { printf '%s\n' "${RYSH_OUT:-}" | sed -n 's/^[ >]*\[[0-9][0-9]*\] .* id=\([^ ]*\).*/\1/p'; }
+pane_count() { local n; n="$(pane_lines | sed -n '$=')"; printf '%s\n' "${n:-0}"; }
+pane_id() { printf '%s\n' "${pane_ids:-}" | sed -n "$1p"; }
+
 # tab 1: 2 lane(s), 3 pane(s)
-##new tab
 ##tab list
-t="$(newest_tab)"
+t="$(fresh_tab)"
+if [ -n "$t" ]; then
+  ##pane list --tab $t --json
+  untouched_pane || t=""
+fi
+if [ -z "$t" ]; then
+  ##new tab
+  ##tab list
+  t="$(newest_tab)"
+fi
 [ -n "$t" ] || { echo 'rysh import: could not find the new tab (run this file with rysh script)' >&2; exit 1; }
 name='api:editor'
 ##tab name $t $name
@@ -26,9 +73,13 @@ c='cd -- "$HOME"/'\''src/api/test'\'' && go test ./...'
 ##cmd stack --tab $t --lane 2 --pg 2 -- $c
 
 # tab 2: 1 lane(s), 1 pane(s)
-##new tab
 ##tab list
-t="$(newest_tab)"
+t=""
+if [ -z "$t" ]; then
+  ##new tab
+  ##tab list
+  t="$(newest_tab)"
+fi
 [ -n "$t" ] || { echo 'rysh import: could not find the new tab (run this file with rysh script)' >&2; exit 1; }
 name='api:server'
 ##tab name $t $name
@@ -36,9 +87,13 @@ c='cd -- "$HOME"/'\''src/api'\'' && make run'
 ##cmd stack --tab $t --lane 1 --pg 1 -- $c
 
 # tab 3: 1 lane(s), 3 pane(s)
-##new tab
 ##tab list
-t="$(newest_tab)"
+t=""
+if [ -z "$t" ]; then
+  ##new tab
+  ##tab list
+  t="$(newest_tab)"
+fi
 [ -n "$t" ] || { echo 'rysh import: could not find the new tab (run this file with rysh script)' >&2; exit 1; }
 name='notes:main'
 ##tab name $t $name

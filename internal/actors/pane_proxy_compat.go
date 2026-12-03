@@ -25,19 +25,20 @@ import (
 // advance which one that will be, and an adapter that only took effect when the
 // CLI was launched by rysh itself would miss the normal case entirely.
 func (p *PaneActor) proxyAdapterEnv(base string) []string {
+	if !adapterPaneName(p.id) {
+		slog.Warn("proxy: pane id is not a plain name, CLIs run unadapted", "pane", p.id)
+		return nil
+	}
 	var out []string
 	for _, name := range proxy.KnownCLIs() {
 		if !p.cfg.Proxy.AdapterEnabled(name) {
 			continue
 		}
 		prof, ok := proxy.ProfileFor(name)
-		if !ok {
+		if !ok || !prof.Governable() {
 			continue
 		}
-		dir := ""
-		if p.cfg.RyshDir != "" {
-			dir = filepath.Join(p.cfg.RyshDir, "proxy-adapters", name)
-		}
+		dir := proxyAdapterHome(p.cfg.RyshDir, name, p.id)
 		env, err := prof.AdaptSpawn(base+"/"+prof.Dialect+"/"+p.id, dir)
 		if err != nil {
 			// A broken adapter must not stop the pane from starting. The CLI
@@ -187,3 +188,48 @@ func (p *PaneActor) proxyServer() *proxy.Server { return proxy.Current() }
 // govWatch observation (noteForeground) and blanks the pane's foreground
 // program, both `[proxy] strict` and `##pane list`'s "running" column were dead
 // on the whole platform. See F-12.
+
+// proxyAdapterHome is one pane's adapter home for cli, or "" (GH-1). One per
+// pane: a login made in one pane's home stays out of every other pane, and
+// codex's config.toml pins this pane's own proxy route (shared, it held the
+// route of the pane spawned last).
+func proxyAdapterHome(ryshDir, cli, paneID string) string {
+	if ryshDir == "" || !adapterPaneName(paneID) {
+		return ""
+	}
+	return filepath.Join(ryshDir, "proxy-adapters", cli, paneID)
+}
+
+// adapterPaneName reports whether a pane id is a plain file name, so it can
+// name a directory without leaving proxy-adapters/<cli>.
+func adapterPaneName(id string) bool {
+	if id == "" || id[0] == '.' || id[0] == '-' {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// proxyAdapterLogin is why paneID's adapter cannot govern cli, or "": its home
+// holds a login (GH-1), or the pane has no adapter home at all. Only called
+// where [proxy] adapters names cli.
+func (w *WorkspaceActor) proxyAdapterLogin(paneID, cli string) string {
+	prof, ok := proxy.ProfileFor(cli)
+	if !ok || !w.cfg.Proxy.AdapterEnabled(cli) {
+		return ""
+	}
+	home := proxyAdapterHome(w.cfg.RyshDir, cli, paneID)
+	if home == "" {
+		return "this pane has no " + cli + " adapter home, so the rysh proxy cannot govern " + cli + " in it"
+	}
+	if login := prof.AdapterLogin(home); login != "" {
+		return login + " is a " + cli + " login in this pane's adapter home, and it takes " + cli + " around the rysh proxy: remove it, then start ##" + cli + " again"
+	}
+	return ""
+}

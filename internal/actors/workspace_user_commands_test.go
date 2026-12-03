@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // writeCommand drops a script into <base>/commands/<filename>.
@@ -262,6 +263,7 @@ func TestListUserCommandsInMissingDir(t *testing.T) {
 }
 
 func TestRunUserCommandPublishesOutputAndArgs(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	path := writeCommand(t, base, "nfre23", "echo \"args: $*\"\n")
 
@@ -283,6 +285,7 @@ func TestRunUserCommandPublishesOutputAndArgs(t *testing.T) {
 
 // A script needs no execute bit and no shebang: the contract is "bash runs it".
 func TestRunUserCommandNeedsNoExecuteBit(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	dir := filepath.Join(base, userCommandsSubdir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -305,6 +308,7 @@ func TestRunUserCommandNeedsNoExecuteBit(t *testing.T) {
 // `rysh exec` caller reads the error, someone who typed #boom into a pane
 // never sees it. Both have to be told.
 func TestRunUserCommandReportsNonZeroExit(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	path := writeCommand(t, base, "boom", "echo before\nexit 3\n")
 
@@ -340,6 +344,7 @@ func TestRunUserCommandReportsAStartFailure(t *testing.T) {
 }
 
 func TestRunUserCommandMergesStderr(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	path := writeCommand(t, base, "noisy", "echo out\necho err >&2\n")
 
@@ -355,6 +360,7 @@ func TestRunUserCommandMergesStderr(t *testing.T) {
 // The pane's address and the rysh binary are what let a user command drive the
 // session it was typed into rather than merely run beside it.
 func TestRunUserCommandExportsIdentity(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	path := writeCommand(t, base, "ident",
 		"echo \"$RYSH_COMMAND|$RYSH_PANE|$RYSH_TAB|$RYSH_SESSION|$RYSH_BIN|$RYSH_COMMAND_FILE\"\n")
@@ -395,6 +401,7 @@ func TestUserCommandEnvOverridesInheritedIdentity(t *testing.T) {
 // pane's own shell, and a script reading it would block behind a prompt nobody
 // can answer.
 func TestRunUserCommandHasNoStdin(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	base := t.TempDir()
 	path := writeCommand(t, base, "reader", "read -r line && echo \"got:$line\" || echo eof\n")
 
@@ -516,7 +523,7 @@ func TestRyshUnknownCommandFallsBackToHelp(t *testing.T) {
 func TestUserCommandsCommand(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	var w WorkspaceActor
 
 	// new
@@ -587,7 +594,7 @@ func TestUserCommandsCommand(t *testing.T) {
 func TestUserCommandsNewWritesTheSessionDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	w := WorkspaceActor{sessionName: "macmini-rysh"}
 
 	var out strings.Builder
@@ -631,7 +638,7 @@ func TestUserCommandsNewWritesTheSessionDir(t *testing.T) {
 func TestUserCommandsNewRefusesToShadowASharedCommand(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	shared := writeCommand(t, ".rysh", "deploy", "echo shared\n")
 
 	w := WorkspaceActor{sessionName: "macmini-rysh"}
@@ -668,7 +675,7 @@ func TestExtractUserCommandShared(t *testing.T) {
 func TestUserCommandsPathNamesTheSessionDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	w := WorkspaceActor{sessionName: "macmini-rysh"}
 
 	var out strings.Builder
@@ -687,9 +694,10 @@ func TestUserCommandsPathNamesTheSessionDir(t *testing.T) {
 // The generated template must be a script that actually runs — a starter file
 // with a syntax error would be a bad first experience.
 func TestUserCommandsNewTemplateRuns(t *testing.T) {
+	wintest.NeedTool(t, "bash") // a user command runs as "bash <file>"; G10 has no bash
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	var w WorkspaceActor
 	var out strings.Builder
 	if err := w.handleUserCommandsCommand(&out, []string{"new", "greet"}); err != nil {
@@ -756,7 +764,7 @@ func TestMergeUserCommandResponse(t *testing.T) {
 func TestRyshCommandIsStatusAwareForUserCommands(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 
 	if RyshCommandIsStatusAware("", "#nfre23") {
 		t.Error("a word with no script reported status-aware")
@@ -825,7 +833,7 @@ func TestHandleCLIRyshCommandClearsAStaleHandle(t *testing.T) {
 func TestUserCommandsMayShareABuiltinName(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 
 	var w WorkspaceActor
 	if _, ok := lookupRyshCommand("pane"); !ok {
@@ -946,7 +954,7 @@ func TestUnknownUserCommandMessage(t *testing.T) {
 func TestRyshUnknownCommandPointsAtTheOneHashForm(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	writeCommand(t, ".rysh", "nfre23", "echo hi\n")
 
 	var w WorkspaceActor

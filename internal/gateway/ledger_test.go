@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ type upstreamStub struct {
 	policyETag    string
 	policyRequest int
 	ifNoneMatch   []string
+	appliedHdrs   [][2]string // SC-E8 item 4: X-Rysh-Daemon-Id, X-Rysh-Policy-Applied per policy pull
 
 	// spend cap (root-order-044 #8): capMicro > 0 turns it on.
 	capMicro    int64
@@ -150,6 +152,7 @@ func (s *upstreamStub) policy(req *http.Request) (*http.Response, error) {
 	s.policyRequest++
 	inm := req.Header.Get("If-None-Match")
 	s.ifNoneMatch = append(s.ifNoneMatch, inm)
+	s.appliedHdrs = append(s.appliedHdrs, [2]string{req.Header.Get("X-Rysh-Daemon-Id"), req.Header.Get("X-Rysh-Policy-Applied")})
 	if inm != "" && inm == s.policyETag {
 		return jsonResponse(http.StatusNotModified, nil, etagHeader(s.policyETag)), nil
 	}
@@ -464,7 +467,8 @@ func TestUsageBatch_RollsUpAndSequences(t *testing.T) {
 		t.Fatalf("batches = %d, want 1", len(sent))
 	}
 	b := sent[0]
-	if b.Seq != 1 || b.DaemonID != "daemon-a" || b.WorkspaceID != "ws-1" {
+	// GW-FWD: the first seq is clock-seeded (ms * 1000 + 1), so it survives a restart.
+	if b.Seq != stub.now.UnixMilli()*1000+1 || b.DaemonID != "daemon-a" || b.WorkspaceID != "ws-1" {
 		t.Fatalf("batch envelope wrong: %+v", b)
 	}
 	if len(b.Rollups) != 2 {
@@ -490,7 +494,7 @@ func TestUsageBatch_RollsUpAndSequences(t *testing.T) {
 	// And the next real batch takes the next sequence number.
 	c.Record(msg.MsgUsageRecord{PaneID: "p1", InTokens: 1, OutTokens: 1, TS: day})
 	c.Flush()
-	if len(sent) != 2 || sent[1].Seq != 2 {
+	if len(sent) != 2 || sent[1].Seq != sent[0].Seq+1 {
 		t.Fatalf("second batch seq = %+v", sent)
 	}
 }
@@ -523,8 +527,8 @@ func TestUsageBatch_FailedPublishIsRetriedWithTheSameSequence(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("batches = %d, want 1", len(sent))
 	}
-	if sent[0].Seq != 1 {
-		t.Fatalf("seq = %d, want 1 — a batch that never went out must not burn one", sent[0].Seq)
+	if want := stub.now.UnixMilli()*1000 + 1; sent[0].Seq != want {
+		t.Fatalf("seq = %d, want %d (the first) — a batch that never went out must not burn one", sent[0].Seq, want)
 	}
 	r := sent[0].Rollups[0]
 	if r.InTokens != 105 || r.OutTokens != 11 || r.Calls != 2 {
@@ -570,5 +574,67 @@ func TestPullPolicy_ETagAndFailClosed(t *testing.T) {
 	cached, _ = c.Policy()
 	if string(cached) != stub.policyBody {
 		t.Fatalf("last-known-good policy was dropped on a partition: %q", cached)
+	}
+}
+
+// TC (team cost view): rollups are split by the CF labels (agent, task, seat),
+// so the server can show cost per agent, task and member; the totals per
+// tenant and day are unchanged. Labels are client text: cut to 64 bytes, and
+// only the known seats are sent.
+func TestUsageBatch_RollsUpByAgentTaskSeat(t *testing.T) {
+	stub := newUpstreamStub(1_000_000)
+	c := newClient(t, stub, "daemon-a")
+	var sent []*sharedmsg.MsgGatewayUsageBatch
+	c.publish = func(b *sharedmsg.MsgGatewayUsageBatch) error { sent = append(sent, b); return nil }
+	day := time.Date(2026, 8, 6, 10, 0, 0, 0, time.UTC)
+	long := strings.Repeat("t", 100)
+	c.Record(msg.MsgUsageRecord{PaneID: "p1", AgentName: "claude", Task: "run-1", Seat: "planner", InTokens: 10, CostMicroUSD: 5, TS: day})
+	c.Record(msg.MsgUsageRecord{PaneID: "p1", AgentName: "claude", Task: "run-1", Seat: "planner", InTokens: 10, CostMicroUSD: 5, TS: day})
+	c.Record(msg.MsgUsageRecord{PaneID: "p1", AgentName: "claude", Task: "run-1", Seat: "worker", InTokens: 1, CostMicroUSD: 1, TS: day})
+	c.Record(msg.MsgUsageRecord{PaneID: "p2", AgentName: "codex", Task: long, Seat: "boss", InTokens: 1, CostMicroUSD: 2, TS: day})
+	c.Flush()
+	if len(sent) != 1 {
+		t.Fatalf("batches = %d", len(sent))
+	}
+	got := map[string]sharedmsg.GatewayUsageRollup{}
+	var cost int64
+	for _, r := range sent[0].Rollups {
+		got[r.Agent+"|"+r.Task+"|"+r.Seat] = r
+		cost += r.CostMicroUSD
+	}
+	if len(got) != 3 || got["claude|run-1|planner"].Calls != 2 || got["claude|run-1|planner"].CostMicroUSD != 10 || got["claude|run-1|worker"].Calls != 1 {
+		t.Fatalf("rollups = %+v", got)
+	}
+	if r, ok := got["codex|"+long[:64]+"|"]; !ok || r.Calls != 1 {
+		t.Fatalf("long task not cut to 64 bytes / unknown seat not dropped: %+v", got)
+	}
+	if cost != 13 {
+		t.Fatalf("total cost = %d, want 13", cost)
+	}
+}
+
+// SC-E8: the version of the central document, from the server's ETag
+// "v<version>-<len>", for the session line "workspace policy v<n> now
+// manages: ...". Anything else is "".
+func TestPolicyVersionFromTheETag(t *testing.T) {
+	stub := newUpstreamStub(1)
+	stub.policyBody = "proxy:\n  required: true\n"
+	c := newClient(t, stub, "daemon-a")
+	if v := c.PolicyVersion(); v != "" {
+		t.Fatalf("before a pull = %q", v)
+	}
+	for etag, want := range map[string]string{`"v7-24"`: "v7", `W/"v12-3"`: "v12", `"v1"`: "v1", `"abc"`: "", `"v-1"`: "", `"vx-2"`: ""} {
+		stub.mu.Lock()
+		stub.policyETag = etag
+		stub.policyBody += " "
+		stub.mu.Unlock()
+		c.PullPolicy(t.Context())
+		if got := c.PolicyVersion(); got != want {
+			t.Errorf("ETag %s -> %q, want %q", etag, got, want)
+		}
+	}
+	var nilClient *LedgerClient
+	if nilClient.PolicyVersion() != "" {
+		t.Fatal("nil client")
 	}
 }

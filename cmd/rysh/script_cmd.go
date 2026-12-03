@@ -174,10 +174,14 @@ func runScriptEphemeral(cfg config.Config, path, bash, self, tabID, paneID strin
 	}
 	defer h.cleanup()
 
-	rec, err := waitForSession(store, sessionName, scriptBootTimeout, h)
+	rec, err := waitForSession(store, sessionName, daemonStartTimeout(), h)
 	if err != nil {
 		cleanupRunSession(store, sessionName)
 		return daemonStartError(sessionName, err)
+	}
+	if err := waitForWorkspace(rec, daemonStartTimeout(), h); err != nil {
+		cleanupRunSession(store, sessionName)
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "[script] session %s up (PID %d, NATS %d)\n", sessionName, rec.PID, rec.NATSPort)
 
@@ -204,9 +208,6 @@ func runScriptEphemeral(cfg config.Config, path, bash, self, tabID, paneID strin
 		os.Exit(code)
 	})
 }
-
-// scriptBootTimeout bounds daemon spawn + registry readiness for --ephemeral.
-const scriptBootTimeout = 20 * time.Second
 
 // checkScript verifies both halves of the .rysh contract and reports what it
 // found, exiting non-zero if either fails.

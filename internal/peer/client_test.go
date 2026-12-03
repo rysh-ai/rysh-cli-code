@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestPeerClientRefusesRedirectsAndUnsafeOrigins(t *testing.T) {
@@ -51,8 +55,13 @@ func TestPeerConnectionPersistsSeparatelyAndDisplayIsInert(t *testing.T) {
 		t.Fatalf("another session inherited peer config: %+v %v", b, err)
 	}
 	stat, err := os.Stat(connectionPath(root, "../same/name"))
-	if err != nil || stat.Mode().Perm() != 0600 {
+	if err != nil || wintest.PermDiffers(t, stat.Mode(), 0600) {
 		t.Fatalf("permissions: %v %v", stat, err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(connectionPath(root, "../same/name")); err != nil {
+			t.Errorf("peer connection file not owner-only: %v", err)
+		}
 	}
 	text := Display("hello\x1b]52;c;secret\x07\u009b2J\nworld")
 	if strings.ContainsAny(text, "\x1b\x07\u009b") {

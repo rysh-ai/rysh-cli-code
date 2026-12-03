@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fakeEnv builds KEY=FAKE-KEY pairs for names (plus PATH/HOME so a child runs).
@@ -183,8 +185,9 @@ func TestMainExecsWithTheFilteredEnv(t *testing.T) {
 	fake := func(p string, argv, env []string) error { gotPath, gotArgv, gotEnv = p, argv, env; return nil }
 	env := fakeEnv("FOO_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RYSH_PANE")
 	var stderr bytes.Buffer
-	rc := Main([]string{"--agent", "codex", "--explain", "--", "/bin/echo", "hi"}, env, &bytes.Buffer{}, &stderr, fake)
-	if rc != 0 || gotPath != "/bin/echo" || strings.Join(gotArgv, " ") != "/bin/echo hi" {
+	prog := fakeProgram(t, "/bin/echo")
+	rc := Main([]string{"--agent", "codex", "--explain", "--", prog, "hi"}, env, &bytes.Buffer{}, &stderr, fake)
+	if rc != 0 || gotPath != prog || strings.Join(gotArgv, " ") != prog+" hi" {
 		t.Fatalf("rc=%d path=%q argv=%v", rc, gotPath, gotArgv)
 	}
 	n := namesOf(gotEnv)
@@ -225,6 +228,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestRealExecKeepsThePidAndDropsTheNames(t *testing.T) {
+	wintest.NeedScriptExec(t) // the probe is a #!/bin/sh script
 	stub := probe(t)
 	all := append(append(append([]string{}, StaticNames()...), patternFakes...), keepFakes...)
 	all = append(all, "ANTHROPIC_API_KEY", "OPENAI_API_KEY")

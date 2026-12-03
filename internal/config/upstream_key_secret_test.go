@@ -5,8 +5,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // The company connect key lives in the .rysh/secrets tier, never in plain
@@ -61,6 +64,9 @@ func TestLoadResolvesTheUpstreamKeyReference(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := TrustWorkspace(RyshDirForConfigFile(cfgPath), cfgPath); err != nil { // the user's own file (WT-3; ledger 368: upstream is gated); same rysh dir the key is stored in
+		t.Fatal(err)
+	}
 	// Unresolved: the key is empty, never the literal reference.
 	if got := LoadFrom(cfgPath).Upstream.APIKey; got != "" {
 		t.Fatalf("an unresolved reference must load as empty, got %q", got)
@@ -76,13 +82,13 @@ func TestLoadResolvesTheUpstreamKeyReference(t *testing.T) {
 func TestReadCompanyBindingResolvesAKeyReference(t *testing.T) {
 	t.Setenv("RYSH_UPSTREAM_API_KEY", "")
 	p := writeBinding(t, strings.Replace(goodBinding, `api_key: "rysh_abcdef"`, `api_key: "${RYSH_UPSTREAM_API_KEY}"`, 1))
-	if _, err := ReadCompanyBinding(p); err == nil || !strings.Contains(err.Error(), "api_key") {
+	if _, err := ReadCompanyBinding(p, true); err == nil || !strings.Contains(err.Error(), "api_key") {
 		t.Fatalf("an unresolved reference must be refused like a missing key, got %v", err)
 	}
 	if _, _, err := StoreUpstreamKey(filepath.Join(filepath.Dir(p), ".rysh"), "rysh_fromsecret"); err != nil {
 		t.Fatal(err)
 	}
-	b, err := ReadCompanyBinding(p)
+	b, err := ReadCompanyBinding(p, true)
 	if err != nil {
 		t.Fatalf("ReadCompanyBinding: %v", err)
 	}
@@ -90,7 +96,7 @@ func TestReadCompanyBindingResolvesAKeyReference(t *testing.T) {
 		t.Fatalf("binding key = %q fromSecret=%v, want the stored key", b.APIKey, b.KeyFromSecret)
 	}
 	// A plain key is still read (a dashboard download), and marked as plain.
-	b, err = ReadCompanyBinding(writeBinding(t, goodBinding))
+	b, err = ReadCompanyBinding(writeBinding(t, goodBinding), false)
 	if err != nil || b.APIKey != "rysh_abcdef" || b.KeyFromSecret {
 		t.Fatalf("plain binding: %+v %v", b, err)
 	}
@@ -98,6 +104,12 @@ func TestReadCompanyBindingResolvesAKeyReference(t *testing.T) {
 
 func assertMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(path); err != nil {
+			t.Fatalf("%s: not owner-only: %v", filepath.Base(path), err)
+		}
+		return
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
@@ -115,7 +127,7 @@ func TestWriteCompanyBindingMigratesAPlainKeyInPlace(t *testing.T) {
 	t.Setenv("RYSH_UPSTREAM_API_KEY", "")
 	t.Setenv("RYSH_DIR", "")
 	p := writeBinding(t, goodBinding) // plain api_key, as downloaded
-	b, err := ReadCompanyBinding(p)
+	b, err := ReadCompanyBinding(p, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +145,7 @@ func TestWriteCompanyBindingMigratesAPlainKeyInPlace(t *testing.T) {
 	}
 	assertMode(t, p, 0o600)
 	assertMode(t, secretsPath, 0o600)
-	again, err := ReadCompanyBinding(p)
+	again, err := ReadCompanyBinding(p, true)
 	if err != nil || again.APIKey != "rysh_abcdef" || !again.KeyFromSecret {
 		t.Fatalf("the migrated file does not read back: %+v %v", again, err)
 	}
@@ -180,7 +192,7 @@ func TestUpstreamKeyRefusesEveryOtherReference(t *testing.T) {
 		if got := LoadFrom(cfgPath).Upstream.APIKey; got != "" {
 			t.Errorf("api_key %s loaded as a non-empty key", v)
 		}
-		_, err := ReadCompanyBinding(cfgPath)
+		_, err := ReadCompanyBinding(cfgPath, true) // the own-file path, so the X1 reference rule itself refuses
 		if err == nil || !strings.Contains(err.Error(), "upstream.api_key") {
 			t.Errorf("api_key %s: ReadCompanyBinding must refuse naming the field, got %v", v, err)
 		}
@@ -200,6 +212,9 @@ func TestUpstreamKeyReferenceResolvesFromDefaultScopeOnly(t *testing.T) {
 	cfgPath := filepath.Join(dir, "rysh.config.yaml")
 	body := "upstream:\n  enabled: true\n  url: https://rysh.ai\n  api_key: ${RYSH_UPSTREAM_API_KEY}\n  workspace: 32a4e462-3717-4047-9d16-686d659c13de\n"
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := TrustWorkspace(RyshDirForConfigFile(cfgPath), cfgPath); err != nil { // the user's own file (WT-3; ledger 368: upstream is gated); same rysh dir the key is stored in
 		t.Fatal(err)
 	}
 	if _, err := WriteSecret(ryshDir, "other", UpstreamKeySecretName, "rysh_wrong_scope"); err != nil {
@@ -238,5 +253,20 @@ func TestWriteSecretRefusesASymlinkedSecretsTree(t *testing.T) {
 		if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
 			t.Fatalf("%s as a symlink: %d file(s) written through it", link, len(entries))
 		}
+	}
+}
+
+// HF2-a (ledger 368): a key reference resolves only when the caller says the
+// file is the session's own trusted config; a downloaded file holding one is
+// refused, even with the env var set and a stored secret beside it.
+func TestHF2aReadCompanyBindingRefusesAReferenceUnlessAllowed(t *testing.T) {
+	t.Setenv("RYSH_UPSTREAM_API_KEY", "rysh_hf2a_env_fake")
+	t.Setenv("RYSH_DIR", "")
+	p := writeBinding(t, strings.Replace(goodBinding, `api_key: "rysh_abcdef"`, `api_key: "${RYSH_UPSTREAM_API_KEY}"`, 1))
+	if _, err := ReadCompanyBinding(p, false); err == nil || !strings.Contains(err.Error(), "api_key") {
+		t.Fatalf("a downloaded file's key reference must be refused, got %v", err)
+	}
+	if b, err := ReadCompanyBinding(p, true); err != nil || b.APIKey == "" {
+		t.Fatalf("the session's own trusted file still resolves its reference: %v", err)
 	}
 }

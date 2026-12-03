@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // uuidRe matches a canonical UUID (the form workspace ids take).
@@ -35,6 +36,9 @@ type WorkspaceInfo struct {
 // prints them verbatim. A user who mistyped a URL should see that, not a
 // wrapped *url.Error with an HTTP body glued to the end of it.
 func FetchWorkspaceInfo(up config.UpstreamConfig) (WorkspaceInfo, error) {
+	if err := localonly.Check("upstream"); err != nil {
+		return WorkspaceInfo{}, err
+	}
 	if up.URL == "" {
 		return WorkspaceInfo{}, fmt.Errorf("upstream url not set")
 	}

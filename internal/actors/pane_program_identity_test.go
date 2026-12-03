@@ -86,7 +86,7 @@ func nextProcessEvent(t *testing.T, sub *nats.Subscription, codecs *msg.CodecReg
 
 func TestPaneProgramNamesAVersionNamedClaudeByItsRealName(t *testing.T) {
 	const version = "9.9.998"
-	root := t.TempDir()
+	root := keptFixtureDir(t) // outlives the test: syspolicyd may still scan it (keptFixtures)
 	versions := filepath.Join(root, ".local", "share", "claude", "versions")
 	if err := os.MkdirAll(versions, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

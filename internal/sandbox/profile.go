@@ -43,6 +43,12 @@ const (
 // DefaultProfile is the built-in profile name. A sandbox.yaml may redefine it.
 const DefaultProfile = "default"
 
+// ContactProfile is the built-in profile the bash of an agent driven by an outside contact runs in (HF-2,
+// security-lead ledger 494): `default`'s network posture (host sockets and loopback closed, $HOME reads denied)
+// with its own sandbox home, so it never shares one with a sandboxed pane, and no agent config copied in. A
+// sandbox.yaml may redefine it.
+const ContactProfile = "contact"
+
 // defaultCopyConfig is what a profile without copy_config copies from the host
 // agent config dir into the sandbox home: instructions and commands, nothing
 // that can hold a credential. settings.json is deliberately NOT here — its env
@@ -123,6 +129,11 @@ func builtinDefault() Profile {
 	}
 }
 
+// builtinContact is `contact` when sandbox.yaml does not define it.
+func builtinContact() Profile {
+	return Profile{Name: ContactProfile, Backend: BackendAuto, Network: true, CopyConfig: []string{}}
+}
+
 // ValidName reports whether s is a usable profile name. Names reach a shell
 // line and a directory name, so the set is deliberately narrow.
 func ValidName(s string) bool { return profileNameRE.MatchString(s) }
@@ -146,7 +157,7 @@ func LoadSettings(ryshDir string) (Settings, error) {
 }
 
 func load(ryshDir string) (map[string]Profile, Settings, error) {
-	out := map[string]Profile{DefaultProfile: builtinDefault()}
+	out := map[string]Profile{DefaultProfile: builtinDefault(), ContactProfile: builtinContact()}
 	if strings.TrimSpace(ryshDir) == "" {
 		return out, Settings{}, nil
 	}

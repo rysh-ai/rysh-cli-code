@@ -100,7 +100,7 @@ func TestJSStr(t *testing.T) {
 }
 
 // TestIntegration_HeadlessBrowser exercises the real pipeline against a local
-// Chromium: launch → navigate (data: URL) → observe → interact → screenshot →
+// Chromium: launch → navigate (loopback http page) → observe → interact → screenshot →
 // tabs. Skipped when no browser binary is available (CI without Chromium).
 func TestIntegration_HeadlessBrowser(t *testing.T) {
 	if FindChromium() == "" {
@@ -115,17 +115,19 @@ func TestIntegration_HeadlessBrowser(t *testing.T) {
 
 	// 50s wait inside the 60s ctx: the 20s default flaked on CI under -race
 	// (cold Chromium start + race-instrumented siblings on a loaded runner).
-	b, err := Launch(ctx, LaunchOptions{UserDataDir: t.TempDir(), Headless: true, WaitTimeout: 50 * time.Second})
+	b, err := Launch(ctx, LaunchOptions{UserDataDir: settledTempDir(t), Headless: true, WaitTimeout: 50 * time.Second})
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
 	defer b.Close()
 
-	page := `data:text/html,<html><head><title>rysh-test</title></head><body>` +
-		`<h1 id="hd">Hello Rysh</h1>` +
-		`<input id="name" placeholder="type here">` +
-		`<button id="btn" data-testid="go" onclick="document.getElementById('hd').innerText='Clicked'">Go</button>` +
-		`</body></html>`
+	// Served over loopback http: rysh browsers open http(s) pages only
+	// (design 120 B-1), so the page is no longer a data: URL.
+	page := servePage(t, `<html><head><title>rysh-test</title></head><body>`+
+		`<h1 id="hd">Hello Rysh</h1>`+
+		`<input id="name" placeholder="type here">`+
+		`<button id="btn" data-testid="go" onclick="document.getElementById('hd').innerText='Clicked'">Go</button>`+
+		`</body></html>`)
 
 	do := func(action, params string) json.RawMessage {
 		t.Helper()
@@ -178,7 +180,7 @@ func TestIntegration_HeadlessBrowser(t *testing.T) {
 	if !strings.Contains(tabs, "rysh-test") {
 		t.Fatalf("get_tabs should list the original page: %s", tabs)
 	}
-	do("switch_tab", `{"url_pattern":"*data*"}`)
+	do("switch_tab", `{"url_pattern":"*127.0.0.1*"}`)
 	if txt := string(do("get_text", `{"selector":"#hd"}`)); !strings.Contains(txt, "Clicked") {
 		t.Fatalf("switch_tab landed on wrong tab: %s", txt)
 	}

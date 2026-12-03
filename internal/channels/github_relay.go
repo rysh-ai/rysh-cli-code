@@ -30,6 +30,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
 
@@ -71,6 +72,9 @@ func (g *GitHubAdapter) checkRelayConfig() error {
 // startRelay dials the upstream server and subscribes to this connection's
 // deliveries. No local listener is bound.
 func (g *GitHubAdapter) startRelay(ctx context.Context) error {
+	if err := localonly.Check("upstream"); err != nil {
+		return fmt.Errorf("github relay: %w", err)
+	}
 	cfg := g.config
 	g.mu.Lock()
 	g.relayStopping = false

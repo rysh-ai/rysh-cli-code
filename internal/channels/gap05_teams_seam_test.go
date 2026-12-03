@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestTeamsAuthSeamRefusesNonLoopback(t *testing.T) {
@@ -133,6 +134,7 @@ func TestTeamsAuthFailsClosedOnBadEndpoint(t *testing.T) {
 // TestTeamsAuthSeamHasNoProductionCaller: the setter is called only from
 // _test.go files anywhere in the module.
 func TestTeamsAuthSeamHasNoProductionCaller(t *testing.T) {
+	wintest.NeedSourceTree(t)
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)

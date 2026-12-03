@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fakeLook resolves only the tools in have, to absolute paths that need not
@@ -93,13 +95,14 @@ func TestLoadProfilesMissingFileGivesDefault(t *testing.T) {
 
 func TestLoadProfilesParses(t *testing.T) {
 	dir := t.TempDir()
+	// read_only is a host path: absolute on this host (C:\opt\tools on Windows).
 	writeFile(t, filepath.Join(dir, FileName), `
 profiles:
   offline:
     backend: container
     image: local/agent:1
     network: off
-    read_only: [/opt/tools]
+    read_only: ['`+wintest.AbsPath("/opt/tools")+`']
     copy_config: [CLAUDE.md, settings.json]
 `)
 	p, err := Resolve(dir, "offline")
@@ -325,7 +328,10 @@ func TestContainerRefusesSensitiveReadOnly(t *testing.T) {
 	l := newLayout(t)
 	p := builtinDefault()
 	p.Backend, p.Image = BackendContainer, "local/agent:1"
-	for _, ro := range []string{filepath.Join(l.home, ".ssh"), filepath.Join(l.home, ".aws"), l.home, "/"} {
+	// The root of the home's volume: "/" on unix, C:\ on Windows (where "/"
+	// is not an absolute path, and the profile loader refuses it).
+	root := filepath.VolumeName(l.home) + string(filepath.Separator)
+	for _, ro := range []string{filepath.Join(l.home, ".ssh"), filepath.Join(l.home, ".aws"), l.home, root} {
 		p.ReadOnly = []string{ro}
 		if _, err := (&Container{LookPath: fakeLook("docker")}).Prepare(l.spec(p)); err == nil {
 			t.Errorf("read_only %s accepted", ro)
@@ -380,10 +386,10 @@ func TestPrepareHomeCopiesNoCredential(t *testing.T) {
 		return nil
 	})
 	t.Logf("sandbox home: %v", got)
-	if strings.Join(got, ",") != ".,.claude,.claude/CLAUDE.md,.claude/commands,.claude/commands/go.md" {
+	if filepath.ToSlash(strings.Join(got, ",")) != ".,.claude,.claude/CLAUDE.md,.claude/commands,.claude/commands/go.md" {
 		t.Fatalf("sandbox home = %v", got)
 	}
-	if fi, _ := os.Stat(l.sbxHome); fi.Mode().Perm() != 0o700 {
+	if fi, _ := os.Stat(l.sbxHome); wintest.PermDiffers(t, fi.Mode(), 0o700) {
 		t.Fatalf("home mode %v", fi.Mode().Perm())
 	}
 	if err := PrepareHome(l.sbxHome, hostCfg, []string{".credentials.json"}); err == nil {

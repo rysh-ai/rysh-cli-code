@@ -5,8 +5,8 @@ package web
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -92,17 +92,20 @@ func newLiveWebPane(t *testing.T) livePane {
 		t.Skip("no Chromium/Chrome found — set RYSH_CHROMIUM_PATH to run this proof")
 	}
 
-	pagePath := filepath.Join(t.TempDir(), "webpane-live.html")
-	if err := os.WriteFile(pagePath, []byte(webPaneLivePage), 0o644); err != nil {
-		t.Fatalf("write page: %v", err)
-	}
+	// Loopback http, not file://: rysh browsers open http(s) pages only
+	// (design 120 B-1).
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(webPaneLivePage))
+	}))
+	t.Cleanup(pageSrv.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 	b, err := cdp.Launch(ctx, cdp.LaunchOptions{
 		UserDataDir: t.TempDir(),
 		Headless:    true,
-		URL:         "file://" + pagePath,
+		URL:         pageSrv.URL + "/",
 		WaitTimeout: 60 * time.Second,
 	})
 	if err != nil {
@@ -171,7 +174,7 @@ func TestWebPaneInputReachesARealBrowser(t *testing.T) {
 	dispW, dispH := lp.srcW/2, lp.srcH/2
 	const wantX, wantY = 220.0, 50.0
 
-	conn := dialWS(t, lp.port, "")
+	conn := dialWebPaneDriver(t, lp.port, lp.paneID)
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id":        lp.paneID,
 		"kind":           "click",
@@ -270,7 +273,7 @@ func assertReleasedOnce(t *testing.T, lp livePane, key string) {
 // character is OBSERVED BY THE PAGE, and after one press the page goes QUIET.
 func TestWebPaneInputKeyReachesARealBrowser(t *testing.T) {
 	lp := newLiveWebPane(t)
-	conn := dialWS(t, lp.port, "")
+	conn := dialWebPaneDriver(t, lp.port, lp.paneID)
 	sendWSCommand(t, conn, "webpane_input", map[string]any{
 		"pane_id": lp.paneID,
 		"kind":    "key",

@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // actionYML mirrors the parts of the composite-action schema we assert on.
@@ -51,6 +53,7 @@ type actionYML struct {
 }
 
 func TestSetupRyshActionYAML(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	data, err := os.ReadFile("../../action/action.yml")
 	if err != nil {
 		t.Fatalf("read action.yml: %v", err)

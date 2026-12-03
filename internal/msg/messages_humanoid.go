@@ -281,7 +281,28 @@ type ChannelStatus struct {
 // humanoid can run on a non-default model provider; empty = config default.
 // Profile carries the skill-file `profile:` marker (design 007 PM1/PM3);
 // "assistant" selects the fail-closed personal-assistant defaults.
+// HumanoidRole is a skill file's role: block (G15a): the humanoid is a role
+// agent with its own memory, Slack approval before it posts, and hand-offs.
+type HumanoidRole struct {
+	Handoff []string `json:"handoff,omitempty" yaml:"handoff"` // roles it may hand tasks to
+	// Tasks are the role's recurring tasks (G15b), run by the workspace cron.
+	Tasks []RoleTask `json:"tasks,omitempty" yaml:"tasks"`
+	// CompanyEvents names the company items that prompt this role on a
+	// company workspace (G15b): "enquiry", "order".
+	CompanyEvents []string `json:"company_events,omitempty" yaml:"company_events"`
+}
+
+// RoleTask is one recurring task of a role (G15b): a cron schedule and the
+// prompt the role gets when it fires.
+type RoleTask struct {
+	Name     string `json:"name" yaml:"name"`
+	Schedule string `json:"schedule" yaml:"schedule"`
+	Timezone string `json:"timezone,omitempty" yaml:"timezone"`
+	Prompt   string `json:"prompt" yaml:"prompt"`
+}
+
 type MsgHumanoidCreate struct {
+	Role         *HumanoidRole            `json:"role,omitempty"`
 	Name         string                   `json:"name"`
 	SystemPrompt string                   `json:"system_prompt"`
 	Contacts     map[string]ChannelConfig `json:"contacts,omitempty"`
@@ -298,6 +319,12 @@ type MsgHumanoidCreate struct {
 	// rather than a bool so "absent" and "explicitly false" stay
 	// distinguishable across the wire and the KV round trip.
 	AutoApprove *bool `json:"auto_approve,omitempty" yaml:"auto_approve,omitempty"`
+	// PaneTail carries the skill-file `pane_tail:` field (N3a): false (the
+	// default) keeps pane_tail off this humanoid.
+	PaneTail bool `json:"pane_tail,omitempty" yaml:"pane_tail,omitempty"`
+	// ContactsRunCommands carries the skill-file `contacts_run_commands:`
+	// field (HF-1): false (the default) gates the host tools on an owner "yes".
+	ContactsRunCommands bool `json:"contacts_run_commands,omitempty" yaml:"contacts_run_commands,omitempty"`
 }
 
 // MsgHumanoidDelete tears a humanoid down by name and drops it from the

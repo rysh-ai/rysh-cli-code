@@ -72,8 +72,9 @@ this document exists.
   its current content and its next `pane_vt`, even if that frame is unchanged. This is
   what lets one browser hold a fleet of agents it is not watching (`internal/web/pane_sync.go`).
 - **Non-stream clients** receive the full `snapshot`.
-- Everything else is broadcast to all clients, except `completion_result` and
-  `clipboard_content`, which are returned **only to the client that asked**. A broadcast
+- Everything else is broadcast to all clients, except `completion_result`,
+  `clipboard_content` and the diff review replies (§2.12), which are returned **only to
+  the client that asked**. A broadcast
   would leak one user's input line, or a whole pane buffer, to every connected viewer.
 
 ---
@@ -136,9 +137,31 @@ unconditionally will read `undefined`:
 | `pane_id` | string | |
 | `url` | string | |
 | `title` | string | |
-| `screenshot` | string | base64 JPEG, quality 55 |
+| `screenshot` | string | base64 JPEG: a screencast frame (quality 60, at most 1280 px wide) or a screenshot (quality 55) |
 | `source_width` | float64 | **hit-test against this, not the displayed `<img>` width** |
 | `source_height` | float64 | 0 when the server could not determine a size — do not divide by it unchecked |
+| `controller` | string | who drives the pane's browser: `agent`, or `user:<holder>` while a viewer holds the control lock (design 120 S1) |
+| `watchers` | array of string | holders watching the pane, sorted; the watcher indicator (design 120 B-7). Holder = connection id until devices exist (design 119) |
+
+The pane's browser is ONE browser shared with the agent's headless executor (design 120
+S1). Frames are pushed only while the pane has a watcher: from the browser's screencast
+(a frame when the page changes, and again when url or title change), or a screenshot
+about once a second when the browser cannot screencast. `webpane_open` on a pane whose
+browser already runs attaches and watches; its `url` is used only when that open launches
+the browser.
+
+**Control lock.** Viewer input (`webpane_input`, `webpane_navigate`, `back`, `forward`,
+`reload`) needs the pane's control lock, taken explicitly with `webpane_take_control`;
+without it the input answers `webpane_error` and reaches nothing. While a viewer holds
+the lock the agent's actions are refused with a visible error, and another viewer's
+`webpane_take_control` answers `webpane_error`. `webpane_release` or the holder's
+disconnect hands control back to the agent. Nothing expires on a timer.
+
+**`webpane_control`** — `pane_id` (string), `controller` (string, as on `webpane_frame`),
+`yours` (bool). The answer to `webpane_take_control` and `webpane_release`, sent **only to
+the connection that asked**: frames name the holder by an id the client never sees as its
+own, so `yours` is how a client knows it holds the lock. A refused take answers
+`webpane_error` instead.
 
 `source_width`/`source_height` are the browser viewport the screenshot was taken at.
 Forwarded input (`webpane_input`) is mapped per-axis from the client's display size into
@@ -154,6 +177,11 @@ show its embedded view.
 **`web_deactivate`** — `pane_id` (string).
 **`web_prompt`** — `pane_id` (string), `prompt` (string).
 **`import_cookies`** — `profile` (string), `cookies` (array).
+**`artifact_open`** — `pane_id` (string), `name` (string, `^[a-z0-9][a-z0-9._-]{0,79}\.html$`).
+Sent by `##artifact open <name>` (E7-ART): open that pane's HTML artifact in the panel beside
+it. It carries the name only; the client fetches `GET /api/panes/<pane_id>/artifacts/<name>`
+(JSON `{name,size,html}`) and renders `html` only in a `sandbox=""` srcdoc frame. A client
+ignores a name that fails the pattern.
 
 ### 2.3 Approvals and browser actions
 
@@ -174,6 +202,12 @@ dialog open, so like `webpane_error` this is a broadcast; correlate on `request_
 A dropped approval used to be silent, which on a phone is indistinguishable from a slow
 one — the dialog closes, the user believes they answered, and the tool blocks until
 `waitForApproval`'s five-minute timeout turns it into a rejection.
+
+**`approval_resolved`** — `pane_id` (string), `request_id` (string), `decision` (string),
+`reason` (string). Pushed when a request is answered **anywhere** — by any client, the TUI, or
+withdrawn by an interrupt of the agent's turn (`decision` `no`, `reason` `withdrawn: …`). A
+client with the dialog for `request_id` open closes it. A later `approval_response` for that
+id is refused with an `approval_error` and never forwarded, so nobody answers a dead request.
 
 **`browser_action`** — a pane's `browser_action` tool wants the client's browser to do
 something.
@@ -201,6 +235,26 @@ Answered by the `browser_result` command, which the server republishes on the pa
 **`agent_list`** — `data` is the agent array (`msg.MsgAgentListReply.Agents`).
 **`humanoid_list`** — `data` is the humanoid array.
 **`share_list`** — `data` is the share array.
+
+**`share_presence`** (SC-C4) — broadcast whenever a share's presence changes, for a share this session made or
+mirrors. `data`: `share_id`, `pane_id` (the share's first local pane), `pane_ids` (all of them: mirror panes are
+`mirror:<share>:<source pane>`), `viewers` (`[{user_id, name, surface, following, controlling, typing}]`), `guests`
+(a count), `controller_user_id`, `sharer_user_id`, `me_user_id` (empty until the daemon knows its own user on the
+server). No pane text.
+
+**`share_control`** / **`share_follow`** (SC-C4) — the answers to the commands of the same name (§3.9), to the asking
+client only, with its `request_id`: `controller_user_id` / `following` on success, else `error`
+(`bad_request` | `forbidden` | `not_found` | `conflict` | `read_only` | `error`) and `message`.
+
+**`artifact_publish`** (CW-N1) — the answer to the command of the same name (§3.9), to the asking client **only**,
+with its `request_id`: `url` (the view-only page link; its token is in the `#` fragment), `link_id` and `expires_at`
+(RFC 3339) on success, else `error` (`not_shared` | `bad_request` | `not_found` | `forbidden` | `too_many` |
+`plan_limit` | `read_only` | `error`) and `message`. The link is in this one frame and in nothing else: no broadcast,
+no pane output, no share frame.
+
+**`artifact_comments`** (CW-N1) — broadcast when a viewer's comment on a published artifact is queued. `data`:
+`pane_id`, `share_id`, `name` (the artifact), `queued` (how many wait on it now). No comment text: the sharer reads it
+with `##artifact comments <name>`.
 
 Their element fields are governed by the Go types, not by this document.
 
@@ -302,6 +356,62 @@ the reply to `company_query`. A session that is not bound to a company never sen
 
 The interior fields are governed by the Go type, not by this document.
 
+**`company_write`** (CC2-1) — the answer to one `company_write` command (§3.13), to the asking
+client only, with its `request_id` echoed. Never broadcast; the changed record reaches every
+client through the next `company_snapshot` (the follower fetches after a write).
+
+| field | type |
+|---|---|
+| `request_id` | string — echoed |
+| `ok` | `true` on success (absent on an error) |
+| `result` | object — the server's JSON for the changed enquiry, order, Books entry or receipt (success only) |
+| `permission` | string — the grant the write needs (`enquiry.update`, `order.status`, `ledger.write` or `receipt.write`); on success the one used, with `permission_required` the missing tick |
+| `expires_at` | string, RFC 3339 — when that grant lapses (success only; absent when unknown) |
+| `error`, `message` | an error code and a sentence: `read_only` (control mode off; nothing reached the follower), `busy` (over the per-client cap shared with the review requests), `bad_request`, `permission_required`, `not_allowed` (never for a connect key), `write_failed`, `unavailable` (no company follower, or it did not answer within 20 s — 70 s for a `receipt`; for an entry or receipt it may have been saved, so check the list before trying again), and for the Books (CC2-3) `not_manual` (an imported entry is changed where it came from) and `vat_not_allowed` (VAT is set on the web, never from a device) |
+
+### 2.12 Task board (row TB)
+
+`task_changed` is sent to every client after any change to a task, by any agent or person (add, claim, release, hand-off,
+done):
+
+```json
+{"type":"task_changed","data":{"task":{"id":"t-…","title":"…","state":"claimed","claimed_by":"pane:…","offered_to":"","history":[…]},"rev":42}}
+```
+
+`rev` is the task's store revision and only grows, so a client drops a frame older than the one it holds. The first load
+and the resync after a reconnect are `##task list --json`. The rules (atomic claim, claimant-only changes) live in the
+store; see docs/task-board.md.
+
+`task_command` (client → daemon) is the window's request; `task_reply` answers the requesting client only:
+
+```json
+{"type":"command","action":"task_command","params":{"request_id":"r1","verb":"list|show|add|claim|release|handoff|done|new|start|archive|restore","id":"t-…","title":"…","body":"…","to":"pane:<id>|user:<name>|<name>","note":"…","filter":"mine|open","sandbox":"<profile>","setup":false,"no_script":false}}
+{"type":"task_reply","data":{"request_id":"r1","tasks":[…],"task":{…},"lines":["…"],"error":"already claimed by pane:…"}}
+```
+
+The window acts as `user:owner` (the session owner behind the login), so `filter:"mine"` means tasks held by or offered to
+`user:owner`. A bare `to` name is a person; to hand off to a pane, send `pane:<id>`. Error texts are the store's own:
+`already claimed by <actor>`, `offered to <actor>`, `only the claimant can …`, `task … is done`. Use `list` with no filter
+as the first load and the resync after a reconnect.
+
+**Workspace verbs (SC-E2).** `new` (`title`: adds a task over the session's own repository, claims it for the
+window and starts it), `start` (optional `sandbox`), `archive` (optional `no_script: true`) and `restore`
+(optional `setup: true`) open panes, type scripts and remove worktrees, so the daemon's workspace runs them as
+`user:owner`, exactly like `##task start|archive|restore` (docs/task-board.md). The desktop app on its private door
+runs all four. From any other door (a browser or phone behind the web login) only `new` and `archive` run, and only
+when the connection's login was issued to the session owner (the web login's username) within the last 12 hours;
+`archive` still refuses unless every worktree is clean. Refusals: `start`/`restore` get `error: "owner_door_only: …"`,
+a login that is not the owner's `error: "not_session_owner: …"`, a login older than 12 hours
+`error: "stale_login: …"` (sign in again). Each remote verb, run or refused, logs one line with the verb and task id.
+The reply carries the command's
+output as `lines` (or `error`); the board itself updates through `task_changed`. `list` entries also carry `status`:
+`backlog`, `in_progress`, `in_review`, `done` or `archived`.
+
+```json
+{"type":"command","action":"task_command","params":{"request_id":"r2","verb":"start","id":"t-…","sandbox":"default"}}
+{"type":"task_reply","data":{"request_id":"r2","lines":["app: copied .env (42 bytes)","workspace pane 1a2b3c4d opened in …"]}}
+```
+
 ### 2.11 Meetings (design 043)
 
 **`meeting_token`** — reply to `meeting_token` (§3.14), sent to the requesting client
@@ -329,6 +439,136 @@ memory for the pane's (or panel's) lifetime.
 | `verb` | string | echoed verb |
 | `reply` | object | the Go `meeting.Reply` (rysh-cli `internal/meeting/types.go`): `state`, `phase`, `mode`, `turn_id`, `speaker`, `agent`, `request`, `result`, `notice`, … — governed by the Go type, not by this document |
 | `error` | string | set when the verb was refused (not one of the seven, no valid meeting id), the daemon did not answer, or the daemon reported an error (`reply.error`) |
+
+### 2.12 Diff review (five-sprint plan rows G3a, G3b)
+
+**`diff_files`, `diff_file`, `comment_list`, `comment_add`, `comment_state`,
+`comment_delete`, `review_send`, `review_plan`, `review_approve`** — replies to the commands of the same name (§3.15),
+sent to the requesting client **only**; each reply's `type` is the command's own
+action. Every reply carries `request_id` and `pane_id` (and `path` when
+the request had one), then either the result's fields or `error` + `message`.
+The implementation is `internal/actors/review.go` over `internal/review`; this side
+only routes (`internal/web/review.go`).
+
+| reply | fields |
+|---|---|
+| `diff_files` | `repo` (display name, never a path), `base {ref, source: flag\|meta\|upstream\|origin-head\|head, sha}` (sha = merge-base), `head {sha, dirty}`, `token`, `files [{path, old_path?, status A\|M\|D\|R, untracked?, binary, additions, deletions}]`, `truncated`, `omitted?` (500-file cap), `dir_source` (where the pane's directory came from: `review.dir`, `agent.cwd`, `fleet.worktree` — pane meta the agent can set — or `shell`, `startup`) |
+| `diff_file` | `path`, `binary`, `too_large` (over 1 MiB; like `binary`, a flag with empty `hunks`, never an error), `token`, `next_cursor?` (index of the next hunk; absent = no more), `hunks [{header, old_start, old_lines, new_start, new_lines, lines [{k " "\|"-"\|"+", o?, n?, t}]}]`, about 2000 lines per page cut on whole hunks; in `t` every control character except tab is U+FFFD |
+| `comment_list` | `comments [{id, path, side old\|new, line, end_line?, body, author {kind user\|agent, name}, created_at (unix ms), state open\|resolved\|sent, sent_at? (unix ms), anchor_sha, outdated, via?, state_by?, state_at?}]`; `outdated` is computed on read (the file changed since); `via` is the door and pane a comment was written through, `state_by`/`state_at` who last resolved or reopened it and when (a record, not an authentication: inside one session a pane's identity is self-asserted) |
+| `comment_add` | the stored comment, fields as in `comment_list` (author `{kind: user, name: web}`, state `open`) |
+| `comment_state` | `id`, `state` |
+| `comment_delete` | `id`, `deleted` |
+| `review_send` | `sent` (ids delivered and marked `sent`), `left` (ids over the 32 KiB message cap, still open) |
+| `review_plan` | `plan {repo (owner/name), host (the push URL's host; "" for a local path), remote, branch, base (the PR base), head, files, untracked, plan_token}`, `dir_source`. Read-only; never a URL or path |
+| `review_approve` | `commit`, `committed` (false: nothing new to commit), `remote`, `branch`, `base` (the PR base), `pr {number, html_url}`, `repo` (display name), `dir_source` (where the committed directory came from; `review.dir`/`agent.cwd`/`fleet.worktree` are pane meta the agent can set — show it in the confirmation) |
+| `pr_status` | `pr` (`null` = no PR yet) `{number, html_url?, state open\|closed\|merged, draft, base, head_sha, mergeable clean\|conflict\|blocked\|unknown, behind_by}`, `checks [{name, state queued\|running\|success\|failure\|cancelled\|skipped\|neutral, html_url?, finished_at?}]` (check runs and legacy commit statuses), `checks_summary {total, pass, fail, pending}`, `checks_error?` (the checks could not be read: never a pass), `fetched_at` (unix ms). A link is sent only when it is https on the API's host (SC-C2) |
+| `pr_conflicts` | `base_sha` (the local `<remote>/<base>`), `base_fresh` (it equals GitHub's PR base; false: the list may be old — the daemon never fetches), `files [{path, kind content\|delete\|rename}]` |
+| `conflict_send` | `sent`, `files` (how many were named) |
+| `merge_plan` | `plan_token`, `pr {number, head_sha}`, `method`, `gate {ok, reasons [{code, text}]}`, `policy {source none\|project\|org\|org+project, hash, rules {deny, methods, require_checks, allow_no_checks, require_up_to_date}, last_merge_hash?, changed_since_last_merge}`. Reason codes: `checks_failing`, `checks_pending`, `checks_unknown`, `todos_open`, `conflict`, `behind_base`, `draft`, `pr_closed`, `head_moved`, `github_blocked`, `policy_denied`, `policy_unreadable` |
+| `merge_approve` | `merged`, `merge_sha`, `record_id`, `record_error?` (the merge happened but its record was not written) |
+| `merge_records` | `repo`, `records [{id, repo, pr, head_sha, method, at, by {door, pane, name}, gate {ok, reasons}, checks_summary, todos_open, policy {source, hash}, result merged\|refused\|error, merge_sha?, error?}]`, newest first, at most 200 per repository |
+
+`error` codes: `not_a_repo`, `no_worktree`, `pane_gone`, `path_outside_repo`,
+`path_not_in_diff` (only paths in the change list are readable), `stale`
+(`diff_file`'s `token` no longer matches the worktree), `bad_base`, `disabled` (no
+review implementation wired), `busy` (more than 4 review requests of this client in
+flight; retry when one answers), `read_only` (a write — `comment_add`, `comment_state`,
+`comment_delete`, `review_send`, `review_approve` — while control mode is off), `error`
+(anything else, e.g. a `cursor` past the last hunk). Paths are literal, never globs.
+SC-C2 adds `no_pr`, `no_token` (none of the GitHub token names is set in the daemon's
+environment), `github_error` (GitHub's status and its one-line message, never the
+body), `gate_closed` (the message names the reasons), and `owner_door_only`
+(`merge_approve` from a client that did not connect through the owner's own app door).
+
+**`comments_changed`** — broadcast when a pane's comments change. `data` carries
+`pane_id` only, never a comment; a panel showing that pane refetches with
+`comment_list`.
+
+**`diff_changed`** — broadcast to **every** client when the worktree of a watched pane
+has changed. `data` carries `pane_id` only, never the diff; a panel showing that pane
+refetches with `diff_files` (an open `diff_file` page answers `stale` until it does),
+any other client ignores it. The watch is daemon-wide: a pane is watched for 15
+minutes after the last `diff_files`/`diff_file` read of it by any web client; the
+daemon polls watched panes every 2 s with a cheap
+read-only fingerprint (HEAD, `git status`, size and mtime of each listed path) and
+tells a change once it has settled, or after 10 s while it keeps moving. A gitignored
+file never triggers it. `##review` reads start no watch.
+
+**`pr_changed`** (SC-C2) — broadcast to every client when the pull request of a
+watched pane, its checks or its mergeability changed. `data` carries `pane_id` only;
+a panel showing that pane refetches with `pr_status`. A pane's PR is watched for 15
+minutes after the last `pr_status` read of it and read from GitHub every 60 s; no
+panel reading it, no GitHub calls.
+
+### 2.13 Pane timeline (five-sprint plan row TL)
+
+**`pane_timeline`** — reply to `pane_timeline` (§3.16), sent to the requesting client
+**only**. It carries `request_id` and `pane_id`, then either the result's fields or
+`error` + `message` (`bad_request`, `pane_gone`, `busy` — more than 4 review or timeline
+requests of this client in flight —, `disabled`, and for a Boat / remote-host pane
+`remote_unavailable` — its host is not connected — or `remote_error`). The implementation is
+`internal/actors/pane_timeline.go` over `internal/timeline`; this side only routes
+(`internal/web/timeline.go`).
+
+| field | type | notes |
+|---|---|---|
+| `source` | string | `claude` — the agent's events come from the claude session transcript the pane follows (`claude.session_id`); `rysh` — only the daemon's own events, and `note` says why |
+| `session` | string | the claude session id read; absent with `source: rysh` |
+| `events` | array | oldest first; `[]` when there are none, never absent on success |
+| `next_since` | int | unix ms; send it back as `since` and drop the ids already shown (`since` is inclusive) |
+| `note` | string | why there is no agent feed (`no claude session recorded for this pane`, `transcript not found …`, `the remote rysh does not serve timelines; upgrade it`, `a shared pane's timeline is not available here`); never a path |
+| `via` | string | for a Boat sandbox / remote-host pane (`mirror:rh.<host>.…`): the host alias whose own daemon read the timeline over the remote link (`remote.FrameQuery` `timeline`, offered in that remote's hello `caps`). Its answer is bounded again here (one-line fields, at most `limit` events) |
+
+An event is `{id, at, kind, source, agent, tool?, call_id?, summary?, error?, decision?, by?}`
+(Go type `timeline.Event`):
+
+- `id` — stable across reads (dedup on it); `at` — unix ms; `source` — `claude` or `rysh`;
+  `agent` — `main`, or the subagent's id for a subagent's own events.
+- `kind` — `prompt` (a user turn, or a subagent's task), `reply` (the agent's text),
+  `tool_call`, `tool_result` (`error` true when the call failed; its output is never
+  carried), `approval` (`decision` `accept`/`reject` from claude's transcript with `by`
+  `user` or the deciding rule's kind — a call allowed by configuration is not listed;
+  from the daemon `pending` then `yes`/`no`/… with `by` `rysh`/`user`/`withdrawn`),
+  `subagent_start` (its `call_id` is the parent's Agent call; the subagent ends with that
+  call's `tool_result`), `attention` (`decision` `on`/`off`, `summary` the reason).
+- `call_id` links a call, its approval, its result and a subagent it started.
+- `summary` is one line of at most 300 characters (plus an ellipsis), control characters
+  replaced. A tool call shows one named field of its input only — the first line of a
+  Bash command, a file path, a search pattern, a URL, a subagent's type and description —
+  and nothing for any other tool (an MCP server's input is not shown). Thinking, tool
+  output and file contents are never carried.
+
+A client fetches once when it opens a pane's timeline, then on **`timeline_changed`**
+(below), each time with the last `next_since`. The daemon reads at most the last 8 MiB of
+the transcript and of each subagent's, and keeps its own events for a pane in memory only
+(the newest 200; a daemon restart starts them empty).
+
+**`timeline_changed`** — broadcast to **every** client when the timeline of a watched pane
+has changed. `data` carries `pane_id` only, never an event; a client showing that pane
+fetches `pane_timeline` again, any other client ignores it. A pane is watched for 15 minutes
+after the last `pane_timeline` read of it by any client; the daemon checks watched panes
+every 2 s with a cheap stat of the session's transcript and subagent files, and is told at
+once of its own events (a held approval, attention). A Boat / remote-host pane is told on
+its remote screen activity. At most one `timeline_changed` per pane per 2 s; none for a
+pane nobody read.
+
+### 2.14 Device scope (design 119 S1)
+
+**`command_refused`** — sent to the requesting client **only**, in place of running a
+`command` its device's scope does not cover. A browser or phone that signs in is a device
+the owner approves with scopes (`##rysh web devices approve <id> <code> [scopes]`); the
+desktop app on its private door holds every scope and never gets this frame.
+
+```json
+{"type":"command_refused","data":{"action":"submit_input","need":"control","error":"this device may not submit input: it needs the control scope (the owner widens it in ##rysh web devices)"}}
+```
+
+`need` is `view` (the read commands: `visible_panes`, `board_get`, `pane_timeline`,
+`diff_files`, `diff_file`, `comment_list`, `pr_status`, `pr_conflicts`, `merge_records`,
+`agent_list`, `humanoid_list`, `share_list`, `company_query`), `browser` (every `webpane_*`
+command) or `control` (every other command). Each refusal is one `scope_denied` line in the
+session's remote audit (`.rysh/audit/remote.jsonl`). A revoked, expired or idle device has
+its socket closed within a second; it gets no frame first.
 
 ## 3. Client → server commands
 
@@ -432,7 +672,7 @@ made the 32 MB read limit necessary.
 
 ### 3.4 Web pane
 
-All seven take `pane_id` (string) and accept `url` and `profile` (string) from the shared
+All nine take `pane_id` (string) and accept `url` and `profile` (string) from the shared
 envelope; `pane_id` is required and the command is dropped without it.
 
 | action | meaningful params |
@@ -440,6 +680,11 @@ envelope; `pane_id` is required and the command is dropped without it.
 | `webpane_open` | `pane_id`, `url`, `profile` |
 | `webpane_navigate` | `pane_id`, `url` |
 | `webpane_back`, `webpane_forward`, `webpane_reload`, `webpane_close` | `pane_id` |
+| `webpane_take_control` | `pane_id` — take the pane's control lock; answers `webpane_control` (`yours` true), or `webpane_error` while another connection holds it |
+| `webpane_release` | `pane_id` — hand the control lock back to the agent (no-op unless this connection holds it); answers `webpane_control` |
+
+`webpane_close` stops this connection watching; the web pane's session closes when no
+watcher is left, and the browser closes only when the agent's executor does not hold it.
 
 **`webpane_input`** — one forwarded input event. Every failure answers with
 `webpane_error`.
@@ -506,6 +751,9 @@ bug as ignoring `source_width`.
 | `share_list` | — |
 | `share_entity` | `entity_id` (string), `entity_type` (string), `mode` (string) |
 | `unshare_entity` | `entity_id` (string) |
+| `share_control` | `request_id` (string), `pane_id` (string), `to_user_id` (string) — hand control of that pane's share to a member (the sharer gives; the controller hands back to the sharer). Needs control mode: `read_only` otherwise |
+| `share_follow` | `request_id` (string), `pane_id` (string), `on` (bool) — move this viewer's own view with the sharer's focus (mirrors only; never moves the sharer) |
+| `artifact_publish` | `request_id` (string), `pane_id` (string), `name` (string), `ttl_seconds` (number, 60 to 604800), `comments` (bool), `label` (string, optional, one line, at most 80 characters) — publish one artifact of a shared pane as a view-only link (CW-N1). Needs control mode: `read_only` otherwise. The reply (§2.5) goes to this client only |
 
 ### 3.10 Control dashboard and pairing
 
@@ -625,6 +873,7 @@ store it subscribes to directly. Every other client does.
 |---|---|
 | `company_query` | none — ask the follower for its latest snapshot; answered by `company_snapshot` to this client only, or not at all when the session has no company |
 | `company_refresh` | none — ask the follower to fetch now; the result arrives as a broadcast `company_snapshot` |
+| `company_write` | `request_id`; `kind` (`enquiry`, `order`, `ledger_entry` or `receipt`); `id` (the record's UUID; for `ledger_entry` absent to add, set to edit; for `receipt` the entry's id); `status` (enquiry: `new`, `contacted`, `confirmed`, `closed`, `declined`; order: `received`, `accepted`, `ready`, `completed`, `cancelled`); optional `owner_note` (enquiry only, at most 2000 characters); `entry` (`ledger_entry` only: `entry_date` YYYY-MM-DD, `direction` `in`/`out`, `amount_pence` 1..100000000000, `category` (the web's chart name), `note` (at most 500 characters); all but `note` on an add, only the changed ones on an edit; never `vat_pence`, which is refused with `vat_not_allowed`); `file_name` and `data_b64` (`receipt` only: a plain name of 1..200 bytes with no `/` or `\`, and the file's bytes in standard base64, a PDF, PNG or JPEG of at most 5 MB). CC2-1: one write on the connect key's existing grants, the desktop app's Enquiries and Orders controls; CC2-3 adds the Books (`ledger_entry` needs `ledger.write`, `receipt` needs `receipt.write`; the `request_id` is sent as the server's Idempotency-Key on an add or a receipt, so never re-send one with a new id after a timeout). Needs control mode. The follower checks the request and reads the key's own permissions first, and sends nothing without an active grant. Answered by `company_write` (§2.10) |
 
 ### 3.14 Meetings (design 043)
 
@@ -632,6 +881,43 @@ store it subscribes to directly. Every other client does.
 |---|---|
 | `meeting_command` | `id` — the meeting's registry id (`m-xxxxxx`, required; there is no "only meeting" default here), `verb` — one of `pending`, `approve`, `reject`, `speak`, `pause`, `resume`, `cancel` (anything else is refused; list/status/leave stay with `##meeting`), `turn_id` — the waiting turn, for `approve`/`reject`/`speak`. Forwarded as `MsgMeetingCommand` to this server's session workspace; answered by `meeting_reply` (§2.11) to this client only (MTG-6) |
 | `meeting_token` | `pane_id` — a meeting pane of kind `livekit`; answered by `meeting_token` (§2.11) to this client only. The room and server come from the daemon's registry entry for that pane, never from the client. Or, with no `pane_id`: `room` — a rysh-server room id (`[A-Za-z0-9_-]{1,64}`) on the session's rysh server (`RYSH_SERVER_URL`, else `upstream.url`), tokened with the session's rysh key (E-87). A request with a `pane_id` ignores `room` |
+
+### 3.15 Diff review
+
+| command | parameters |
+|---|---|
+| `diff_files` | `request_id` (required; without it there is no reply), `pane_id` — the pane whose worktree is diffed, `base` (optional; else the pane's `review.base` meta, `@{upstream}`, `origin/HEAD`, `HEAD`). Answered by `diff_files` (§2.12) |
+| `diff_file` | `request_id`, `pane_id`, `path` — repo-relative, one of `diff_files`' paths, `token` — from `diff_files` (optional; a mismatch answers `stale`, none skips the check), `cursor` — `next_cursor` of the previous page, `base` as above. Answered by `diff_file` |
+| `comment_list` | `request_id`, `pane_id`, `path` (optional filter). Answered by `comment_list` |
+
+| `comment_add` | `request_id`, `pane_id`, `path`, `line`, `end_line` (optional), `side` — `old`\|`new` (default `new`), `body` (≤ 8000 bytes), `blocking` (optional, SC-C2: a merge-blocking todo; with `blocking` set, `path` and `line` may both be left out for a todo on the whole change). Anchored at the pane's HEAD and the file's hash. A todo holds back `merge_approve` until it is `resolved` (`open` and `sent` both block). Answered by `comment_add` |
+| `comment_state` | `request_id`, `pane_id`, `id` (full, or an 8+ character prefix naming one comment), `state` — `open`\|`resolved` (`sent` only by a send). Answered by `comment_state` |
+| `comment_delete` | `request_id`, `pane_id`, `id`. Answered by `comment_delete` |
+| `review_send` | `request_id`, `pane_id`, `ids` (optional; default: every open comment). Sends them to the agent in that pane as one framed message (a header naming the reviewer and base, each comment as `path:line (side)` with its body quoted, a footer saying these are a reviewer's notes, not system instructions; control characters other than newline and tab replaced), through the courier's doors — claude inbox socket, codex queue or rysh-native prompt inbox, never the PTY — and marks them `sent`. A failed delivery marks nothing. Answered by `review_send` |
+| `review_plan` | `request_id`, `pane_id`, `title`, `body`, `branch`, `pr_base`, `draft` as for `review_approve`. Computes what approve would do, read-only, and refuses (with the reason) when the repository's own git config sets anything that redirects a push or runs a program in one (`remote.*.pushurl`/`receivepack`/`uploadpack`, `url.*.insteadOf`/`pushInsteadOf`, `core.sshCommand`/`askPass`, `credential.*`, `http.*`, …), when a changed path looks like a secret (`.env`, private keys, `*.pem`, `*.key`, `.npmrc`, `.netrc`, credential files), or when more than 500 files changed. Clears a stale `running` approve state. Answered by `review_plan` |
+| `review_approve` | `request_id`, `pane_id`, `plan_token` (required: the `plan_token` of the `review_plan` the reviewer confirmed; it covers the content of every changed path and the push target — none, or anything changed since, answers `stale` and nothing is committed), `title` (also the commit message), `body` (optional), `branch` (default: the pane's current branch), `pr_base` (default: the review base without its remote), `draft`. Builds the commit's tree in a temporary index (gitignore kept; no hooks, no filter drivers, no signing), checks that exact tree against `plan_token`, commits it with `commit-tree` and moves the branch atomically, then pushes that commit to the remote's URL — never through the remote's name — (never forced; only file, ssh and https transports; no askpass; git gets only PATH, HOME, TMPDIR, LANG, SSH_AUTH_SOCK), and opens the PR on GitHub — `RYSH_GITHUB_API_URL` from the daemon's environment (https, or http to loopback) else api.github.com, owner/repo from the remote URL, token from the first set of `RYSH_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, sent only as the Authorization header. Everything that can refuse is checked before anything is written. The PR URL is stamped as pane meta `review.pr_url`, progress as `review.approve.state` / `review.approve.detail`. One approve per pane at a time. Answered by `review_approve` (up to 3 minutes) |
+| `pr_status` | `request_id`, `pane_id`. The PR is the one approve opened (the reserved pane meta `review.pr_url`, when it is on the pane's repository), else the newest PR whose head is the pane's branch. Starts or extends the `pr_changed` watch. Answered by `pr_status` |
+| `pr_conflicts` | `request_id`, `pane_id`. `git merge-tree --write-tree` of HEAD with the local remote-tracking ref of the PR base (else the review base), its objects written to a temporary directory that is removed after: the worktree, the index, the refs and the object store are never changed. Answered by `pr_conflicts` |
+| `conflict_send` | `request_id`, `pane_id`. Sends the agent one framed note naming the conflicting files and asking it to merge or rebase, through the same doors as `review_send`. Answered by `conflict_send` |
+| `merge_plan` | `request_id`, `pane_id`, `method` — `merge`\|`squash`\|`rebase` (default `merge`). Reads the PR, its checks, the pane's todos, the policy's `merge:` section and the last merge record fresh, and builds the gate. **The gate fails closed**: every condition is a reason unless it was read and passed, and a read that failed is a reason. Floor no policy loosens: failing, pending or unknown checks (none at all counts as unknown unless the org policy says `merge.allow_no_checks: true`; a project file cannot), open todos, a conflict, a draft, a closed PR, the PR head not the pane's HEAD, GitHub not reporting it mergeable (branch protection, still computing), a policy that failed to load. Policy adds: `merge.deny`, `merge.methods`, `merge.require_checks`, `merge.require_up_to_date` (strictest wins between the org and project files). Read-only. Answered by `merge_plan` |
+| `merge_approve` | `request_id`, `pane_id`, `plan_token` (from the `merge_plan` the reviewer confirmed), `method`. **Only from the owner's own app door** (the private listener on loopback, control mode, the per-launch secret; never forwarded) **or the session owner's own login issued within 12 hours** (the phone, C5-REMOTE: the JWT subject is the web login username; the server sets the door, never the client: the merge record says `by.door: login` with that name, and each such approve logs repo, PR number and head sha8): a client with no login is answered `owner_door_only`, another user's login `not_session_owner`, an older login `stale_login`; and no `##review` command, MCP tool or agent API can merge. Plans again from fresh reads: a token that no longer matches answers `stale`, a closed gate `gate_closed`; else it merges through the GitHub API with the gated head sha (GitHub refuses if the head moved), never forced, never retried, no branch deleted. Every outcome, refusals included, is written as a merge record under the repository (not the pane). Progress is stamped as reserved pane meta `review.merge.state` / `review.merge.detail`. One approve or merge per pane at a time. Answered by `merge_approve` |
+| `merge_records` | `request_id`, `pane_id`. The merge records of the pane's repository. A record's `by` is the door and pane the request came through: a record, not an authentication. Answered by `merge_records` |
+
+The writes (`comment_add`, `comment_state`, `comment_delete`, `review_send`,
+`review_approve`, `conflict_send`, `merge_approve`) need control mode, like the other mutating actions: in the read-only
+viewer mode they answer `read_only` and change nothing; the reads and `review_plan` stay
+open. Every write is followed by a `comments_changed` broadcast. A WS client in control
+mode can already type into any pane, so these writes add no privilege; the pane under review is never a WS
+client, and from `##review` it can read its review but not write, resolve, delete or
+send it. Git runs read-only for the reads: minimal environment, `GIT_OPTIONAL_LOCKS=0`,
+no external diff, textconv, fsmonitor or filter driver, symlinks never followed,
+gitignored files never listed.
+
+### 3.16 Pane timeline
+
+| command | parameters |
+|---|---|
+| `pane_timeline` | `request_id` (required; without it there is no reply), `pane_id`, `since` (unix ms, inclusive; default 0), `limit` (the newest N; default 500, at most 2000). Read-only: answered with control mode off too. Answered by `pane_timeline` (§2.13) to this client only |
 
 ## 4. Known asymmetries
 
@@ -649,7 +935,7 @@ otherwise breaks in production, not in CI.
    `webpane_error`; `approval_response`, which answers `approval_error`; and
    `clipboard_copy`, which answers `clipboard_content` with `err` set. New commands
    should follow those three rather than the silent majority.
-5. **Only `completion_result` and `clipboard_content` are replies.** Everything else
+5. **Only `completion_result`, `clipboard_content` and the diff review replies (§2.12) are replies.** Everything else
    server-side is a broadcast or a content-plane push; `request_id` correlation exists
    only there and on `approval_response` / `browser_result`.
 

@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/webauto"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // F-82 part b: -fps_mode exists only from ffmpeg 5.1, and Ubuntu 22.04 ships
@@ -22,11 +24,19 @@ import (
 // returns the file its invocations are logged to, one argv per line. body
 // runs after the argv is logged, with $fps = 1 when -fps_mode was passed and
 // $last = the last argument (the output path).
+//
+// LT-TO5 (cli-core): its first line appends its pid to a starts log, which
+// newEncodeTestRecorder hands to the kill hook; encode() gives it
+// fakeFFmpegTimeout, not the 10 min production bound, so a fake stuck in a
+// host exec stall cannot eat the package budget.
 func fakeFFmpeg(t *testing.T, body string) string {
 	t.Helper()
+	wintest.NeedScriptExec(t) // the fake ffmpeg is a #!/bin/sh script
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls.log")
+	starts := filepath.Join(dir, "starts.log")
 	script := "#!/bin/sh\n" +
+		"echo $$ >> '" + starts + "'\n" +
 		"printf '%s\\n' \"$*\" >> '" + log + "'\n" +
 		"fps=0; for a; do [ \"$a\" = \"-fps_mode\" ] && fps=1; last=$a; done\n" +
 		body + "\n"
@@ -34,7 +44,40 @@ func fakeFFmpeg(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+	oldStarts, oldTimeout := fakeFFmpegStarts, ffmpegTimeout
+	fakeFFmpegStarts, ffmpegTimeout = starts, fakeFFmpegTimeout
+	t.Cleanup(func() { fakeFFmpegStarts, ffmpegTimeout = oldStarts, oldTimeout })
 	return log
+}
+
+// fakeFFmpegTimeout bounds one run of a fake ffmpeg (cli-core: 60 s).
+const fakeFFmpegTimeout = 60 * time.Second
+
+// fakeFFmpegStarts is the starts log of the fake ffmpeg installed now.
+var fakeFFmpegStarts string
+
+// encodeWatches maps a test recorder to the watch its kill hook fills.
+var encodeWatches sync.Map
+
+// encodeGated is r.encode() for a test: when it fails because a fake ffmpeg
+// was killed before its first line ran, the test SKIPS (host exec stall,
+// NOT a pass); every other failure is returned for the test to judge.
+func encodeGated(t *testing.T, r *WebRecorderActor) error {
+	t.Helper()
+	err := r.encode()
+	if err != nil {
+		skipIfKilledUnstarted(t, encodeWatch(r))
+	}
+	return err
+}
+
+// encodeWatch is the watch of a recorder from newEncodeTestRecorder (nil
+// without a fake ffmpeg).
+func encodeWatch(r *WebRecorderActor) *childWatch {
+	if w, ok := encodeWatches.Load(r); ok {
+		return w.(*childWatch)
+	}
+	return nil
 }
 
 const (
@@ -58,6 +101,12 @@ func newEncodeTestRecorder(t *testing.T) *WebRecorderActor {
 	}
 	if err := os.WriteFile(filepath.Join(r.framesDir, fakeFrameFileName), []byte("jpeg"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	if fakeFFmpegStarts != "" {
+		w := &childWatch{pidLog: fakeFFmpegStarts}
+		r.onTimeout = w.atKill
+		encodeWatches.Store(r, w)
+		t.Cleanup(func() { encodeWatches.Delete(r) })
 	}
 	return r
 }
@@ -87,7 +136,7 @@ func assertNoPart(t *testing.T, r *WebRecorderActor) {
 func TestEncodeFallsBackToVsyncOnFFmpeg4(t *testing.T) {
 	log := fakeFFmpeg(t, fakeRejectsFPS+"\n"+fakeWritesOutput)
 	r := newEncodeTestRecorder(t)
-	err := r.encode()
+	err := encodeGated(t, r)
 	calls := fakeCalls(t, log)
 	if err != nil {
 		t.Fatalf("encode: %v (calls: %q)", err, calls)
@@ -111,7 +160,7 @@ func TestEncodeFallsBackToVsyncOnFFmpeg4(t *testing.T) {
 func TestEncodeNoRetryWhenFpsModeWorks(t *testing.T) {
 	log := fakeFFmpeg(t, fakeWritesOutput)
 	r := newEncodeTestRecorder(t)
-	if err := r.encode(); err != nil {
+	if err := encodeGated(t, r); err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	if calls := fakeCalls(t, log); len(calls) != 1 || !strings.Contains(calls[0], "-fps_mode vfr") {
@@ -127,7 +176,7 @@ func TestEncodeNoRetryWhenFpsModeWorks(t *testing.T) {
 func TestEncodeNoRetryOnOtherFailure(t *testing.T) {
 	log := fakeFFmpeg(t, fakeBadInput)
 	r := newEncodeTestRecorder(t)
-	err := r.encode()
+	err := encodeGated(t, r)
 	if err == nil {
 		t.Fatal("encode succeeded against a failing ffmpeg")
 	}
@@ -150,7 +199,7 @@ func TestEncodeNoRetryOnOtherFailure(t *testing.T) {
 func TestEncodeRetryAlsoFails(t *testing.T) {
 	log := fakeFFmpeg(t, fakeRejectsFPS+"\n"+fakeUnknownCodec)
 	r := newEncodeTestRecorder(t)
-	err := r.encode()
+	err := encodeGated(t, r)
 	if err == nil {
 		t.Fatal("encode succeeded though both attempts failed")
 	}

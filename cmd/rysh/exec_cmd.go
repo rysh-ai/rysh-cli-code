@@ -41,12 +41,23 @@ import (
 // execResult is the --json line. Kept deliberately small: a script that wants
 // more should ask the daemon, not parse prose.
 type execResult struct {
-	OK          bool   `json:"ok"`
-	Status      int    `json:"status"`
-	Command     string `json:"command"`
-	Output      string `json:"output,omitempty"`
-	Error       string `json:"error,omitempty"`
+	OK      bool   `json:"ok"`
+	Status  int    `json:"status"`
+	Command string `json:"command"`
+	Output  string `json:"output,omitempty"`
+	Error   string `json:"error,omitempty"`
+	// Code names a transport failure a caller can match (session_not_found).
+	Code        string `json:"code,omitempty"`
 	StatusAware bool   `json:"status_aware"`
+}
+
+// execErrorCode is the --json code for a transport failure ("" for none).
+func execErrorCode(err error) string {
+	var nf *cli.SessionNotFoundError
+	if errors.As(err, &nf) {
+		return "session_not_found"
+	}
+	return ""
 }
 
 // runExecCmd implements `rysh exec [flags] [--] <## command>`.
@@ -86,13 +97,13 @@ func runExecCmd(cfg config.Config, args []string) error {
 	if quiet {
 		run = cli.RyshCommandQuiet
 	}
-	resp, err := run(store, sess, tabID, paneID, command)
+	resp, err := run(store, sess, tabID, paneID, command, os.Getenv("RYSH_PANE"))
 	if err != nil {
 		// Transport failure: the command never ran. Distinct from a command
 		// that ran and refused, though both exit 1 — a script reading --json
 		// sees ok=false with no output.
 		if asJSON {
-			printExecJSON(execResult{Status: 1, Command: command, Error: err.Error()})
+			printExecJSON(execResult{Status: 1, Command: command, Error: err.Error(), Code: execErrorCode(err)})
 			os.Exit(1)
 		}
 		return err

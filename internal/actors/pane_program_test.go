@@ -64,7 +64,7 @@ func TestClaudeLaunchCommand(t *testing.T) {
 
 	// Without a prompt there must be no trailing argv at all: an empty "" would
 	// be an empty first message, not "no message".
-	if bare := claudeLaunchCommand("id", "", ""); strings.Contains(bare, `"$(cat`) || strings.HasSuffix(bare, `""`) {
+	if bare := claudeLaunchCommand(goodSID, "", ""); strings.Contains(bare, `"$(cat`) || strings.HasSuffix(bare, `""`) {
 		t.Errorf("no-prompt launch should end at the flags: %s", bare)
 	}
 }

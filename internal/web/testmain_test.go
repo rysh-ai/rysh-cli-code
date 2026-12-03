@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestMain keeps every test in this package away from the user's real config
@@ -27,6 +28,9 @@ func TestMain(m *testing.M) {
 		os.Exit(2)
 	}
 	handover.secret = secret
+	// Open forwards are re-checked every 50ms, not 2s. Set here, before any
+	// server starts, because watchForwards reads it from its own goroutine.
+	forwardCheckEvery = 50 * time.Millisecond
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

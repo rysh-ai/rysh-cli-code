@@ -208,6 +208,8 @@ func TestMeetingNoticeReachesTheVisibleBuffer(t *testing.T) {
 	rysh := recordSubject(t, nc, msg.T("pane", "p1", "output", "rysh"))
 
 	meetingPaneNotice(w, "p1", "\n[meeting] m-4c8abf: refused\n") // the seam's default
+	merged.waitFor(t, 1)
+	rysh.waitFor(t, 1)
 	settle(t, nc)
 
 	for name, rec := range map[string]*subjectRecorder{"merged output (shell/prompt/chat modes)": merged, "rysh output": rysh} {

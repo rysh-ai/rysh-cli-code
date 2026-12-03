@@ -240,6 +240,30 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 		_ = w.pub.Send(msg.T("pane", targetPane, "inbox"), &msg.MsgPaneSetGivenName{Name: givenName})
 		fmt.Fprintf(out, "\n[rysh] pane %s given-name set to %q\n", targetPane, givenName)
 
+	case "secret-env":
+		// ##pane secret-env <NAME>|off (E1-CX)
+		w.handlePaneSecretEnv(out, paneID, args[1:])
+
+	case "mode":
+		// ##pane mode [plan on|off] [effort <level>|off] [model <m>|off] (SC-E7)
+		w.handlePaneMode(out, paneID, args[1:])
+
+	case "archive", "unarchive":
+		// ##pane archive|unarchive [--pane <id>] [--json] (ARCH)
+		w.handlePaneArchiveCommand(out, paneID, args[1:], sub == "archive")
+
+	case "archived":
+		// ##pane archived [--json] (ARCH)
+		w.cmdPaneArchived(out, args[1:])
+
+	case "goal":
+		// ##pane goal <objective> [@pane] (E7-CORE: Codex's /goal, codex panes only)
+		w.handlePaneGoal(out, paneID, args[1:])
+
+	case "plan-first", "plan":
+		// ##pane plan-first on|off [<pane id>] · ##pane plan approve <pane id> (E7-CORE)
+		w.handlePanePlanFirst(out, paneID, args)
+
 	case "meta":
 		// ##pane meta [--pane <id>] list
 		// ##pane meta [--pane <id>] get <key>
@@ -303,7 +327,7 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 				w.failRyshUsage("usage: ##pane meta set <key> <value>")
 				break
 			}
-			if why := paneMetaReserved(rest[1]); why != "" {
+			if why := metaKeyReserved(rest[1]); why != "" && !ownerSettableReserved(rest[1]) {
 				fmt.Fprintf(out, "\n[rysh] %s\n", why)
 				w.failRysh("%s", why)
 				break
@@ -312,7 +336,14 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 			// split on whitespace, so a value with spaces would otherwise lose
 			// everything after the first one.
 			value := strings.Join(rest[2:], " ")
-			_ = w.pub.Send(msg.T("pane", target, "inbox"), &msg.MsgPaneSetMeta{Key: rest[1], Value: value})
+			if ownerSettableReserved(rest[1]) && !validAgentSessionID(strings.TrimSpace(value)) {
+				why := fmt.Sprintf("meta key %q must be a valid session id", rest[1])
+				fmt.Fprintf(out, "\n[rysh] %s\n", why)
+				w.failRysh("%s", why)
+				break
+			}
+			// Reserved keys reach the pane only through the granted path (PM-1).
+			_ = sendPaneMetaAsDaemon(w.pub, target, rest[1], value)
 			fmt.Fprintf(out, "\n[rysh] pane %.8s meta %s = %s\n", target, rest[1], value)
 		case "delete", "rm", "del", "unset":
 			if len(rest) < 2 {
@@ -320,7 +351,7 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 				w.failRyshUsage("usage: ##pane meta delete <key>")
 				break
 			}
-			if why := paneMetaReserved(rest[1]); why != "" {
+			if why := metaKeyReserved(rest[1]); why != "" && !ownerSettableReserved(rest[1]) {
 				fmt.Fprintf(out, "\n[rysh] %s\n", why)
 				w.failRysh("%s", why)
 				break
@@ -331,7 +362,7 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 				break
 			}
 			// Empty value is the delete: see MsgPaneSetMeta.
-			_ = w.pub.Send(msg.T("pane", target, "inbox"), &msg.MsgPaneSetMeta{Key: rest[1]})
+			_ = sendPaneMetaAsDaemon(w.pub, target, rest[1], "")
 			fmt.Fprintf(out, "\n[rysh] pane %.8s meta %s deleted\n", target, rest[1])
 		default:
 			ryshWriter(out).Unknown("pane meta", sub,
@@ -468,6 +499,12 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 		// system prompt + tool allow-list (design 093 H1).
 		w.handlePaneProfileCommand(out, args[1:])
 
+	case "timeline":
+		// ##pane timeline [--pane <ref>] [--since <ms>] [--limit <n>] [--json]
+		// -> the pane's timeline (row TL): turns, tool calls, approvals,
+		// subagents, from its claude's transcript and the daemon's events.
+		w.handlePaneTimelineCommand(out, paneID, args[1:])
+
 	case "delete":
 		// ##pane delete <pane-id>  -> delete the pane with that id (see ##pane list)
 		if len(args) < 2 {
@@ -495,6 +532,9 @@ func (w *WorkspaceActor) handlePaneCommand(ctx actor.Context, out *strings.Build
 			"##pane provider [name [model]]",
 			"##pane model [<provider>/<name>|list|default]",
 			"##pane delete <pane-id>",
+			paneTimelineUsage,
+			"##pane archive|unarchive [--pane <id>] [--json]",
+			"##pane archived [--json]",
 			"##pane share start|stop|status",
 			"##pane approval-pane <name1> [name2] ... | clear | list",
 			paneProfileUsage,

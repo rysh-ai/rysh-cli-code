@@ -15,4 +15,7 @@ const (
 	DirRight Direction = "right"
 	DirUp    Direction = "up"
 	DirDown  Direction = "down"
+	// DirLast asks a stack for its previously active pane (stack mode 's',
+	// TUI-PREV): pressed again, it toggles back.
+	DirLast Direction = "last"
 )

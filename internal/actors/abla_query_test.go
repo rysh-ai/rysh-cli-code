@@ -343,7 +343,10 @@ func TestBoardTailLeavesTheRosterAloneWhenTheSnapshotFAILS(t *testing.T) {
 	t.Cleanup(abla.Stop)
 	registerTwoAgentsAndOneGhost(t, abla, pub)
 
-	reply, err := board.Ask(nc, "", board.Query{}, boardQueryTestTimeout)
+	// The snapshot lookup has no responder, so it always waits out its own
+	// timeout first; give the Ask that much plus room for a loaded machine
+	// (release rehearsal 11-15: load1 ~20 made a 2 s Ask miss).
+	reply, err := board.Ask(nc, "", board.Query{}, ablaSnapshotTimeout+8*time.Second)
 	if err != nil {
 		t.Fatalf("Ask: %v", err)
 	}

@@ -42,6 +42,10 @@ type Record struct {
 	// "attached (app)". Maintained live by the daemon's web hub.
 	AppClients int `json:"app_clients,omitempty"`
 	NATSPort   int `json:"nats_port,omitempty"`
+	// NATSDataDir is the bus's JetStream store directory (absolute), so a
+	// sandbox can hide it wherever nats.data_dir puts it (design 101 PM-3b;
+	// sandbox.BusDataDirs reads it). Empty in records from older daemons.
+	NATSDataDir string `json:"nats_data_dir,omitempty"`
 	// ProxyPort is the loopback governance proxy's port (design 001) while it is
 	// running, or 0 when it is off. Maintained live by the daemon on ##proxy
 	// on/off (read-modify-write, so attach bookkeeping is preserved), so tools
@@ -371,6 +375,13 @@ func (s *Store) Delete(name string) error {
 		}
 	}
 
+	// The session manifest (actors/workspace_session_manifest.go) can rebuild
+	// a layout; a deleted session must not hand its layout to a new session
+	// that reuses the name. Only the manifest — the session's directory also
+	// holds audit logs that outlive it.
+	if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`) {
+		_ = os.RemoveAll(filepath.Join(s.dir, name, "manifest"))
+	}
 	// Remove the session record file.
 	if rmErr := os.Remove(s.pathFor(name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 		return rmErr
@@ -520,7 +531,18 @@ func sanitizeName(name string) string {
 	if name == "" {
 		return "default"
 	}
-	return strings.ReplaceAll(name, string(filepath.Separator), "-")
+	return FileStem(name)
+}
+
+// FileStem is a session name with every path separator of this OS
+// made "-", so its record file stays inside sessions/: "/" and, on Windows,
+// "\" as well (G10: "../x" left the directory there). Unchanged on unix.
+func FileStem(name string) string {
+	name = strings.ReplaceAll(name, string(filepath.Separator), "-")
+	if filepath.Separator != '/' {
+		name = strings.ReplaceAll(name, "/", "-")
+	}
+	return name
 }
 
 // UpdateAppClients records the daemon's live desktop-app (WebSocket) client
@@ -636,25 +658,11 @@ func UpdateWebMeta(cfg config.Config, name string, meta WebMeta) {
 }
 
 // ProcessAlive reports whether a process with the given PID is still running.
-// A zombie (exited but not yet reaped by its parent) counts as DEAD: signal 0
-// succeeds on zombies, but the process can never run again. Treating zombies
-// as alive made Terminate report "still alive after SIGKILL" (delete-session
-// bailed without removing the record) and made spawn/attach believe a dead
-// daemon was still serving its session.
+// The check is per platform: process_alive_other.go (signal 0, zombies dead) and
+// process_alive_windows.go (G10, 11-20: signal 0 is not supported on Windows, so the
+// old check called every live daemon dead and the registry reconciled it to stopped).
 func ProcessAlive(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// Since Go 1.23, FindProcess holds a pidfd that only Release (or a GC
-	// finalizer) closes. The daemon calls this every couple of seconds per
-	// pane with more than one size claim, so without Release the pidfds pile
-	// up between GCs — a 45-day daemon held 11 open on one attached TUI.
-	defer func() { _ = process.Release() }()
-	if process.Signal(syscall.Signal(0)) != nil {
-		return false
-	}
-	return !processZombie(pid)
+	return processAlive(pid)
 }
 
 // processZombie reports whether pid is a zombie process. Linux reads the
@@ -700,7 +708,29 @@ func terminate(pid int, grace time.Duration, stillOurs func() bool) error {
 	}
 	process, err := os.FindProcess(pid)
 	if err != nil {
+		if noSuchProcess(err) {
+			return nil // already gone: Windows opens the PID to find it (G10)
+		}
 		return err
+	}
+
+	// Windows has no SIGTERM (os.Process.Signal: "not supported by windows"): no graceful
+	// step exists there, so check the PID is still ours and end it (TerminateProcess).
+	// The record a killed daemon leaves is reconciled to stopped by its next read (G10 P2).
+	if !hasGracefulSignal {
+		if stillOurs != nil && !stillOurs() {
+			return nil
+		}
+		if err := process.Kill(); err != nil {
+			if errors.Is(err, os.ErrProcessDone) {
+				return nil
+			}
+			return err
+		}
+		if waitGone(pid, 5*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("process %d still alive after kill", pid)
 	}
 
 	if err := process.Signal(syscall.SIGTERM); err != nil {

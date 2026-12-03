@@ -61,6 +61,16 @@ const ansaResumeNudge = "You were interrupted mid-task and have just been resume
 // newer fleetctl, and a made-up resume command would be a receipt for a launch
 // that failed.
 func ansaResumeCommand(agent, sid, extraArgs string) string {
+	return ansaResumeCommandUnless(agent, sid, extraArgs, "")
+}
+
+// ansaResumeCommandUnless is ansaResumeCommand whose typed line's static
+// fallback also stops when stop succeeds (nativeAgentDirStop: the cd before
+// it did not land; security-lead ledger 450).
+func ansaResumeCommandUnless(agent, sid, extraArgs, stop string) string {
+	if sid != "" && !validAgentSessionID(sid) {
+		return agentSessionIDRefusalCmd() // SP-1, as nativeAgentCommand
+	}
 	var cmd string
 	switch agent {
 	case "codex":
@@ -69,7 +79,7 @@ func ansaResumeCommand(agent, sid, extraArgs string) string {
 			if extraArgs != "" {
 				cmd += " " + extraArgs
 			}
-			return nativeAgentScrubbed(nativeAgentCodex, cmd+" "+sid+" "+shellQuote(ansaResumeNudge))
+			return nativeAgentScrubbed(nativeAgentCodex, stop, cmd+" "+sid+" "+shellQuote(ansaResumeNudge))
 		}
 		cmd = "codex resume --last"
 	default:
@@ -78,7 +88,7 @@ func ansaResumeCommand(agent, sid, extraArgs string) string {
 	if extraArgs != "" {
 		cmd += " " + extraArgs
 	}
-	return nativeAgentScrubbed(agent, cmd+" "+shellQuote(ansaResumeNudge))
+	return nativeAgentScrubbed(agent, stop, cmd+" "+shellQuote(ansaResumeNudge))
 }
 
 const ansaMetaFleetWorktree = "fleet.worktree"
@@ -132,20 +142,31 @@ func ansaResumeLine(p ansaPane, agent, sid string) (string, error) {
 			"start it unsandboxed — resume it in the pane with ##%s --resume", prof, agent)
 	}
 	extra := ansaPaneAgentArgs(p)
+	gate := planFirstGate(p.meta)
+	if gate {
+		// E7-CORE: a gated pane comes back gated (agent_plan_first.go).
+		args, why := planFirstLine(agent, extra, "")
+		if why != "" {
+			return "", fmt.Errorf("%s", why)
+		}
+		extra = args
+	}
 	if nativeAgentKind(agent) == nativeAgentClaude {
 		// The bridge, as on every other claude launch (claudeBridgeArgs).
-		extra = strings.TrimSpace(extra + claudeBridgeArgs(nativeAgentSpec{Kind: nativeAgentClaude, Args: extra}))
+		extra = strings.TrimSpace(extra + claudeBridgeArgs(nativeAgentSpec{Kind: nativeAgentClaude, Args: extra, Mode: agentMode{PlanFirst: gate, Fast: agentModeFromMeta(p.meta).Fast}}))
 	}
-	cmd := ansaResumeCommand(agent, sid, extra)
 	dir := ansaPaneCwd(p)
 	if dir == "" {
-		return cmd, nil
+		return ansaResumeCommand(agent, sid, extra), nil
 	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return "", fmt.Errorf("its working directory %s is gone — not resuming "+
 			"in place, which would attach it to whichever conversation is newest there", dir)
 	}
-	return "cd " + shellQuote(dir) + " && " + cmd, nil
+	// The check above is at build time; the cd runs later, and a cd that fails
+	// then must start nothing (the stop guards the typed line's fallback).
+	cmd := ansaResumeCommandUnless(agent, sid, extra, nativeAgentDirStop(dir))
+	return "cd -- " + shellQuoteAnyShell(posixShellPath(dir)) + " && " + cmd, nil
 }
 
 // ansaAgentRysh is the agent that is not a CLI at all: rysh's own

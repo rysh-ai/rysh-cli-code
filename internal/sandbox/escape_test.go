@@ -17,6 +17,7 @@ import (
 // escape_e2e_test.go.
 
 func TestMacOSNetworkOnStillDeniesHostLoopbackExceptProxyPort(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, func(_ *Profile, s *Spec) {
@@ -72,6 +73,7 @@ func TestMacOSNetworkOnStillDeniesHostLoopbackExceptProxyPort(t *testing.T) {
 }
 
 func TestMacOSRemoteProxyURLOpensNoLoopbackPort(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, func(_ *Profile, s *Spec) {
@@ -90,6 +92,7 @@ func TestMacOSRemoteProxyURLOpensNoLoopbackPort(t *testing.T) {
 }
 
 func TestMacOSDeniesLaunchServicesAndAppleEvents(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, nil)
@@ -107,11 +110,15 @@ func TestGitMetaPaths(t *testing.T) {
 	ws := "/w/proj"
 	got := mustList(t)(GitMetaPaths(ws, ""))
 	want := []string{"/w/proj/.git/commondir", "/w/proj/.git/config", "/w/proj/.git/config.worktree", "/w/proj/.git/gitdir", "/w/proj/.git/hooks"}
+	for i := range want {
+		want[i] = filepath.FromSlash(want[i]) // the paths are joined with the host separator
+	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("ordinary checkout: got %v want %v", got, want)
 	}
 	got = mustList(t)(GitMetaPaths(ws, "/r/main/.git"))
 	for _, w := range []string{"/r/main/.git/config", "/r/main/.git/hooks", "/r/main/.git/config.worktree", "/w/proj/.git/config"} {
+		w = filepath.FromSlash(w)
 		found := false
 		for _, g := range got {
 			found = found || g == w
@@ -123,6 +130,7 @@ func TestGitMetaPaths(t *testing.T) {
 }
 
 func TestMacOSGitMetadataIsReadOnly(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, nil)
@@ -149,6 +157,7 @@ func TestMacOSGitMetadataIsReadOnly(t *testing.T) {
 }
 
 func TestMacOSGitMetadataStaysReadOnlyUnderPolicyCarveOut(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	git := filepath.Join(l.ws, ".git")
@@ -214,6 +223,7 @@ func TestContainerNoGitDirAddsNoGitMounts(t *testing.T) {
 // macOS sandbox may reach. A provider URL that names the session bus port
 // would reopen exactly what E1 closed, so it refuses the start.
 func TestMacOSProviderPortThatIsTheBusRefuses(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	// The spec's ANTHROPIC_BASE_URL is http://127.0.0.1:1.

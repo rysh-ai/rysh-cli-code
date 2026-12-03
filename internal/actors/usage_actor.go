@@ -3,6 +3,7 @@
 package actors
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -55,12 +56,32 @@ type UsageActor struct {
 	// double-count `##cost` — which is exactly what emitting a second record
 	// under a synthetic tenant id would have done.
 	byDayTenant map[string]map[string]*usageAgg
+	// byDayTask[dayKey][task] (CF, R19): the same records indexed by task, a
+	// third second index of the same kind. Never part of the session total.
+	byDayTask map[string]map[string]*usageAgg
+	// byDayTaskSeat[dayKey]["<task>/<seat>"] (G14): a task's cost by seat.
+	byDayTaskSeat map[string]map[string]*usageAgg
+	// byDayHarness[dayKey][harnessAggName(source, harness)] (design 096 H-3):
+	// the same records by source and harness, so the usage history can add
+	// rysh's own seats and other CLIs without re-counting what the harness
+	// reader already counts. Never part of the session total.
+	byDayHarness map[string]map[string]*usageAgg
+	// paneLabels[paneID] is what a pane told the ledger it runs (agent) and
+	// works on (task); a record's own AgentName/Task wins over it.
+	paneLabels map[string]msg.MsgUsagePaneLabels
 	// ceilings[paneID] is the pane's hard token ceiling (0 ⇒ none).
 	ceilings map[string]int64
 	// tenantCeilings[tenant] is the customer's hard token ceiling (0 ⇒ none).
 	tenantCeilings map[string]int64
+	// usdCeilings[paneID] is the pane's daily estimated-cost ceiling in
+	// micro-USD (E6-B; 0 ⇒ none). Separate from the token ceiling.
+	usdCeilings map[string]int64
 	// lastPersist gates KV writes to ≤1 / 2s per persisted key.
 	lastPersist map[string]time.Time
+	// persistWarned: a failed KV write has been logged (once).
+	persistWarned bool
+	// meterHooks: the live pane meter (usage_meter.go, SC-E6).
+	meterHooks
 }
 
 // usageAgg is the in-memory rollup persisted per (day, pane).
@@ -91,8 +112,13 @@ func NewUsageActor(sessionName string, pub *msg.NATSPublisher, nc *nats.Conn) *U
 		byDayPane:      map[string]map[string]*usageAgg{},
 		byDayAgent:     map[string]map[string]*usageAgg{},
 		byDayTenant:    map[string]map[string]*usageAgg{},
+		byDayTask:      map[string]map[string]*usageAgg{},
+		byDayTaskSeat:  map[string]map[string]*usageAgg{},
+		byDayHarness:   map[string]map[string]*usageAgg{},
+		paneLabels:     map[string]msg.MsgUsagePaneLabels{},
 		ceilings:       map[string]int64{},
 		tenantCeilings: map[string]int64{},
+		usdCeilings:    map[string]int64{},
 		lastPersist:    map[string]time.Time{},
 	}
 }
@@ -138,6 +164,7 @@ func (u *UsageActor) SetCeilings(c map[string]int64) {
 func (u *UsageActor) Receive(ctx actor.Context) {
 	switch m := ctx.Message().(type) {
 	case *actor.Started:
+		u.self, u.system = ctx.Self(), ctx.ActorSystem()
 		u.openKV()
 		u.restoreFromKV()
 		u.pruneOld()
@@ -162,13 +189,14 @@ func (u *UsageActor) Receive(ctx actor.Context) {
 	case *msg.MsgUsageRecord:
 		u.ingest(m)
 
+	case *usageMeterFlush:
+		u.flushMeter(m.pane)
+
+	case *msg.MsgUsagePaneLabels:
+		u.setPaneLabels(m)
+
 	case *msg.MsgUsageBudgetSet:
-		if m.CeilingTokens <= 0 {
-			delete(u.ceilings, m.PaneID)
-		} else {
-			u.ceilings[m.PaneID] = m.CeilingTokens
-		}
-		u.persistCeilings()
+		u.applyBudgetSet(m)
 
 	case *msg.RequestEnvelope:
 		switch inner := m.Inner.(type) {
@@ -176,6 +204,8 @@ func (u *UsageActor) Receive(ctx actor.Context) {
 			_ = m.Reply(u.checkBudget(inner.PaneID, inner.Tenant))
 		case *msg.MsgUsageSnapshotRequest:
 			_ = m.Reply(u.snapshot(inner.Window))
+		case *msg.MsgUsageLedgerDaysRequest:
+			_ = m.Reply(&msg.MsgUsageLedgerDaysReply{Rows: u.ledgerDays(inner.Days)})
 		}
 	}
 }
@@ -211,13 +241,42 @@ func (u *UsageActor) ingest(rec *msg.MsgUsageRecord) {
 	paneAgg := aggFor(u.byDayPane, day, rec.PaneID)
 	addToAgg(paneAgg, rec, cost, known)
 	u.persistAgg(aggKVKey(day, rec.PaneID), paneAgg)
+	u.noteMeter(rec, paneAgg)
 
-	// By agent (only records a producer attributed to a named agent/humanoid).
-	if rec.AgentName != "" {
-		agentAgg := aggFor(u.byDayAgent, day, rec.AgentName)
-		addToAgg(agentAgg, rec, cost, known)
-		u.persistAgg(agentAggKVKey(day, rec.AgentName), agentAgg)
+	// By agent: a named autonomous agent/humanoid (the producer's AgentName),
+	// else the agent the pane runs (CF: its agent.kind label).
+	labels := u.paneLabels[rec.PaneID]
+	agent := rec.AgentName
+	if agent == "" {
+		agent = labels.Agent
 	}
+	if agent != "" {
+		agentAgg := aggFor(u.byDayAgent, day, agent)
+		addToAgg(agentAgg, rec, cost, known)
+		u.persistAgg(agentAggKVKey(day, agent), agentAgg)
+	}
+
+	// By task (CF): the producer's Task, else the pane's task label.
+	task := rec.Task
+	if task == "" {
+		task = labels.Task
+	}
+	if task != "" {
+		taskAgg := aggFor(u.byDayTask, day, task)
+		addToAgg(taskAgg, rec, cost, known)
+		u.persistAgg(taskAggKVKey(day, task), taskAgg)
+		if msg.ValidUsageSeat(rec.Seat) {
+			seatAgg := aggFor(u.byDayTaskSeat, day, task+"/"+rec.Seat)
+			addToAgg(seatAgg, rec, cost, known)
+			u.persistAgg(taskSeatAggKVKey(day, task+"/"+rec.Seat), seatAgg)
+		}
+	}
+
+	// By source and harness (design 096 H-3).
+	harness := ledgerHarness(rec, labels.Agent)
+	harnessAgg := aggFor(u.byDayHarness, day, harnessAggName(rec.Source, harness))
+	addToAgg(harnessAgg, rec, cost, known)
+	u.persistAgg(harnessAggKVKey(day, rec.Source, harness), harnessAgg)
 
 	// By tenant (design 022 §4.3) — the same record, indexed a second way.
 	if rec.Tenant != "" {
@@ -234,8 +293,25 @@ func (u *UsageActor) ingest(rec *msg.MsgUsageRecord) {
 	if u.observer != nil {
 		priced := *rec
 		priced.CostMicroUSD = cost
+		// TC: the server gets the labels the ledger resolved (the pane's
+		// agent and task when the producer named none).
+		priced.AgentName, priced.Task = agent, task
 		u.observer.Record(priced)
 	}
+}
+
+// setPaneLabels records (or, with both fields empty, forgets) what a pane
+// runs and works on. Calls after it are charged to the new labels; earlier
+// ones keep theirs.
+func (u *UsageActor) setPaneLabels(l *msg.MsgUsagePaneLabels) {
+	if l == nil || l.PaneID == "" {
+		return
+	}
+	if l.Agent == "" && l.Task == "" {
+		delete(u.paneLabels, l.PaneID)
+		return
+	}
+	u.paneLabels[l.PaneID] = *l
 }
 
 // UsageObserver is a side-channel consumer of the same records the ledger
@@ -300,6 +376,35 @@ func (u *UsageActor) spentTodayTenant(tenant string) int64 {
 	return 0
 }
 
+// applyBudgetSet sets or clears a pane's token ceiling, or with USD its daily
+// estimated-cost ceiling; each leaves the other alone (E6-B).
+func (u *UsageActor) applyBudgetSet(m *msg.MsgUsageBudgetSet) {
+	if m == nil || m.PaneID == "" {
+		return
+	}
+	switch {
+	case m.USD && m.CeilingMicroUSD <= 0:
+		delete(u.usdCeilings, m.PaneID)
+	case m.USD:
+		u.usdCeilings[m.PaneID] = m.CeilingMicroUSD
+	case m.CeilingTokens <= 0:
+		delete(u.ceilings, m.PaneID)
+	default:
+		u.ceilings[m.PaneID] = m.CeilingTokens
+	}
+	u.persistCeilings()
+}
+
+// spentTodayUSD is the pane's estimated cost today in micro-USD.
+func (u *UsageActor) spentTodayUSD(paneID string) int64 {
+	if panes := u.byDayPane[dayKeyOf(time.Now())]; panes != nil {
+		if agg := panes[paneID]; agg != nil {
+			return agg.Cost
+		}
+	}
+	return 0
+}
+
 // checkBudget answers the hot-path budget query.
 //
 // When a tenant is named, BOTH ceilings are evaluated and the refusal wins: a
@@ -326,6 +431,20 @@ func (u *UsageActor) checkBudget(paneID, tenant string) *msg.MsgUsageCheckReply 
 		}
 	}
 
+	// The token ceiling is named first when both bind (E6-B).
+	if usd := u.usdCeilings[paneID]; paneOK && usd > 0 {
+		if spentUSD := u.spentTodayUSD(paneID); spentUSD >= usd {
+			return &msg.MsgUsageCheckReply{
+				PaneID:          paneID,
+				SpentTokens:     spent,
+				CeilingTokens:   ceiling,
+				Ok:              false,
+				Scope:           msg.UsageScopePaneUSD,
+				SpentMicroUSD:   spentUSD,
+				CeilingMicroUSD: usd,
+			}
+		}
+	}
 	return &msg.MsgUsageCheckReply{
 		PaneID:        paneID,
 		SpentTokens:   spent,
@@ -344,6 +463,13 @@ func (u *UsageActor) snapshot(window string) *msg.MsgUsageSnapshotReply {
 
 	byPane := mergeWindow(u.byDayPane, days)
 	byAgent := mergeWindow(u.byDayAgent, days)
+	byTask := mergeWindow(u.byDayTask, days)
+	byTaskSeat := mergeWindow(u.byDayTaskSeat, days)
+	for i := range byTaskSeat {
+		if j := strings.LastIndex(byTaskSeat[i].Key, "/"); j >= 0 {
+			byTaskSeat[i].Label = byTaskSeat[i].Key[j+1:]
+		}
+	}
 
 	// Session totals come from the pane rollup ONLY. The agent rollup re-counts
 	// the same records under a different key, so summing both would double-count.
@@ -354,12 +480,19 @@ func (u *UsageActor) snapshot(window string) *msg.MsgUsageSnapshotReply {
 	}
 
 	var ceilings []msg.UsageCeiling
-	for paneID, c := range u.ceilings {
-		ceilings = append(ceilings, msg.UsageCeiling{
-			PaneID:        paneID,
-			CeilingTokens: c,
-			SpentTokens:   u.spentToday(paneID),
-		})
+	panes := map[string]bool{}
+	for paneID := range u.ceilings {
+		panes[paneID] = true
+	}
+	for paneID := range u.usdCeilings {
+		panes[paneID] = true
+	}
+	for paneID := range panes {
+		c := msg.UsageCeiling{PaneID: paneID, CeilingTokens: u.ceilings[paneID], SpentTokens: u.spentToday(paneID)}
+		if usd := u.usdCeilings[paneID]; usd > 0 {
+			c.CeilingMicroUSD, c.SpentMicroUSD = usd, u.spentTodayUSD(paneID)
+		}
+		ceilings = append(ceilings, c)
 	}
 	sort.Slice(ceilings, func(i, j int) bool { return ceilings[i].PaneID < ceilings[j].PaneID })
 
@@ -369,6 +502,8 @@ func (u *UsageActor) snapshot(window string) *msg.MsgUsageSnapshotReply {
 		SessionTokens:       totalTokens,
 		ByPane:              byPane,
 		ByAgent:             byAgent,
+		ByTask:              byTask,
+		ByTaskSeat:          byTaskSeat,
 		Ceilings:            ceilings,
 	}
 }
@@ -457,6 +592,93 @@ func aggKVKey(day, paneID string) string     { return "agg/" + day + "/" + paneI
 func agentAggKVKey(day, name string) string  { return "agentagg/" + day + "/" + name }
 func tenantAggKVKey(day, name string) string { return "tenantagg/" + day + "/" + name }
 
+// Task labels are user text (a "task" meta, "claude:<session>"), and a NATS
+// KV key allows only [-/_=.a-zA-Z0-9]: the label is stored base64url-encoded
+// in the key and decoded on restore (cli-core CF second read).
+func taskAggKVKey(day, name string) string {
+	return "taskagg/" + day + "/" + base64.RawURLEncoding.EncodeToString([]byte(name))
+}
+
+// taskSeatAggKVKey's name is "<task>/<seat>", encoded whole.
+func taskSeatAggKVKey(day, name string) string {
+	return "taskseatagg/" + day + "/" + base64.RawURLEncoding.EncodeToString([]byte(name))
+}
+
+// harnessAggName joins a record's source and harness into one index key; the
+// unit separator cannot occur in either.
+func harnessAggName(source, harness string) string { return source + "\x1f" + harness }
+
+// harnessAggKVKey's name is harnessAggName, encoded whole (harness names can be
+// a named agent's, which is user text).
+func harnessAggKVKey(day, source, harness string) string {
+	return "harnessagg/" + day + "/" + base64.RawURLEncoding.EncodeToString([]byte(harnessAggName(source, harness)))
+}
+
+// ledgerHarness names what produced a record (design 096 H-3): a named rysh
+// agent, else the pane's agent kind, else for a proxy row the CLI its dialect
+// implies. An unlabeled pane behind the anthropic dialect is a claude pane, the
+// default rysh pane agent (as ansaPaneAgent resolves it); any other unlabeled
+// row keeps its provider's name.
+func ledgerHarness(rec *msg.MsgUsageRecord, paneAgent string) string {
+	switch {
+	case rec.AgentName != "":
+		return usageLabel(rec.AgentName)
+	case paneAgent != "":
+		return paneAgent
+	case rec.Source == msg.UsageSourceProxy && rec.Provider == "anthropic":
+		return nativeAgentClaude
+	case rec.Provider != "":
+		return usageLabel(rec.Provider)
+	}
+	return "unknown"
+}
+
+// ledgerDays returns the last days UTC days of the ledger by source and
+// harness, oldest first.
+func (u *UsageActor) ledgerDays(days int) []msg.UsageLedgerDay {
+	if days <= 0 {
+		days = 30
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	var out []msg.UsageLedgerDay
+	for day, byName := range u.byDayHarness {
+		if day < cutoff {
+			continue
+		}
+		for name, a := range byName {
+			source, harness, _ := strings.Cut(name, "\x1f")
+			out = append(out, msg.UsageLedgerDay{
+				Day: day, Source: source, Harness: harness,
+				In: a.In, Out: a.Out, CacheRead: a.CacheRead, CacheWrite: a.CacheWrite,
+				Calls: a.Calls, CostMicroUSD: a.Cost, CostKnown: !a.Unknown,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Day != out[j].Day {
+			return out[i].Day < out[j].Day
+		}
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return out[i].Harness < out[j].Harness
+	})
+	return out
+}
+
+// restoreEncodedAgg restores a "{day}/{base64url name}" suffix.
+func restoreEncodedAgg(byDay map[string]map[string]*usageAgg, suffix string, data []byte) {
+	day, enc, ok := strings.Cut(suffix, "/")
+	if !ok {
+		return
+	}
+	name, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return
+	}
+	restoreAgg(byDay, day+"/"+string(name), data)
+}
+
 // persistAgg writes one aggregate under kvKey, time-gated to ≤1 write / 2s per
 // key. Used for both pane ("agg/…") and agent ("agentagg/…") rollups.
 func (u *UsageActor) persistAgg(kvKey string, agg *usageAgg) {
@@ -471,6 +693,11 @@ func (u *UsageActor) persistAgg(kvKey string, agg *usageAgg) {
 		return
 	}
 	if _, err := u.kv.Put(kvKey, data); err != nil {
+		// Once: the figure stays in memory but would not survive a restart.
+		if !u.persistWarned {
+			u.persistWarned = true
+			slog.Warn("usage: persisting an aggregate failed; it lives in memory only", "err", err)
+		}
 		return
 	}
 	u.lastPersist[kvKey] = time.Now()
@@ -485,6 +712,9 @@ func (u *UsageActor) persistCeilings() {
 		return
 	}
 	_, _ = u.kv.Put("ceilings", data)
+	if data, err := json.Marshal(u.usdCeilings); err == nil {
+		_, _ = u.kv.Put("ceilings_usd", data)
+	}
 }
 
 // flushAll writes every in-memory aggregate on shutdown, ignoring the time gate.
@@ -513,6 +743,28 @@ func (u *UsageActor) flushAll() {
 			}
 		}
 	}
+	for day, tasks := range u.byDayTask {
+		for name, agg := range tasks {
+			if data, err := json.Marshal(agg); err == nil {
+				_, _ = u.kv.Put(taskAggKVKey(day, name), data)
+			}
+		}
+	}
+	for day, seats := range u.byDayTaskSeat {
+		for name, agg := range seats {
+			if data, err := json.Marshal(agg); err == nil {
+				_, _ = u.kv.Put(taskSeatAggKVKey(day, name), data)
+			}
+		}
+	}
+	for day, byName := range u.byDayHarness {
+		for name, agg := range byName {
+			source, harness, _ := strings.Cut(name, "\x1f")
+			if data, err := json.Marshal(agg); err == nil {
+				_, _ = u.kv.Put(harnessAggKVKey(day, source, harness), data)
+			}
+		}
+	}
 	u.persistCeilings()
 }
 
@@ -533,6 +785,10 @@ func (u *UsageActor) restoreFromKV() {
 			_ = json.Unmarshal(entry.Value(), &u.ceilings)
 			continue
 		}
+		if key == "ceilings_usd" {
+			_ = json.Unmarshal(entry.Value(), &u.usdCeilings)
+			continue
+		}
 		// "agentagg/" must be checked before "agg/" (it is not a prefix of it,
 		// but keeping them explicit avoids a future refactor mixing them up).
 		if strings.HasPrefix(key, "agentagg/") {
@@ -541,6 +797,18 @@ func (u *UsageActor) restoreFromKV() {
 		}
 		if strings.HasPrefix(key, "tenantagg/") {
 			restoreAgg(u.byDayTenant, strings.TrimPrefix(key, "tenantagg/"), entry.Value())
+			continue
+		}
+		if strings.HasPrefix(key, "harnessagg/") {
+			restoreEncodedAgg(u.byDayHarness, strings.TrimPrefix(key, "harnessagg/"), entry.Value())
+			continue
+		}
+		if strings.HasPrefix(key, "taskseatagg/") {
+			restoreEncodedAgg(u.byDayTaskSeat, strings.TrimPrefix(key, "taskseatagg/"), entry.Value())
+			continue
+		}
+		if strings.HasPrefix(key, "taskagg/") {
+			restoreEncodedAgg(u.byDayTask, strings.TrimPrefix(key, "taskagg/"), entry.Value())
 			continue
 		}
 		if strings.HasPrefix(key, "agg/") {
@@ -594,6 +862,37 @@ func (u *UsageActor) pruneOld() {
 				}
 			}
 			delete(u.byDayTenant, day)
+		}
+	}
+	for day := range u.byDayTask {
+		if day < cutoff {
+			if u.kv != nil {
+				for name := range u.byDayTask[day] {
+					_ = u.kv.Delete(taskAggKVKey(day, name))
+				}
+			}
+			delete(u.byDayTask, day)
+		}
+	}
+	for day := range u.byDayTaskSeat {
+		if day < cutoff {
+			if u.kv != nil {
+				for name := range u.byDayTaskSeat[day] {
+					_ = u.kv.Delete(taskSeatAggKVKey(day, name))
+				}
+			}
+			delete(u.byDayTaskSeat, day)
+		}
+	}
+	for day := range u.byDayHarness {
+		if day < cutoff {
+			if u.kv != nil {
+				for name := range u.byDayHarness[day] {
+					source, harness, _ := strings.Cut(name, "\x1f")
+					_ = u.kv.Delete(harnessAggKVKey(day, source, harness))
+				}
+			}
+			delete(u.byDayHarness, day)
 		}
 	}
 }

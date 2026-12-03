@@ -1003,13 +1003,16 @@ func (w *WorkspaceActor) createHumanoidFromFile(out *strings.Builder, paneID, pa
 	}
 
 	w.actorSystem.Root.Send(w.humanoidRegistryPID, &msg.MsgHumanoidCreate{
-		Name:         def.Name,
-		SystemPrompt: def.SystemPrompt,
-		Contacts:     def.Contacts,
-		Provider:     def.Provider,
-		Model:        def.Model,
-		Profile:      def.Profile,
-		AutoApprove:  def.AutoApprove,
+		Name:                def.Name,
+		SystemPrompt:        def.SystemPrompt,
+		Contacts:            def.Contacts,
+		Provider:            def.Provider,
+		Model:               def.Model,
+		Profile:             def.Profile,
+		AutoApprove:         def.AutoApprove,
+		PaneTail:            def.PaneTail,
+		Role:                def.Role,
+		ContactsRunCommands: def.ContactsRunCommands,
 	})
 
 	channelCount := len(def.Contacts)
@@ -1037,13 +1040,14 @@ func (w *WorkspaceActor) createHumanoidsFromDir(out *strings.Builder, paneID, di
 			continue
 		}
 		w.actorSystem.Root.Send(w.humanoidRegistryPID, &msg.MsgHumanoidCreate{
-			Name:         def.Name,
-			SystemPrompt: def.SystemPrompt,
-			Contacts:     def.Contacts,
-			Provider:     def.Provider,
-			Model:        def.Model,
-			Profile:      def.Profile,
-			AutoApprove:  def.AutoApprove,
+			Name:                def.Name,
+			SystemPrompt:        def.SystemPrompt,
+			Contacts:            def.Contacts,
+			Provider:            def.Provider,
+			Model:               def.Model,
+			Profile:             def.Profile,
+			AutoApprove:         def.AutoApprove,
+			ContactsRunCommands: def.ContactsRunCommands,
 		})
 		fmt.Fprintf(out, "\n[humanoids] spawning humanoid %q (%d channel(s))\n",
 			def.Name, len(def.Contacts))

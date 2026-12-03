@@ -20,6 +20,7 @@ var freeFormCommands = map[string]string{
 	"h":      "history takes an optional count, not a subcommand",
 	"native": "takes on|off and defaults to toggling",
 	"snap":   "takes an optional private|public and defaults to a snapshot",
+	"search": "the argument is the query text; a query with no hits is a successful search",
 }
 
 // TestEveryCommandReportsAnUnknownSubcommand is the audit behind the

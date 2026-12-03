@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fsWorkspace builds a workspace with a policy file and publishes its fs rules
@@ -171,6 +172,7 @@ func TestFSPolicy_NoRulesIsToday(t *testing.T) {
 }
 
 func TestFSPolicy_Bash(t *testing.T) {
+	wintest.NeedTool(t, "bash") // the Bash tool runs bash
 	root := fsWorkspace(t, fsTestPolicy)
 	bash := NewBashTool(root, 10*time.Second, nil)
 	wantRefused(t, runFS(t, bash, map[string]any{"command": "cat .env"}), "bash cat .env")
@@ -186,6 +188,7 @@ func TestFSPolicy_Bash(t *testing.T) {
 }
 
 func TestFSPolicy_BashNoRulesIsToday(t *testing.T) {
+	wintest.NeedTool(t, "bash") // G10: the bash tool runs bash from PATH, and the Windows host has none
 	root := fsWorkspace(t, "")
 	bash := NewBashTool(root, 10*time.Second, nil)
 	out := runFS(t, bash, map[string]any{"command": "cat .env && echo x > docs/new.md"})

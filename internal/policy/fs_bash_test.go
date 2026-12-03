@@ -36,7 +36,9 @@ fs:
 		"sudo rm docs/x",
 		"FOO=1 tee docs/x",
 		"cat src/../.env",
-		"cat " + filepath.Join(root, ".env"),
+		// Slash form: in a shell word a backslash is an escape, so a Windows
+		// C:\x\.env would reach cat as C:x.env (G10).
+		"cat " + filepath.ToSlash(filepath.Join(root, ".env")),
 	}
 	for _, cmd := range refused {
 		if err := r.CheckBash(cmd, root); err == nil {

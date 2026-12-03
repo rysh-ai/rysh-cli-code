@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fsRules compiles a project policy.yaml (and an optional org file) the way the
@@ -86,7 +87,7 @@ func TestRulesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("mode = %v, want 0600", fi.Mode().Perm())
 	}
 	got, err := LoadRules(l.rysh)
@@ -231,6 +232,7 @@ func TestCheckSpecRefusesDeniedWorkspace(t *testing.T) {
 }
 
 func TestMacOSPolicyLayering(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	src := filepath.Join(l.ws, "src")

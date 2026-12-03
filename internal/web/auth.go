@@ -217,16 +217,44 @@ func presentedTokens(c *gin.Context) (toks []string, ok bool) {
 	return append(toks, sub...), true
 }
 
-// jwtSubject verifies a login JWT presented on this request (presentedTokens)
-// and returns the username it was issued to.
-func (s *Server) jwtSubject(c *gin.Context) (string, bool) {
+// loginOf verifies the request's login JWT and the device it names (design
+// 119 S1). A token with no device id predates the registry and is refused
+// (R-1). The error is errNoLogin, or one of the ErrDevice* reasons.
+func (s *Server) loginOf(c *gin.Context) (jwtClaims, Device, error) {
+	claims, ok := s.jwtClaimsOf(c)
+	if !ok {
+		return jwtClaims{}, Device{}, errNoLogin
+	}
+	if claims.Jti == "" {
+		return jwtClaims{}, Device{}, ErrDeviceUnknown
+	}
+	dev, err := s.devices().Check(claims.Jti)
+	if err != nil {
+		return jwtClaims{}, dev, err
+	}
+	return claims, dev, nil
+}
+
+// connLogin is the login a /ws connection keeps for its life (wsClient.login): the verified JWT claims on any door
+// but the owner's, where the client presents none and needs none.
+func (s *Server) connLogin(c *gin.Context, ownerDoor bool) jwtClaims {
+	if ownerDoor {
+		return jwtClaims{}
+	}
+	claims, _, _ := s.loginOf(c)
+	return claims
+}
+
+// jwtClaimsOf verifies a login JWT presented on this request and returns its
+// claims (who and when it was issued to).
+func (s *Server) jwtClaimsOf(c *gin.Context) (jwtClaims, bool) {
 	creds := s.credentials()
 	if creds == nil {
-		return "", false
+		return jwtClaims{}, false
 	}
 	toks, ok := presentedTokens(c)
 	if !ok {
-		return "", false
+		return jwtClaims{}, false
 	}
 	key := creds.SigningKey()
 	for _, tok := range toks {
@@ -234,10 +262,10 @@ func (s *Server) jwtSubject(c *gin.Context) (string, bool) {
 			continue
 		}
 		if claims, err := parseJWT(key, tok, time.Now()); err == nil {
-			return claims.Sub, true
+			return claims, true
 		}
 	}
-	return "", false
+	return jwtClaims{}, false
 }
 
 // isAppShell reports whether path serves the login-capable SPA bundle rather
@@ -245,6 +273,13 @@ func (s *Server) jwtSubject(c *gin.Context) (string, bool) {
 func isAppShell(path string) bool {
 	switch path {
 	case "/", "/mobile", "/mobile/":
+		return true
+	case "/sw.js":
+		// W5: the browser fetches the service worker without the login header (a static file, no data).
+		return true
+	}
+	if isPWAPath(path) {
+		// G1b: the install manifest and home-screen icons (pwa.go), fetched without the login header.
 		return true
 	}
 	return strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/static/")
@@ -283,13 +318,30 @@ func (s *Server) privateDoorOpen(r *http.Request) bool {
 	return open && s.privateHostOK(r) && s.controlSecretOK(r)
 }
 
-// hostGuard refuses, with 403, a request on the loopback private listener whose
-// Host does not name that listener (privateHostOK). It runs before the login
-// gate and applies to every route there, /health included.
+// hostGuard refuses, with 403, a direct request whose Host does not name the
+// listener it arrived on (hostOK): the loopback private listener by a
+// loopback name, the shared listener (and a private one not on loopback) by
+// this machine's name or address (design 119 S1). It runs before the login
+// gate and applies to every route, /health included.
 func (s *Server) hostGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !s.privateHostOK(c.Request) {
+		if !s.hostOK(c.Request) {
 			s.logRefused(c.Request, "host")
+			c.String(http.StatusForbidden, "forbidden")
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// wsOriginGuard refuses a /ws upgrade from a foreign Origin with 403 before
+// the login gate reads any token (design 119 R-3). The upgrader's own
+// CheckOrigin keeps the same rule as a second line.
+func (s *Server) wsOriginGuard() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/ws" && !s.wsOriginAllowed(c.Request) {
+			s.logRefused(c.Request, "websocket origin")
 			c.String(http.StatusForbidden, "forbidden")
 			c.Abort()
 			return
@@ -313,24 +365,51 @@ func (s *Server) hostGuard() gin.HandlerFunc {
 //  1. privateDoorOpen (control mode, loopback, not forwarded, the per-launch
 //     secret) → allow
 //  2. otherwise the login is required:
-//  3. path is /health           → allow (liveness probes stay public)
-//  4. valid login JWT           → allow (presentedTokens: Bearer, TokenHeader,
-//     the token subprotocol on /ws; never ?token=)
-//  5. the request is the app shell or an /api/auth/* endpoint → allow, so the
+//  3. path is /health           → allow (liveness probes stay public); GET
+//     /api/route/probe too (design 119 SS-5: it signs a nonce with the relay
+//     share's route key, which opens nothing; route_probe.go)
+//  4. valid login JWT of an approved device (presentedTokens: Bearer,
+//     TokenHeader, the token subprotocol on /ws; never ?token=) → allow when
+//     the device's scopes cover the request (httpScope), else 403 with the
+//     scope it needs (design 119 S1)
+//  5. a pending device → only the app shell and /api/auth/*; anything else is
+//     403 device_pending
+//  6. the request is the app shell or an /api/auth/* endpoint → allow, so the
 //     login page can load and submit
-//  6. otherwise                 → 401 Unauthorized
+//  7. otherwise                 → 401 Unauthorized (no token, a pre-S1 token,
+//     a revoked or expired device)
 func (s *Server) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if s.privateDoorOpen(c.Request) {
+			c.Set(ctxOwnerKey, true)
 			c.Next()
 			return
 		}
-		if c.Request.URL.Path == "/health" {
+		if c.Request.URL.Path == "/health" || (c.Request.Method == http.MethodGet && c.Request.URL.Path == routeProbePath) {
 			c.Next()
 			return
 		}
-		if _, ok := s.jwtSubject(c); ok {
+		_, dev, err := s.loginOf(c)
+		switch {
+		case err == nil:
+			if need := httpScope(c.Request); need != "" && !dev.Has(need) {
+				s.auditRequest(c.Request, dev.ID, "scope_denied", "refused", c.Request.Method+" "+c.Request.URL.Path+" needs "+need)
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error": "this device's scope does not include " + need + " (the owner widens it in ##rysh web devices)",
+					"need":  need,
+				})
+				return
+			}
+			c.Set(ctxDeviceKey, dev)
+			s.devices().Touch(dev.ID)
 			c.Next()
+			return
+		case errors.Is(err, ErrDevicePending):
+			if strings.HasPrefix(c.Request.URL.Path, "/api/auth/") || isAppShell(c.Request.URL.Path) {
+				c.Next()
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "device_pending", "device_id": dev.ID})
 			return
 		}
 		if strings.HasPrefix(c.Request.URL.Path, "/api/auth/") || isAppShell(c.Request.URL.Path) {
@@ -362,10 +441,32 @@ func (s *Server) registerAuthAPI(r gin.IRoutes) {
 type loginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// DeviceName is what the owner sees when approving; the user agent
+	// stands in when the client sends none.
+	DeviceName string `json:"device_name,omitempty"`
 }
 
-// handleLogin exchanges a username and password for a one-month access token.
-// The failure reply never says which half was wrong.
+// deviceNameFor is the registry name for a new device: the client's own name,
+// else its user agent, cut to 80 characters.
+func deviceNameFor(name, userAgent string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = strings.TrimSpace(userAgent)
+	}
+	if name == "" {
+		name = "unnamed device"
+	}
+	if r := []rune(name); len(r) > 80 {
+		name = string(r[:80])
+	}
+	return name
+}
+
+// handleLogin exchanges a username and password for a device token (design
+// 119 S1). With approval required (the default) the device is PENDING: the
+// reply carries its id and its one-time code to show on this screen, and the
+// token works only on /api/auth/* until the owner approves the device. The
+// failure reply never says which half was wrong.
 func (s *Server) handleLogin(c *gin.Context) {
 	creds := s.credentials()
 	if creds == nil {
@@ -393,17 +494,46 @@ func (s *Server) handleLogin(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
 		return
 	}
+	name := deviceNameFor(req.DeviceName, c.Request.UserAgent())
+	route, source := routeOf(c.Request), c.Request.RemoteAddr
+	var (
+		dev  Device
+		code string
+		err  error
+	)
+	pending := s.RemoteRules().RequireDeviceApproval
+	if pending {
+		dev, code, err = s.devices().Pending(name, c.Request.UserAgent(), route, source)
+	} else {
+		dev, err = s.devices().Grant(name, c.Request.UserAgent(), route, source, nil)
+	}
+	if err != nil {
+		s.auditRequest(c.Request, "", "login", "refused", err.Error())
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+		return
+	}
 	now := time.Now()
-	token, err := signJWT(creds.SigningKey(), creds.Username, now, AccessTokenTTL)
+	token, err := signDeviceJWT(creds.SigningKey(), creds.Username, dev.ID, now, AccessTokenTTL)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not issue a token"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	reply := gin.H{
 		"token":      token,
 		"username":   creds.Username,
 		"expires_at": now.Add(AccessTokenTTL).UTC().Format(time.RFC3339),
-	})
+		"device_id":  dev.ID,
+		"pending":    pending,
+	}
+	if pending {
+		reply["code"] = code
+		reply["code_expires_at"] = dev.CodeExpires.UTC().Format(time.RFC3339)
+		reply["approve_hint"] = "approve on the host: ##rysh web devices approve " + dev.ID + " <code>"
+		s.auditRequest(c.Request, dev.ID, "pending", "ok", name)
+	} else {
+		s.auditRequest(c.Request, dev.ID, "login", "ok", name)
+	}
+	c.JSON(http.StatusOK, reply)
 }
 
 // handleAuthStatus tells the UI which of the three states it is in: no login
@@ -419,10 +549,18 @@ func (s *Server) handleAuthStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"login_required": false, "authenticated": true})
 		return
 	}
-	sub, ok := s.jwtSubject(c)
-	c.JSON(http.StatusOK, gin.H{
+	claims, dev, err := s.loginOf(c)
+	reply := gin.H{
 		"login_required": true,
-		"authenticated":  ok,
-		"username":       sub,
-	})
+		"authenticated":  err == nil,
+		"username":       claims.Sub,
+	}
+	switch {
+	case err == nil:
+		reply["device_id"], reply["scopes"] = dev.ID, dev.Scopes
+	case errors.Is(err, ErrDevicePending):
+		// The pending screen polls this until the owner approves the device.
+		reply["pending"], reply["device_id"] = true, dev.ID
+	}
+	c.JSON(http.StatusOK, reply)
 }

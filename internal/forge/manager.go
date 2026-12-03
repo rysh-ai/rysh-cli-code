@@ -137,7 +137,7 @@ func (m *Manager) Bootstrap(ctx context.Context) {
 		if d.Scope != "" && d.Scope != "global" {
 			continue
 		}
-		if _, _, err := m.enable(ctx, d, false, m.GlobalTarget()); err != nil {
+		if _, _, err := m.enable(ctx, d, false, false, m.GlobalTarget()); err != nil {
 			slog.Warn("forge: bootstrap enable failed", "integration", d.Name, "err", err)
 		} else {
 			slog.Info("forge: integration enabled", "integration", d.Name)
@@ -161,7 +161,7 @@ func (m *Manager) ReplayScope(ctx context.Context, scopeKey string, target Scope
 		if !d.Enabled || d.Scope != scopeKey {
 			continue
 		}
-		if _, _, err := m.enable(ctx, d, false, target); err != nil {
+		if _, _, err := m.enable(ctx, d, false, false, target); err != nil {
 			slog.Warn("forge: replay-scope enable failed", "integration", d.Name, "scope", scopeKey, "err", err)
 		} else {
 			slog.Info("forge: integration replayed at scope", "integration", d.Name, "scope", scopeKey)
@@ -169,29 +169,47 @@ func (m *Manager) ReplayScope(ctx context.Context, scopeKey string, target Scope
 	}
 }
 
-// Enable loads, registers (into target), and persists an integration as enabled.
+// Enable loads, registers (into target), and persists an integration as
+// enabled. The caller is the user choosing it, so it records the approval of
+// this definition and spec (MC-4b).
 func (m *Manager) Enable(ctx context.Context, def Integration, target ScopeTarget) (int, toolpack.ExposureMode, error) {
 	if err := def.Validate(); err != nil {
 		return 0, "", err
 	}
-	return m.enable(ctx, def, true, target)
+	return m.enable(ctx, def, true, true, target)
 }
 
-// EnableByName enables a previously-added integration by name into target.
+// EnableByName enables a previously-added integration by name into target:
+// `##integration enable`, the user's approval of it as it is now (MC-4b).
 func (m *Manager) EnableByName(ctx context.Context, name string, target ScopeTarget) (int, toolpack.ExposureMode, error) {
+	return m.enableStored(ctx, name, true, target)
+}
+
+// EnableConfigured enables a stored integration for rysh.config.yaml's
+// integrations: block. That file can come with the repository, so it never
+// approves: the integration must already be approved by the user (MC-4b).
+func (m *Manager) EnableConfigured(ctx context.Context, name string, target ScopeTarget) (int, toolpack.ExposureMode, error) {
+	return m.enableStored(ctx, name, false, target)
+}
+
+func (m *Manager) enableStored(ctx context.Context, name string, approve bool, target ScopeTarget) (int, toolpack.ExposureMode, error) {
 	defs, err := LoadStore(m.workDir)
 	if err != nil {
 		return 0, "", err
 	}
 	for _, d := range defs {
 		if d.Name == name {
-			return m.enable(ctx, d, true, target)
+			return m.enable(ctx, d, true, approve, target)
 		}
 	}
 	return 0, "", fmt.Errorf(progname.Rewrite("no integration named %q (add it with: rysh forge add)"), name)
 }
 
-func (m *Manager) enable(_ context.Context, def Integration, persist bool, target ScopeTarget) (int, toolpack.ExposureMode, error) {
+// enable registers def into target. approve records the user's approval of
+// def and its spec first; without it, def is enabled only when such an
+// approval already exists (MC-4b) — Bootstrap, ReplayScope and the config
+// path never approve.
+func (m *Manager) enable(_ context.Context, def Integration, persist, approve bool, target ScopeTarget) (int, toolpack.ExposureMode, error) {
 	if target.Registry == nil {
 		target = m.GlobalTarget()
 	}
@@ -202,6 +220,13 @@ func (m *Manager) enable(_ context.Context, def Integration, persist bool, targe
 	spec, err := os.ReadFile(specPath)
 	if err != nil {
 		return 0, "", fmt.Errorf("read spec %s: %w", def.SpecFile, err)
+	}
+	if approve {
+		if err := recordIntegrationApproval(m.workDir, def, spec); err != nil {
+			return 0, "", fmt.Errorf("record approval: %w", err)
+		}
+	} else if ok, why := integrationTrusted(m.workDir, def, spec); !ok {
+		return 0, "", fmt.Errorf("not enabled: %s", why)
 	}
 
 	if def.source() == SourceGraphQL {
@@ -548,6 +573,7 @@ func (m *Manager) Remove(name string) error {
 		return err
 	}
 	_ = os.RemoveAll(SpecDir(m.workDir, name))
+	_ = forgetIntegrationApproval(m.workDir, name)
 	if !removed {
 		return fmt.Errorf("no integration named %q", name)
 	}

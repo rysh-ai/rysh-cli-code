@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -33,6 +35,41 @@ var (
 	ErrBooksNotEnabled = errors.New("the bookkeeping assistant is not enabled for this company")
 	errNotFound        = errors.New("not found")
 )
+
+// The not_enabled answers that are not Books itself (CC2-3). Each keeps the
+// server's own words, written here, so no server free text reaches an error.
+var (
+	// ErrReceiptsNotEnabled: the server keeps no receipts (no receipt store),
+	// whether or not Books is on.
+	ErrReceiptsNotEnabled = errors.New("receipts are not available on this server")
+	// ErrNotEnabled matches every not_enabled answer, ErrBooksNotEnabled too.
+	ErrNotEnabled = errors.New("not enabled on this server")
+)
+
+// featuresOff maps the server's not_enabled words (rysh-server
+// accountant_*.go) to the error that says them. Any other words are Books off.
+var featuresOff = map[string]error{
+	"receipts are not available on this server":  ErrReceiptsNotEnabled,
+	"year totals are not available":              errors.New("year totals are not available"),
+	"the VAT return draft is not available":      errors.New("the VAT return draft is not available"),
+	"the annual accounts draft is not available": errors.New("the annual accounts draft is not available"),
+	"the company registers are not enabled":      errors.New("the company registers are not enabled"),
+}
+
+// notEnabled is one not_enabled answer: it says what is off and matches
+// ErrNotEnabled as well as its own error.
+type notEnabled struct{ err error }
+
+func (e notEnabled) Error() string        { return e.err.Error() }
+func (e notEnabled) Unwrap() error        { return e.err }
+func (e notEnabled) Is(target error) bool { return target == ErrNotEnabled }
+
+func notEnabledError(serverText string) error {
+	if err, ok := featuresOff[serverText]; ok {
+		return notEnabled{err}
+	}
+	return notEnabled{ErrBooksNotEnabled}
+}
 
 // Client reads a company over the owner routes with a connect key.
 type Client struct {
@@ -92,13 +129,31 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 
 // doNamed is do with name, not path, in its errors (see getNamed).
 func (c *Client) doNamed(ctx context.Context, method, path, name string, body, out any) error {
+	return c.doIdem(ctx, method, path, name, body, "", out)
+}
+
+// doIdem is doNamed with an Idempotency-Key header when idemKey is set
+// (CC2-3: the server answers a replay with the first result).
+func (c *Client) doIdem(ctx context.Context, method, path, name string, body any, idemKey string, out any) error {
 	var rd io.Reader
+	ctype := ""
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
-		rd = bytes.NewReader(b)
+		rd, ctype = bytes.NewReader(b), "application/json"
+	}
+	return c.send(ctx, method, path, name, rd, ctype, idemKey, out)
+}
+
+// send makes one request with body rd of type ctype and reads the answer
+// into out, mapping the server's refusals to errors.
+func (c *Client) send(ctx context.Context, method, path, name string, rd io.Reader, ctype, idemKey string, out any) error {
+	// SC-E9: every company request goes out here (do, doNamed, doIdem and
+	// the receipt upload), so local-only mode is checked here.
+	if err := localonly.Check("company"); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, rd)
 	if err != nil {
@@ -106,8 +161,11 @@ func (c *Client) doNamed(ctx context.Context, method, path, name string, body, o
 	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	if idemKey != "" {
+		req.Header.Set("Idempotency-Key", idemKey)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -115,6 +173,11 @@ func (c *Client) doNamed(ctx context.Context, method, path, name string, body, o
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusPaymentRequired {
+		if err := limits.RefusalError(c.BaseURL, respBody); err != nil {
+			return err
+		}
+	}
 	switch {
 	case resp.StatusCode == http.StatusForbidden:
 		var e struct {
@@ -127,19 +190,26 @@ func (c *Client) doNamed(ctx context.Context, method, path, name string, body, o
 			return &PermissionError{Permission: e.Permission}
 		case "read_only":
 			return ErrReadOnly
+		case "not_manual":
+			return ErrNotManual
+		case "vat_not_allowed":
+			return ErrVATNotAllowed
 		}
 		return ErrUnauthorized
 	case resp.StatusCode == http.StatusUnauthorized:
 		return ErrUnauthorized
 	case resp.StatusCode >= 300:
 		var e struct {
+			Error  string            `json:"error"`
 			Code   string            `json:"code"`
 			Fields map[string]string `json:"fields"`
 		}
 		_ = json.Unmarshal(respBody, &e)
 		switch {
 		case resp.StatusCode == http.StatusNotFound && e.Code == "not_enabled":
-			return ErrBooksNotEnabled
+			return notEnabledError(e.Error)
+		case resp.StatusCode == http.StatusConflict && e.Code == "idempotency_in_progress":
+			return ErrIdempotencyInProgress
 		case e.Code != "":
 			fields := make([]string, 0, len(e.Fields))
 			for f := range e.Fields {
@@ -373,7 +443,7 @@ func (c *Client) fetchBooks(ctx context.Context, companyID string, note func(err
 		switch {
 		case err == nil:
 			return raw, false, nil
-		case errors.Is(err, ErrBooksNotEnabled):
+		case errors.Is(err, ErrNotEnabled):
 			return nil, true, nil
 		}
 		return nil, false, note(err)

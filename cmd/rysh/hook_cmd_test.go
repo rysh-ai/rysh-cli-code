@@ -5,19 +5,30 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestParseHookEmitArgs(t *testing.T) {
-	o, err := parseHookEmitArgs([]string{"hook", "emit", "--rysh-dir", "/w/.rysh", "--pane-id", "p", "--session", "s"})
-	if err != nil || o.RyshDir != "/w/.rysh" || o.PaneID != "p" || o.Session != "s" {
+	dir := wintest.AbsPath("/w/.rysh") // absolute on this host (G10: /w is not, on Windows)
+	o, err := parseHookEmitArgs([]string{"hook", "emit", "--rysh-dir", dir, "--pane-id", "p", "--session", "s"})
+	if err != nil || o.RyshDir != dir || o.PaneID != "p" || o.Session != "s" {
 		t.Fatalf("%+v %v", o, err)
+	}
+	if o.PlanFirst {
+		t.Fatal("plan-first without --plan-first")
+	}
+	// E7-CORE: the plan-first settings line.
+	o, err = parseHookEmitArgs([]string{"hook", "emit", "--rysh-dir", dir, "--event", "PreToolUse", "--plan-first"})
+	if err != nil || !o.PlanFirst || o.Event != "PreToolUse" {
+		t.Fatalf("--plan-first: %+v %v", o, err)
 	}
 	for _, bad := range [][]string{
 		{"hook"},
 		{"hook", "fire"},
 		{"hook", "emit"},
 		{"hook", "emit", "--rysh-dir", "rel/.rysh"},
-		{"hook", "emit", "--rysh-dir", "/w", "extra"},
+		{"hook", "emit", "--rysh-dir", wintest.AbsPath("/w"), "extra"},
 	} {
 		if _, err := parseHookEmitArgs(bad); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%v: %v", bad, err)
@@ -29,7 +40,7 @@ func TestParseHookEmitArgs(t *testing.T) {
 // refuses a PreToolUse (and an event it cannot name), and every other event
 // gets 0, because 2 on Stop would mean "do not stop" (lead review (6)).
 func TestRunHookCmd_BadArgsFailClosedOnlyForTheGate(t *testing.T) {
-	o, err := parseHookEmitArgs([]string{"hook", "emit", "--rysh-dir", "/w/.rysh", "--event", "Stop"})
+	o, err := parseHookEmitArgs([]string{"hook", "emit", "--rysh-dir", wintest.AbsPath("/w/.rysh"), "--event", "Stop"})
 	if err != nil || o.Event != "Stop" {
 		t.Fatalf("%+v %v", o, err)
 	}

@@ -3,20 +3,23 @@
 # This file is injected into rysh-cli-code by scripts/export-oss.sh. The private
 # repo's .goreleaser.yml is a different file and is never exported: that one
 # builds the closed product as `ry`, signs it, and uploads to packages.rysh.ai.
-# This one builds `rysh` and publishes to the public repo's GitHub Releases.
+# This one builds `rysh` and uploads it to packages.rysh.ai under oss/releases/<tag>/
+# (sprint 0.2.18 G3, rr-order-167 A: no GitHub release page, no GitHub API).
 #
 # It runs from local bash, not GitHub Actions: the private monorepo's
 # scripts/oss-release-local.sh clones this repo at the tag and runs
 # `goreleaser release --clean` (no workflow ships here; founder order, 2026-10-16).
 #
-# It deliberately needs NO secret beyond a GITHUB_TOKEN that can create releases
-# on this repository:
+# It needs NO GitHub token. The one secret is the R2 key (AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY, S3_ENDPOINT_URL, by name) for the `blobs` upload:
 #   - one `signs` block     signs checksums.txt with the release key named by its
 #                           public fingerprint; the private key never leaves the
 #                           release host (no key, passphrase or env template here)
-#   - no `blobs` block      (no S3 credentials)
-#   - no `brews` push       (the formula step self-skips unless a
-#                            HOMEBREW_TAP_TOKEN secret is present)
+#   - one `blobs` block     archives, packages, checksums.txt, its .sig and the
+#                           notes to rysh-packages oss/releases/<tag>/
+#   - `release.disable`     no GitHub release page; the changelog is local git
+#   - no `brews` push       the formula is only written (dist/homebrew/Formula/rysh.rb);
+#                           the release run commits it to homebrew-rysh with git
 #
 # Built paths and archive owners (root-order-030/040; the E-104 class: no builder
 # path or user name in anything we ship):
@@ -202,25 +205,29 @@ nfpms:
       group: Applications/System
       compression: xz
 
-release:
-  github:
-    owner: rysh-ai
-    name: rysh-cli-code
-  name_template: "v{{ .Version }}"
-  draft: false
-  prerelease: auto
-  make_latest: true
-  header: |
-    ## Rysh {{ .Tag }}
+# G3 (rr-order-167 A): packages.rysh.ai is the one download place. The run uploads the
+# objects first and oss/releases/latest.txt last (scripts/oss-release-run.sh), never this file.
+blobs:
+  - provider: s3
+    bucket: rysh-packages
+    region: auto
+    endpoint: "{{ .Env.S3_ENDPOINT_URL }}"
+    directory: "oss/releases/{{ .Tag }}"
+    ids: [rysh-archive, rysh-windows-archive, rysh-packages]
+    # the signature carries the signs id, so `ids:` alone would not upload it; the notes
+    # are goreleaser's changelog (local git, the handle-free format below)
+    extra_files:
+      - glob: ./dist/checksums.txt.sig
+      - glob: ./dist/CHANGELOG.md
+        name_template: NOTES.md
 
-    Build from source; see [rysh-cli-parent](https://github.com/rysh-ai/rysh-cli-parent#readme) to get started.
-  footer: |
-    **Full Changelog**: https://github.com/rysh-ai/rysh-cli-code/compare/{{ .PreviousTag }}...{{ .Tag }}
+release:
+  disable: true
 
 changelog:
-  use: github
-  # No author handles in the release notes (root-order-040): the default github
-  # format appends "(@<login>)" to every line; this one emits only sha and subject.
+  use: git
+  # No author handles in the release notes (root-order-040): the github format appends
+  # "(@<login>)" to every line; this one emits only sha and subject.
   format: "{{ .SHA }}: {{ .Message }}"
   sort: asc
   filters:
@@ -234,16 +241,14 @@ changelog:
 brews:
   - name: rysh
     ids: [rysh-archive]
+    url_template: "https://packages.rysh.ai/oss/releases/{{ .Tag }}/{{ .ArtifactName }}"
     repository:
       owner: rysh-ai
       name: homebrew-rysh
       branch: main
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    # Publish the formula only when the tap token is present. The release script always
-    # defines HOMEBREW_TAP_TOKEN (empty when the secret is unset), so a release
-    # without it still succeeds — it just leaves the formula alone instead of
-    # failing the whole run on a push it cannot authenticate.
-    skip_upload: '{{ if .Env.HOMEBREW_TAP_TOKEN }}false{{ else }}true{{ end }}'
+    # G3: written to dist/homebrew/Formula/rysh.rb only; goreleaser never pushes (no token,
+    # no REST call). The release run commits exactly Formula/rysh.rb with a plain git push.
+    skip_upload: true
     commit_author:
       name: goreleaser-bot
       email: releases@rysh.ai
@@ -266,10 +271,5 @@ brews:
       mkdir_p etc/"rysh"
       etc.install "rysh.config.yaml.example" => "rysh/rysh.config.yaml.example"
 
-# The token must be able to push to rysh-ai/homebrew-rysh; the release's
-# GITHUB_TOKEN needs this repository alone. Use a fine-grained PAT
-# limited to that one repo with Contents: read and write — not a personal
-# all-repo token, which this being a public repository would over-expose.
-#
 # `brews` is deprecated in favour of homebrew_casks, which changes the install
 # to `brew install --cask` and drops the Linux formula — decide before adopting.

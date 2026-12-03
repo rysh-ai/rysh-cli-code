@@ -30,6 +30,10 @@ func TestMain(m *testing.M) {
 	if crashLogTestChild() {
 		return
 	}
+	// T3-1: the same binary stands in for an ACP agent under `rysh acp`.
+	if mode := os.Getenv("RYSH_TEST_FAKE_ACP_AGENT"); mode != "" {
+		os.Exit(runFakeACPAgent(mode))
+	}
 	os.Exit(m.Run())
 }
 

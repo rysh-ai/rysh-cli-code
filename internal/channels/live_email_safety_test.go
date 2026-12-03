@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // LV1 email: fake-only (rr-msg-097, root-0338, root-0149).
@@ -475,6 +476,7 @@ func lv1FakeAdapter(t *testing.T, srv *guardFakeServer) (*EmailAdapter, string, 
 // `go test` run. String literals and function names are checked, not
 // comments, so the live suite's docs may still name the variables.
 func TestLV1HasNoLiveEmailEntryPoint(t *testing.T) {
+	wintest.NeedSourceTree(t)
 	envPrefix := "RYSH_LIVE_" + "EMAIL"
 	files, err := filepath.Glob("*.go")
 	if err != nil {

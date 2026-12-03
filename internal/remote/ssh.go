@@ -65,10 +65,25 @@ func shellQuote(s string) string {
 
 // SSHArgs returns ssh's argv (without the binary) for a connection.
 func SSHArgs(o SSHOptions) ([]string, error) {
-	if err := ValidateHostAlias(o.Host); err != nil {
+	if err := ValidateSessionName(o.Session); err != nil {
 		return nil, err
 	}
-	if err := ValidateSessionName(o.Session); err != nil {
+	args, err := sshOptionArgs(o)
+	if err != nil {
+		return nil, err
+	}
+	remote := remoteBin(o) + " remote-serve"
+	if o.Session != "" {
+		remote += " --session " + shellQuote(o.Session)
+	}
+	args = append(args, "--", o.Host, inRemoteDir(o, remote))
+	return args, nil
+}
+
+// sshOptionArgs validates o and returns ssh's options: everything before "--".
+// Remote panes and send --host share it, so their hardening cannot drift.
+func sshOptionArgs(o SSHOptions) ([]string, error) {
+	if err := ValidateHostAlias(o.Host); err != nil {
 		return nil, err
 	}
 	for _, p := range []string{o.RemoteBinary, o.RemoteDir, o.RemoteConfig, o.ConfigFile} {
@@ -94,23 +109,27 @@ func SSHArgs(o SSHOptions) ([]string, error) {
 	if !o.Interactive {
 		args = append(args, "-o", "BatchMode=yes")
 	}
+	return args, nil
+}
+
+// remoteBin is the remote rysh invocation, with --config when set.
+func remoteBin(o SSHOptions) string {
 	bin := "rysh_local"
 	if o.RemoteBinary != "" {
 		bin = shellQuote(o.RemoteBinary)
 	}
-	remote := bin
 	if o.RemoteConfig != "" {
-		remote += " --config " + shellQuote(o.RemoteConfig)
+		bin += " --config " + shellQuote(o.RemoteConfig)
 	}
-	remote += " remote-serve"
-	if o.Session != "" {
-		remote += " --session " + shellQuote(o.Session)
-	}
+	return bin
+}
+
+// inRemoteDir runs remote in o.RemoteDir when it is set.
+func inRemoteDir(o SSHOptions, remote string) string {
 	if o.RemoteDir != "" {
-		remote = "cd " + shellQuote(o.RemoteDir) + " && exec " + remote
+		return "cd " + shellQuote(o.RemoteDir) + " && exec " + remote
 	}
-	args = append(args, "--", o.Host, remote)
-	return args, nil
+	return remote
 }
 
 // ClassifySSHError turns ssh's stderr into a short reason for the user.

@@ -9,7 +9,7 @@ package main
 // in this process (never in the daemon), and exits with claude's codes:
 // 0 go on, 2 refuse the tool call.
 //
-//	rysh hook emit --rysh-dir <abs .rysh> [--pane-id <p>] [--session <n>] [--event <claude event>]
+//	rysh hook emit --rysh-dir <abs .rysh> [--pane-id <p>] [--session <n>] [--event <claude event>] [--plan-first]
 
 import (
 	"context"
@@ -22,7 +22,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
-const hookUsage = "usage: rysh hook emit --rysh-dir <absolute .rysh dir> [--pane-id <pane>] [--session <name>] [--event <claude event>]"
+const hookUsage = "usage: rysh hook emit --rysh-dir <absolute .rysh dir> [--pane-id <pane>] [--session <name>] [--event <claude event>] [--plan-first]"
 
 func parseHookEmitArgs(args []string) (hooks.EmitOptions, error) {
 	var o hooks.EmitOptions
@@ -34,6 +34,7 @@ func parseHookEmitArgs(args []string) (hooks.EmitOptions, error) {
 	rest, o.PaneID = extractStringFlag(rest, "--pane-id")
 	rest, o.Session = extractStringFlag(rest, "--session")
 	rest, o.Event = extractStringFlag(rest, "--event")
+	rest, o.PlanFirst = extractBoolFlag(rest, "--plan-first")
 	if len(rest) > 0 {
 		return o, fmt.Errorf("unexpected argument %q\n%s", rest[0], progname.Rewrite(hookUsage))
 	}

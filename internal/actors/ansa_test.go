@@ -88,9 +88,13 @@ type fakeAnsaTransport struct {
 	cancelErr          error
 	continueErr        error
 	cancelled          []string
-	continued          []string
-	armed              []string
-	armErr             error
+	withdrawn          []string
+	// turnOps records WithdrawApproval and CancelTurn in order ("withdraw p",
+	// "cancel p"): the interrupt must withdraw before it cancels (C6).
+	turnOps   []string
+	continued []string
+	armed     []string
+	armErr    error
 }
 
 type ansaDelivery struct {
@@ -528,10 +532,19 @@ func (f *fakeAnsaTransport) TurnStatus(paneID string) (bool, bool, error) {
 	return f.turnInFlight, f.turnPaused, nil
 }
 
+func (f *fakeAnsaTransport) WithdrawApproval(paneID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.withdrawn = append(f.withdrawn, paneID)
+	f.turnOps = append(f.turnOps, "withdraw "+paneID)
+	return nil
+}
+
 func (f *fakeAnsaTransport) CancelTurn(paneID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelled = append(f.cancelled, paneID)
+	f.turnOps = append(f.turnOps, "cancel "+paneID)
 	if f.cancelErr != nil {
 		return f.cancelErr
 	}

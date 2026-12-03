@@ -10,15 +10,18 @@ package main
 //	rysh import iterm2 <file> [--arrangement]  an iTerm2 saved arrangement (XML plist)
 //	rysh import mcp [file]                     .mcp.json (default) or a Claude Desktop config
 //	rysh import claude [file]                  Claude Code permissions -> policy.yaml (stricter only)
-//	  [--apply] [--json] [--dir DIR]
+//	rysh import conductor [repo] [--workspaces DIR]  local Conductor workspaces (git worktrees)
+//	rysh import t3code [repo] [--workspaces DIR]     a repository's t3.json (T3 Code) and its worktrees
+//	  [--apply | --dry-run] [--json] [--dir DIR]
 //	rysh import --undo [--force] [--dir DIR]   restore the files the last import changed
 //
-// Without --apply nothing is written: the plan is printed (or emitted as JSON
+// Without --apply (or with --dry-run, which says so explicitly) nothing is written: the plan is printed (or emitted as JSON
 // with --json). --apply backs up every file it replaces before writing, and
 // --undo restores that backup. Start commands are never run by the import;
 // they land in a .rysh script the user runs with `rysh script`.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,13 +33,17 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/importer"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
+	"github.com/rysh-ai/rysh-cli-code/internal/workspacecfg"
 )
 
 // importDeps are the import's only links to the machine: the home directory
-// (to show paths as $HOME/…) and the tmux client. Tests replace both.
+// (to show paths as $HOME/…), the tmux client and git (read-only: rev-parse
+// and worktree list, run in dir). Tests replace all three.
 type importDeps struct {
 	home string
 	tmux func(args []string) (string, error)
+	git  func(dir string, args []string) (string, error)
 }
 
 func defaultImportDeps() importDeps {
@@ -54,6 +61,17 @@ func defaultImportDeps() importDeps {
 			}
 			return string(out), nil
 		},
+		git: func(dir string, args []string) (string, error) {
+			out, err := safegit.Command(context.Background(), append([]string{"-C", dir}, args...)...).Output()
+			if err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+					return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(string(ee.Stderr)))
+				}
+				return "", fmt.Errorf("git %s: %w", args[0], err)
+			}
+			return string(out), nil
+		},
 	}
 }
 
@@ -61,18 +79,22 @@ func runImportCmd(args []string) error {
 	return runImport(args, os.Stdout, defaultImportDeps())
 }
 
-const importUsage = `usage: rysh import tmux [file] [--session NAME] [--apply] [--json] [--dir DIR]
-       rysh import zellij <layout.kdl> [--apply] [--json] [--dir DIR]
-       rysh import warp <launch-config.yaml> [--apply] [--json] [--dir DIR]
-       rysh import iterm2 <arrangement.plist> [--arrangement NAME] [--apply] [--json] [--dir DIR]
-       rysh import mcp [.mcp.json | claude_desktop_config.json] [--apply] [--json] [--dir DIR]
-       rysh import claude [settings.json] [--apply] [--json] [--dir DIR]
+const importUsage = `usage: rysh import tmux [file] [--session NAME] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import zellij <layout.kdl> [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import warp <launch-config.yaml> [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import iterm2 <arrangement.plist> [--arrangement NAME] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import mcp [.mcp.json | claude_desktop_config.json] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import claude [settings.json] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import conductor [repo-dir] [--workspaces DIR] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import t3code [repo-dir] [--workspaces DIR] [--apply|--dry-run] [--json] [--dir DIR]
        rysh import --undo [--force] [--dir DIR]`
 
 func runImport(args []string, out io.Writer, deps importDeps) error {
 	var (
 		apply, asJSON, undo, force bool
+		dryRun                     bool
 		session, dir, arrangement  string
+		workspaces                 string
 		pos                        []string
 	)
 	for i := 0; i < len(args); i++ {
@@ -80,13 +102,15 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 		switch a {
 		case "--apply":
 			apply = true
+		case "--dry-run":
+			dryRun = true
 		case "--json":
 			asJSON = true
 		case "--undo":
 			undo = true
 		case "--force":
 			force = true
-		case "--session", "--dir", "--arrangement":
+		case "--session", "--dir", "--arrangement", "--workspaces":
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s needs a value\n%s", a, progname.Rewrite(importUsage))
 			}
@@ -95,6 +119,8 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 				session = args[i+1]
 			case "--arrangement":
 				arrangement = args[i+1]
+			case "--workspaces":
+				workspaces = args[i+1]
 			default:
 				dir = args[i+1]
 			}
@@ -114,6 +140,9 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 		root = mustGetwd()
 	}
 
+	if dryRun && (apply || undo) {
+		return errors.New("--dry-run writes nothing; it cannot go with --apply or --undo")
+	}
 	if undo {
 		if len(pos) > 0 || apply || asJSON {
 			return errors.New(progname.Rewrite("rysh import --undo takes no source"))
@@ -143,7 +172,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 		return errors.New(progname.Rewrite(importUsage))
 	}
 
-	plan, err := buildImportPlan(root, pos, session, arrangement, deps)
+	plan, err := buildImportPlan(root, pos, session, arrangement, workspaces, deps)
 	if err != nil {
 		return err
 	}
@@ -158,7 +187,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 			_, err = out.Write(data)
 			return err
 		}
-		_, err := io.WriteString(out, progname.Rewrite(plan.Text()))
+		_, err := io.WriteString(out, plan.Render(progname.Rewrite))
 		return err
 	}
 
@@ -181,7 +210,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 }
 
 // buildImportPlan reads the source named by pos[0].
-func buildImportPlan(root string, pos []string, session, arrangement string, deps importDeps) (*importer.Plan, error) {
+func buildImportPlan(root string, pos []string, session, arrangement, workspaces string, deps importDeps) (*importer.Plan, error) {
 	source := pos[0]
 	if len(pos) > 2 {
 		return nil, fmt.Errorf("too many arguments\n%s", progname.Rewrite(importUsage))
@@ -201,6 +230,9 @@ func buildImportPlan(root string, pos []string, session, arrangement string, dep
 	}
 	if session != "" && source != "tmux" {
 		return nil, errors.New("--session applies to live tmux only")
+	}
+	if workspaces != "" && source != "conductor" && source != "t3code" {
+		return nil, errors.New("--workspaces applies to conductor and t3code only")
 	}
 	var (
 		plan *importer.Plan
@@ -295,10 +327,143 @@ func buildImportPlan(root string, pos []string, session, arrangement string, dep
 			return nil, rerr
 		}
 		plan, err = importer.ParseMCP(data, existing, label)
+	case "conductor":
+		if file == "" {
+			file = root
+		}
+		in, cerr := conductorInput(file, workspaces, deps)
+		if cerr != nil {
+			return nil, cerr
+		}
+		plan, err = importer.ParseConductor(in, deps.home)
+	case "t3code":
+		if file == "" {
+			file = root
+		}
+		in, terr := t3codeInput(file, workspaces, root, deps)
+		if terr != nil {
+			return nil, terr
+		}
+		plan, err = importer.ParseT3Code(in, deps.home)
 	default:
-		return nil, fmt.Errorf("unknown import source %q (have: tmux, zellij, warp, iterm2, mcp, claude)\n%s", source, progname.Rewrite(importUsage))
+		return nil, fmt.Errorf("unknown import source %q (have: tmux, zellij, warp, iterm2, mcp, claude, conductor, t3code)\n%s", source, progname.Rewrite(importUsage))
 	}
 	return plan, err
+}
+
+// conductorInput reads a repository's Conductor workspaces and settings.
+// dir may be the main checkout or any of its worktrees: git's common dir
+// names the main checkout either way. git is only asked, never told.
+func conductorInput(dir, workspaces string, deps importDeps) (importer.ConductorInput, error) {
+	var in importer.ConductorInput
+	common, err := deps.git(dir, []string{"rev-parse", "--path-format=absolute", "--git-common-dir"})
+	if err != nil {
+		return in, fmt.Errorf("%s: %w", importDisplayPath(dir, deps.home), err)
+	}
+	common = strings.TrimSpace(common)
+	if filepath.Base(common) != ".git" {
+		return in, fmt.Errorf("%s: the repository has no main checkout (git dir %s); Conductor workspaces belong to a checked-out repository", importDisplayPath(dir, deps.home), importDisplayPath(common, deps.home))
+	}
+	in.Root = filepath.Dir(common)
+	list, err := deps.git(in.Root, []string{"worktree", "list", "--porcelain"})
+	if err != nil {
+		return in, err
+	}
+	in.Worktrees = []byte(list)
+	if workspaces != "" {
+		if in.WorkspacesDir, err = filepath.Abs(workspaces); err != nil {
+			return in, err
+		}
+	}
+	type input struct {
+		path string
+		dst  *[]byte
+	}
+	files := []input{
+		{filepath.Join(in.Root, "conductor.json"), &in.ConductorJSON},
+		{filepath.Join(in.Root, ".conductor", "settings.toml"), &in.Settings},
+		{filepath.Join(in.Root, ".conductor", "settings.local.toml"), &in.SettingsLocal},
+	}
+	if deps.home != "" {
+		// Conductor's own layers: the user's defaults and an organization's
+		// managed settings.
+		files = append(files,
+			input{filepath.Join(deps.home, ".conductor", "settings.toml"), &in.UserSettings},
+			input{filepath.Join(deps.home, ".conductor", "settings.managed.toml"), &in.ManagedSettings})
+	}
+	// CONDUCTOR_DEFAULT_BRANCH is origin's HEAD. git keeps that symbolic ref
+	// as a file of its own (never packed), so it is read, not asked of git.
+	if head, rerr := os.ReadFile(filepath.Join(common, "refs", "remotes", "origin", "HEAD")); rerr == nil {
+		ref := strings.TrimSpace(string(head))
+		if after, ok := strings.CutPrefix(ref, "ref: refs/remotes/origin/"); ok {
+			in.DefaultBranch = after
+		}
+	}
+	for _, f := range files {
+		data, rerr := os.ReadFile(f.path)
+		if os.IsNotExist(rerr) {
+			continue
+		}
+		if rerr != nil {
+			return in, rerr
+		}
+		*f.dst = data
+	}
+	return in, nil
+}
+
+// t3codeInput reads a repository's t3.json and, with --workspaces, its git
+// worktrees. dir may be the main checkout or any of its worktrees; root is
+// where the import writes, and the workspace setup is written only when that
+// is the repository itself. git is only asked, never told.
+func t3codeInput(dir, workspaces, root string, deps importDeps) (importer.T3CodeInput, error) {
+	var in importer.T3CodeInput
+	common, err := deps.git(dir, []string{"rev-parse", "--path-format=absolute", "--git-common-dir"})
+	if err != nil {
+		return in, fmt.Errorf("%s: %w", importDisplayPath(dir, deps.home), err)
+	}
+	common = strings.TrimSpace(common)
+	if filepath.Base(common) != ".git" {
+		return in, fmt.Errorf("%s: the repository has no main checkout (git dir %s); t3.json belongs to a checked-out repository", importDisplayPath(dir, deps.home), importDisplayPath(common, deps.home))
+	}
+	in.Root = filepath.Dir(common)
+	if in.T3JSON, err = os.ReadFile(filepath.Join(in.Root, "t3.json")); err != nil {
+		if os.IsNotExist(err) {
+			return in, fmt.Errorf("%s: no t3.json at the repository root", importDisplayPath(in.Root, deps.home))
+		}
+		return in, err
+	}
+	if workspaces != "" {
+		if in.WorkspacesDir, err = filepath.Abs(workspaces); err != nil {
+			return in, err
+		}
+		list, lerr := deps.git(in.Root, []string{"worktree", "list", "--porcelain"})
+		if lerr != nil {
+			return in, lerr
+		}
+		in.Worktrees = []byte(list)
+	}
+	in.SetupHere = sameDir(root, in.Root)
+	if in.SetupHere {
+		data, rerr := os.ReadFile(filepath.Join(in.Root, filepath.FromSlash(workspacecfg.File)))
+		switch {
+		case rerr == nil:
+			if data == nil {
+				data = []byte{}
+			}
+			in.WorkspaceYAML = data
+		case !os.IsNotExist(rerr):
+			return in, rerr
+		}
+	}
+	return in, nil
+}
+
+// sameDir reports whether a and b are one directory, symlinks resolved.
+func sameDir(a, b string) bool {
+	ra, aerr := filepath.EvalSymlinks(a)
+	rb, berr := filepath.EvalSymlinks(b)
+	return aerr == nil && berr == nil && ra == rb
 }
 
 // importDisplayPath shows an input file as $HOME/… when it lives there.

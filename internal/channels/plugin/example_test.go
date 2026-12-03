@@ -18,10 +18,12 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // moduleRoot walks up from the package dir to the go.mod directory.
 func moduleRoot(t *testing.T) string {
+	wintest.NeedSourceTree(t)
 	t.Helper()
 	dir, err := os.Getwd()
 	if err != nil {

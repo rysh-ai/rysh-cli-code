@@ -62,6 +62,9 @@ func (w *WorkspaceActor) forgedOpsForEntity(entityType, entityID, capturePaneID 
 // (autoShareMode). When upstream is not enabled it leaves a note in the active
 // pane instead of failing.
 func (w *WorkspaceActor) autoShareFirstTab() {
+	if w.managed.rules.SharesOff {
+		return // SC-E8 privacy.shares: off
+	}
 	// Make sure activePaneID reflects the freshly bootstrapped first pane, so we
 	// have somewhere to print status/errors.
 	if w.activePaneID == "" {
@@ -208,6 +211,24 @@ func (w *WorkspaceActor) handleShareCommand(out *strings.Builder, paneID string,
 
 	sub := args[0]
 	switch sub {
+	case "pane", "panegroup", "pg", "lane", "tab", "session":
+		if w.managed.rules.SharesOff {
+			w.managedRefuses(out, "sharing (privacy.shares: off)")
+			return
+		}
+	}
+	switch sub {
+	case "session":
+		w.handleShareSession(out, paneID, args[1:])
+	case "control":
+		// SC-C4 part C: give control of my share, or hand it back.
+		line, err := runShareControl(w.cfg, args[1:], w.ownShareIDs(), w.mirroredShareIDs(), postShareControl, fetchSharePresence)
+		if err != nil {
+			fmt.Fprintf(out, "\n[rysh] %v\n", err)
+			w.failRysh("%v", err)
+			return
+		}
+		fmt.Fprintf(out, "\n[rysh] %s\n", line)
 	case "pane":
 		// Optional target: ##share pane --pane <id|name> ... shares a specific
 		// pane instead of the active one.
@@ -1281,6 +1302,9 @@ func (w *WorkspaceActor) shareHelp(out *strings.Builder) {
 		"##share tab [--tab <id|index|title>] [view|control]  share a tab (default: active)",
 		"##share list                       list all active shares",
 		"##share status                     show share status for active pane",
+		"##share control <user-id> [--share <id>]   give control of your control share to a member",
+		"##share control back [--share <id>]        hand control back to the sharer of a share you mirror",
+		"##share session [stop]             share this whole session with yourself by relay (rysh.ai, My sessions)",
 		"",
 		"sharing a forged API is separate from ##share — use:",
 		"  ##forge share api <name>                          (source) expose an enabled API",

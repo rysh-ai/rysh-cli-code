@@ -125,6 +125,26 @@ func (r *subjectRecorder) seen() ([]string, []json.RawMessage) {
 	return append([]string(nil), r.subjects...), append([]json.RawMessage(nil), r.payloads...)
 }
 
+// waitFor waits (up to 5 s) until at least n messages were recorded. A test
+// that expects messages waits for them instead of trusting a fixed sleep; the
+// settle that follows still catches any extra one.
+func (r *subjectRecorder) waitFor(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		got := len(r.subjects)
+		r.mu.Unlock()
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recorded %d message(s) within 5 s, want at least %d", got, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // settle gives NATS a moment to deliver anything already published, so an
 // assertion that "nothing was published" cannot pass merely by being early.
 func settle(t *testing.T, nc *nats.Conn) {
@@ -360,6 +380,7 @@ func TestBoardPostPersonaGoesThroughBoardPersona(t *testing.T) {
 			if !resp.OK {
 				t.Fatalf("post refused: %+v", resp)
 			}
+			boardTraffic.waitFor(t, 1)
 			settle(t, nc)
 
 			_, payloads := boardTraffic.seen()
@@ -419,6 +440,7 @@ func TestBoardPostCarriesNoFleetFields(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 
 	_, payloads := boardTraffic.seen()
@@ -469,6 +491,7 @@ func TestBoardPostCarriesTheThreadItWasGiven(t *testing.T) {
 	if resp.ID != thread {
 		t.Errorf("response ID = %q, want the thread id %q it was given", resp.ID, thread)
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 
 	_, payloads := boardTraffic.seen()
@@ -496,6 +519,7 @@ func TestBoardPostDefaultsKindToMilestone(t *testing.T) {
 	if resp := w.handleCLIBoardPost(&msg.MsgCLIBoardPost{AsPaneID: "pB", Text: "no kind given"}); !resp.OK {
 		t.Fatalf("post refused: %+v", resp)
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 
 	_, payloads := boardTraffic.seen()
@@ -576,6 +600,7 @@ func TestBoardVerbPostsAsTheTypingPane(t *testing.T) {
 	if err := w.handleBoardCommand(&out, "pA", []string{"post", "shipping", "the", "board"}); err != nil {
 		t.Fatalf("##board post failed: %v (out: %s)", err, out.String())
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 
 	_, payloads := boardTraffic.seen()
@@ -609,6 +634,7 @@ func TestBoardVerbReplyCarriesTheThread(t *testing.T) {
 	if err := w.handleBoardCommand(&out, "pA", []string{"reply", "pB/2", "looks", "good"}); err != nil {
 		t.Fatalf("##board reply failed: %v (out: %s)", err, out.String())
 	}
+	boardTraffic.waitFor(t, 1)
 	settle(t, nc)
 
 	_, payloads := boardTraffic.seen()

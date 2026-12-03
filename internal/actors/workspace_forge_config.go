@@ -139,7 +139,7 @@ func (j *forgeConfigJob) run() {
 				kind = agentic.ScopeTab
 			}
 			target := forge.ScopeTarget{Key: agentic.ScopeKey(kind, j.ids), Registry: j.scopes.RegistryFor(kind, j.ids)}
-			n, _, err := j.forge.EnableByName(context.Background(), ig.Name, target)
+			n, _, err := j.forge.EnableConfigured(context.Background(), ig.Name, target)
 			if err != nil {
 				j.out(fmt.Sprintf("[forge] config: enable %q failed: %v\n", ig.Name, err))
 				continue

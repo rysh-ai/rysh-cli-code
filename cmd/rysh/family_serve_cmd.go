@@ -33,7 +33,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/familyserve"
 )
 
-const familyServeUsage = "usage: rysh heymates serve [--session <name>]   the hosted-family bridge: JSON lines on stdin/stdout"
+const familyServeUsage = "usage: rysh mates serve [--session <name>]   the hosted-mates bridge: JSON lines on stdin/stdout"
 
 func runFamilyServe(cfg config.Config, args []string) error {
 	var sess string

@@ -27,6 +27,15 @@ func (w *WorkspaceActor) handleRyshRestart(out *strings.Builder) {
 		w.failRysh("##rysh restart is not available in a desktop-app session")
 		return
 	}
+	// A snapshot first: whatever the new daemon fails to restore can be put
+	// back from it (##rysh restore). Not fatal — a restart is still a restart.
+	if w.spawnRegistries {
+		if path, _, err := w.writeSnapshot("restart"); err != nil {
+			fmt.Fprintf(out, "\n[rysh] warning: no snapshot before the restart: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "\n[rysh] snapshot before restart: %s\n", path)
+		}
+	}
 	wd, _ := os.Getwd()
 	logPath := filepath.Join(os.TempDir(), "rysh-restart-"+w.sessionName+".log")
 	if err := session.SpawnRestart(w.sessionName, wd, daemonConfigArg(os.Args), logPath); err != nil {

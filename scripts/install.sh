@@ -134,23 +134,22 @@ sha256_of() {
   fi
 }
 
+# Only a verified archive is installed: no checksum list, or no tool to check
+# it with, stops the install exactly as a mismatch does.
 echo "Verifying checksum..."
-if curl -fsSL -o "${TMP_DIR}/checksums.txt" "$CHECKSUM_URL" 2>/dev/null; then
-  EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "${TMP_DIR}/checksums.txt")
-  [ -n "$EXPECTED" ] || fail "No checksum entry for ${ARCHIVE} in checksums.txt"
-
-  if ACTUAL=$(sha256_of "${TMP_DIR}/${ARCHIVE}"); then
-    if [ "$ACTUAL" != "$EXPECTED" ]; then
-      fail "Checksum verification FAILED for ${ARCHIVE}" \
-           "expected ${EXPECTED}, got ${ACTUAL}. Refusing to install."
-    fi
-    echo "Checksum OK."
-  else
-    echo "WARNING: no sha256 tool found; skipping checksum verification." >&2
-  fi
-else
-  echo "WARNING: could not fetch checksums.txt; skipping verification." >&2
+curl -fsSL -o "${TMP_DIR}/checksums.txt" "$CHECKSUM_URL" 2>/dev/null || fail \
+  "Could not fetch ${CHECKSUM_URL}, so ${ARCHIVE} cannot be verified. Refusing to install." \
+  "Check your connection and run the installer again."
+EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "${TMP_DIR}/checksums.txt")
+[ -n "$EXPECTED" ] || fail "No checksum entry for ${ARCHIVE} in checksums.txt. Refusing to install."
+ACTUAL=$(sha256_of "${TMP_DIR}/${ARCHIVE}") || fail \
+  "No sha256 tool (sha256sum, shasum or openssl) to verify ${ARCHIVE}. Refusing to install." \
+  "Install one of them and run the installer again."
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  fail "Checksum verification FAILED for ${ARCHIVE}" \
+       "expected ${EXPECTED}, got ${ACTUAL}. Refusing to install."
 fi
+echo "Checksum OK."
 
 # ── Extract ──────────────────────────────────────────────────────────────────
 tar xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"

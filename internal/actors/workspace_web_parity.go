@@ -33,6 +33,11 @@ func (w *WorkspaceActor) configureWebParity(srv *web.Server) {
 		APIKey:   cfg.VoiceControl.APIKey,
 		Hotkey:   cfg.Voice.Hotkey,
 		Language: cfg.Voice.Language,
+		// VO (ledger 443): already reset by workspace trust when untrusted (VO-1).
+		APIKeyEnv:  cfg.VoiceControl.APIKeyEnv,
+		LocalBin:   cfg.VoiceControl.LocalBin,
+		LocalModel: cfg.VoiceControl.LocalModel,
+		CloudAudio: cfg.VoiceControl.CloudAudio,
 	})
 
 	// W7 — completion: bash programmable-completion delegation follows the
@@ -45,6 +50,11 @@ func (w *WorkspaceActor) configureWebParity(srv *web.Server) {
 		wd, _ = os.Getwd()
 	}
 	srv.SetWorkspaceInfo(wd, w.workspaceName)
+
+	// W5 — "agent needs you" in this browser: the push API is on with notify.needs_you.push: rysh.
+	if b := webPushBridge(cfg); b != nil {
+		srv.SetPush(b)
+	}
 
 	// W8 — recent workspaces from the on-disk session registry (the same
 	// records `rysh list-sessions` reads), newest first, deduped by path.

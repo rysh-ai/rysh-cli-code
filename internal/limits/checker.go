@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // ResourceLimits mirrors the server's UserLimits response.
@@ -34,6 +36,25 @@ type ResourceLimits struct {
 	// configured none, and nothing is shown — a self-hosted rysh must never
 	// advertise somebody else's billing page.
 	UpgradeURL string `json:"upgrade_url,omitempty"`
+	// Entitlements is the key's workspace plan, when the server's
+	// entitlements layer is on and the product is rysh; nil otherwise.
+	Entitlements *Entitlements `json:"entitlements,omitempty"`
+}
+
+// Entitlements is the plan as it applies to the key's workspace.
+type Entitlements struct {
+	Product string `json:"product"`
+	Plan    string `json:"plan"`
+}
+
+// Team reports whether the workspace is a Team workspace (T1b team
+// approvals): product rysh on the team or enterprise plan. No limits read, or
+// no entitlements block, is not Team, so approvals stay local.
+func (l *ResourceLimits) Team() bool {
+	if l == nil || l.Entitlements == nil || l.Entitlements.Product != "rysh" {
+		return false
+	}
+	return l.Entitlements.Plan == "team" || l.Entitlements.Plan == "enterprise"
 }
 
 // ResourceUsage describes the current resource counts in the workspace.
@@ -182,6 +203,9 @@ func (c *Checker) CheckCreate(usage ResourceUsage, addPanes int) error {
 // ServerCheckCreate performs a server-side limit check via HTTP POST.
 // This is used for authoritative validation (e.g., before actually spawning actors).
 func (c *Checker) ServerCheckCreate(usage ResourceUsage) (*LimitCheckResult, error) {
+	if err := localonly.Check("limits"); err != nil {
+		return nil, err
+	}
 	if !c.Enabled() {
 		return &LimitCheckResult{Allowed: true}, nil
 	}
@@ -220,6 +244,9 @@ func (c *Checker) ServerCheckCreate(usage ResourceUsage) (*LimitCheckResult, err
 
 // doFetchLimits makes an HTTP GET request to the server to fetch limits.
 func (c *Checker) doFetchLimits() (*ResourceLimits, error) {
+	if err := localonly.Check("limits"); err != nil {
+		return nil, err
+	}
 	url := c.serverURL + "/api/resource/limits"
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {

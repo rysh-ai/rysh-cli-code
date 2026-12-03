@@ -31,8 +31,15 @@ func ObservePaneActivity(pub *msg.NATSPublisher, paneID string, gap time.Duratio
 	return observeActivity(pub, paneID, readProcTable(), gap, t, snapErr)
 }
 
-// ReadPaneScreen returns the pane's current screen rows (its VT grid), the
-// same read ansa and the fleet watch make.
+// ReadPaneScreen returns what `rysh screen` shows: the pane's VT grid while a
+// program runs, else the lines of its output (SCR-G: at the shell prompt the
+// VT frame is empty), the same read the phone pane views make.
 func ReadPaneScreen(pub *msg.NATSPublisher, paneID string) ([]string, error) {
-	return (&natsAnsaTransport{pub: pub}).Screen(paneID)
+	return paneViewScreen(pub, paneID)
+}
+
+// ReadPaneScreenVT is ReadPaneScreen plus whether the rows are a running
+// program's VT grid (raw, with SGR codes) rather than a shell pane's output.
+func ReadPaneScreenVT(pub *msg.NATSPublisher, paneID string) (rows []string, interactive bool, err error) {
+	return paneViewScreenVT(pub, paneID)
 }

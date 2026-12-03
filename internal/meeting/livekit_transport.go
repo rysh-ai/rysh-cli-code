@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // LiveKit transport (design 042, LK-2): `rysh meeting host` creates a room on
@@ -235,6 +237,9 @@ func liveKitToken(key, secret, identity, name string, grant liveKitGrant, ttl ti
 // createLiveKitRoom calls RoomService.CreateRoom (Twirp JSON). Idempotent on
 // LiveKit's side: an existing room of that name is returned as is.
 func createLiveKitRoom(ctx context.Context, client *http.Client, api string, creds LiveKitCredentials, room string, minutes int) error {
+	if err := localonly.Check("meeting"); err != nil {
+		return err
+	}
 	token, err := liveKitToken(creds.APIKey, creds.APISecret, "", "", liveKitGrant{RoomCreate: true}, time.Minute, time.Now())
 	if err != nil {
 		return err

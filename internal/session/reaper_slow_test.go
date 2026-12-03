@@ -8,13 +8,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // startFakeDaemon starts a stand-in daemon process (this test's own child) and
 // returns its PID and a channel closed when it exits.
 func startFakeDaemon(t *testing.T) (int, <-chan struct{}) {
 	t.Helper()
-	cmd := exec.Command("sleep", "30")
+	cmd := exec.Command(wintest.NeedTool(t, "sleep"), "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep: %v", err)
 	}

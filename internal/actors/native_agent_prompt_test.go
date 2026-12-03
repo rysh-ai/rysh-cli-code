@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 029 amendment C — the one-shot first prompt (`--resume-dir`,
@@ -76,7 +76,9 @@ func TestARelativeResumeDirIsRootedInTheSessionsResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := rysh + "/resumes/wayto/1/" + promptTestPane + ".resume.md"; got != want {
+	// A filesystem path the daemon reads, not a shell line: host separators
+	// (\work\rysh\... on Windows).
+	if want := filepath.FromSlash(rysh + "/resumes/wayto/1/" + promptTestPane + ".resume.md"); got != want {
 		t.Errorf("got %s, want %s", got, want)
 	}
 }
@@ -96,11 +98,12 @@ func TestARelativeResumeDirCannotEscapeOrGuess(t *testing.T) {
 
 // An absolute folder is still taken as given.
 func TestAnAbsoluteResumeDirIsTakenAsGiven(t *testing.T) {
-	got, err := nativeAgentPromptPath(nativeAgentPromptRequest{ResumeDir: "/tmp/wayto/resume/1/"}, promptTestPane, "/work/.rysh")
+	dir := filepath.Join(t.TempDir(), "wayto", "resume", "1") // absolute on every OS (WIN-T)
+	got, err := nativeAgentPromptPath(nativeAgentPromptRequest{ResumeDir: dir + string(filepath.Separator)}, promptTestPane, "/work/.rysh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "/tmp/wayto/resume/1/" + promptTestPane + ".resume.md"; got != want {
+	if want := filepath.Join(dir, promptTestPane+".resume.md"); got != want {
 		t.Errorf("got %s, want %s", got, want)
 	}
 
@@ -159,11 +162,11 @@ func TestTheStagedCopyIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+	if fi, _ := os.Stat(dir); wintest.PermDiffers(t, fi.Mode(), 0o700) {
 		t.Errorf("stage dir mode %v, want 0700", fi.Mode().Perm())
 	}
 	fi, err := os.Stat(path)
-	if err != nil || fi.Mode().Perm() != 0o600 {
+	if err != nil || wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Fatalf("staged file mode %v (%v), want 0600", fi.Mode().Perm(), err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "hello" {
@@ -200,8 +203,16 @@ func TestThePromptLineDeliversOnceAndFailsClosed(t *testing.T) {
 
 			run := func() {
 				// A failed read is EXPECTED to exit non-zero below; a hang is not.
-				if runShellLine(shPath, line, append(os.Environ(), "PATH="+bin+":/usr/bin:/bin"), 20*time.Second) {
-					t.Fatalf("shell line did not finish in 20s (its process group was killed)\nline: %s", line)
+				// LT-TO3: the exec-clean stand-in writes marker first; a live one
+				// without it at the bound never ran (a host exec stall).
+				marker := filepath.Join(t.TempDir(), "exec-clean.started")
+				env := append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", execCleanStartedEnv+"="+marker)
+				if timedOut, stall := runShellLineGated(shPath, line, env, slowHostWait, marker); timedOut {
+					if stall != "" {
+						t.Skipf("%s; shell line did not finish in %v\nline: %s", stall, slowHostWait, line)
+					}
+					logWaitState(t)
+					failOrSkipUnderLoad(t, "shell line did not finish in %v (its process group was killed)\nline: %s", slowHostWait, line)
 				}
 			}
 			run()

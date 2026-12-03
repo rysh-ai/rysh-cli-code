@@ -29,8 +29,10 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/ownports"
 )
 
 //go:embed static/*
@@ -60,6 +62,18 @@ func bundleStampOf(fsys fs.FS, name string) string {
 // Server is the web UI server. It serves static assets over HTTP and maintains
 // WebSocket connections to push real-time workspace snapshots to browsers.
 type Server struct {
+	// routeProbe is the current session share's SS-5 route key and session
+	// name (route_probe.go), in memory only; nil key = not shared by relay.
+	routeProbeMu      sync.RWMutex
+	routeProbeKey     []byte
+	routeProbeSession string
+
+	// packages wires the skills catalog (/api/packages): the workspace rysh
+	// dir and the registry index URL. Unset = the API answers 503.
+	packagesMu       sync.RWMutex
+	packagesRyshDir  string
+	packagesIndexURL string
+
 	// guestOf reports design 028 §9 limit 7's guest_of for /health: whose NATS
 	// server this daemon joined as a guest. It returns nil for a daemon that owns
 	// its server; nil itself means not wired. Set before Start.
@@ -105,6 +119,14 @@ type Server struct {
 	// privatePort is the private listener's bound port, for the Host check.
 	// Guarded by mu.
 	privatePort int
+	// unOwnPrivate/unOwnShared release each door's port from ownports (design
+	// 120 B-4: rysh browsers never open the session's own doors). Guarded by mu.
+	// browserReg / webPaneLaunch: the pane browser registry and its launch
+	// (design 120 S1); nil → browserpane.Default / Chromium. Tests only.
+	browserReg    *browserpane.Registry
+	webPaneLaunch func(dir, url string) (browserpane.Browser, error)
+	unOwnPrivate  func()
+	unOwnShared   func()
 
 	// controlSecret is the control door's per-launch secret (control_secret.go);
 	// "" keeps the door shut. ownSecretFile is the file this server wrote for a
@@ -114,12 +136,34 @@ type Server struct {
 
 	// loginLimit caps failed POST /api/auth/login attempts (see login_limit.go).
 	loginLimit loginLimiter
+	// reach is design 119 S1: the remote rules, the device registry and audit
+	// beside the login in force, and the sockets each device holds
+	// (devices_admin.go).
+	reach reachState
+	// ports is design 120 S2: the pane port list and its forwards (ports.go).
+	ports portState
 
 	// fsBrowse serves the web UI's file browser (GET /fs/list, /fs/read).
 	// Injected by the WorkspaceActor via SetFSBrowser — the implementation
 	// lives in the actors package (sandbox rooted at the pane's cwd), which
 	// this package cannot import. nil ⇒ endpoints answer "disabled".
 	fsBrowse func(op, paneID, path string, offset, length int64) (any, string, string)
+	// artifactRead serves the E7-ART artifact API (GET /api/panes/:id/artifacts…).
+	// Injected by the WorkspaceActor via SetArtifactReader; op is "list" or "read".
+	artifactRead func(op, paneID, name string) (any, string, string)
+
+	// review serves the diff-review reads (review.go), injected by the
+	// WorkspaceActor via SetReview. nil ⇒ the actions answer "disabled".
+	review func(op string, data json.RawMessage) (any, string, string)
+	// timeline answers pane_timeline (row TL), injected by the
+	// WorkspaceActor via SetTimeline. nil ⇒ it answers "disabled".
+	timeline func(data json.RawMessage) (any, string, string)
+	// companyWrite sends one company_write to the follower (CC2-1); nil means
+	// the NATS request on company.write. Tests replace it.
+	companyWrite func(msg.MsgCompanyWrite) (msg.MsgCompanyWriteResult, error)
+	// reviewMu guards reviewLoad: each client's review requests in flight.
+	reviewMu   sync.Mutex
+	reviewLoad map[*wsClient]int
 
 	// --- electronAPI parity (web_electron_roadmap Phase 3, W7–W10 + W12) ---
 	// voice is the daemon's [voice]/[voice_control] config (SetVoice); the API
@@ -129,12 +173,17 @@ type Server struct {
 	// workspaces from the session registry (SetWorkspaceLister). transcribeFn
 	// is the transcription entrypoint, overridable in tests (nil ⇒ the real
 	// internal/voice provider call).
-	voice           VoiceSettings
+	voice VoiceSettings
+	// voiceDoor is the VO-3 check for /api/voice/transcribe; nil = privateDoorOpen (tests set it).
+	voiceDoor       func(*http.Request) bool
 	bashCompletion  bool
 	wsPath          string
 	wsName          string
 	workspaceLister func() []WorkspaceEntry
 	transcribeFn    func(ctx context.Context, v VoiceSettings, audioPath string) (string, error)
+
+	// push is the W5 browser-notification bridge (push_api.go); nil = off.
+	push PushBridge
 
 	// webPanes holds the server-side embedded browsers for web-mode web panes
 	// (W12, webpane.go), keyed by pane ID.
@@ -147,6 +196,11 @@ type Server struct {
 	approvalTypesMu sync.Mutex
 	approvalTypes   map[string]msg.ApprovalType
 	approvalOrder   []string // request IDs in insertion order, oldest first
+	// resolvedApprovals: request ids already answered or withdrawn (C6), so a
+	// late answer is refused visibly instead of reaching nobody. Bounded like
+	// approvalTypes, under approvalTypesMu.
+	resolvedApprovals map[string]struct{}
+	resolvedOrder     []string
 
 	httpSrv *http.Server
 
@@ -166,9 +220,11 @@ type Server struct {
 	mu               sync.Mutex
 	running          bool
 	approSub         *nats.Subscription
+	approRespSub     *nats.Subscription
 	browserSub       *nats.Subscription
 	webPromptSub     *nats.Subscription
 	webActivateSub   *nats.Subscription
+	artifactOpenSub  *nats.Subscription
 	webDeactivateSub *nats.Subscription
 	importCookiesSub *nats.Subscription
 	pipelineSub      *nats.Subscription
@@ -178,6 +234,7 @@ type Server struct {
 	emailDetailSub   *nats.Subscription
 	emailChangedSub  *nats.Subscription
 	companySnapSub   *nats.Subscription
+	taskWatchStop    func() // task board watch (row TB)
 	waListSub        *nats.Subscription
 	waDetailSub      *nats.Subscription
 	waChangedSub     *nats.Subscription
@@ -272,6 +329,7 @@ func (s *Server) Start() error {
 	s.privateLoopback = tcp != nil && tcp.IP.IsLoopback()
 	if tcp != nil {
 		s.privatePort = tcp.Port
+		s.unOwnPrivate = ownports.Register(tcp.Port)
 	}
 	s.mu.Unlock()
 	s.prepareControlSecret()
@@ -282,12 +340,25 @@ func (s *Server) Start() error {
 	s.hub = newHub()
 	s.hub.onCount = s.onClientCount
 	go s.hub.run(ctx)
+	// Closes a device's sockets within 1 s of a revoke written by another
+	// daemon sharing this login, an idle expiry or a key rotation.
+	go s.watchDeviceConns(ctx)
+	// Closes a forward whose port left the pane list or whose device was
+	// revoked (design 120 S2).
+	go s.watchForwards(ctx.Done())
 
 	// Start snapshot polling.
 	go s.pollSnapshots(ctx)
 
 	// Subscribe to approval requests and forward them to WebSocket clients.
 	s.subscribeApprovalRequests()
+	s.subscribeApprovalResponses()
+	if err := s.subscribeSharePresence(); err != nil { // SC-C4 part C
+		s.logger.Warn("web: share presence subscription failed", "err", err)
+	}
+	if err := s.subscribeArtifactComments(); err != nil { // CW-N1
+		s.logger.Warn("web: artifact comments subscription failed", "err", err)
+	}
 
 	// Subscribe to browser-action requests (from the AI's browser_action tool)
 	// and forward them to WebSocket clients (the web pane executes them).
@@ -301,6 +372,7 @@ func (s *Server) Start() error {
 	// Subscribe to web-activate notices (`##mode new web`) and forward them so
 	// the app switches the pane to web display mode immediately.
 	s.subscribeWebActivate()
+	s.subscribeArtifactOpen() // E7-ART: ##artifact open -> artifact_open
 
 	// Subscribe to web-deactivate notices (`##mode delete web`) and forward them
 	// so the app drops the pane off web display mode immediately.
@@ -315,6 +387,7 @@ func (s *Server) Start() error {
 	s.subscribeEmailEvents()
 	// Company Connect (design 037): the follower's snapshot pushes.
 	s.subscribeCompanyEvents()
+	s.watchTaskBoard()
 	s.subscribeWhatsAppEvents()
 
 	// Subscribe to contact-pairing events (WS3 / design 005 DB2) published by
@@ -338,6 +411,8 @@ func (s *Server) Start() error {
 	// Host check on the loopback private listener (control_secret.go): before
 	// the login gate, so a rebinding page is refused whatever it presents.
 	r.Use(s.hostGuard())
+	// The /ws Origin check, before any token is read (design 119 R-3).
+	r.Use(s.wsOriginGuard())
 	// Login gate (no-op when no credentials are configured). Must precede routes
 	// so session data, and the /ws upgrade, are all protected.
 	r.Use(s.authMiddleware())
@@ -373,6 +448,8 @@ func (s *Server) Start() error {
 	r.StaticFS("/assets", http.FS(newPrefixFS(staticFS, "assets")))
 	// Keep /static for backward compatibility.
 	r.StaticFS("/static", http.FS(staticFS))
+	// The SS-5 LAN probe (route_probe.go), public like /health.
+	s.registerRouteProbe(r)
 	r.GET("/health", func(c *gin.Context) {
 		h := gin.H{"status": "ok"}
 		if stamp := webBundleStamp(); stamp != "" {
@@ -390,20 +467,32 @@ func (s *Server) Start() error {
 	// Username/password login (auth.go). Reachable without credentials — it is
 	// how a browser acquires them.
 	s.registerAuthAPI(r)
+	// Design 119 S1 Devices API: admin scope, or the owner door as the host.
+	s.registerDevicesAPI(r)
+	// Design 120 S2 ports API: the ports scope.
+	s.registerPortsAPI(r)
 	r.GET("/ws", s.handleWebSocket)
 	// File browser for the web UI (mobile drill-down's file viewer): list a
 	// directory / read a text-or-image file, sandboxed to the pane's cwd.
 	// Same reply shapes as the share relay's fs endpoints.
 	r.GET("/fs/list", s.handleFSList)
 	r.GET("/fs/read", s.handleFSRead)
+	// E7-ART artifacts: JSON only (nosniff + default-src 'none'), never text/html.
+	s.registerArtifactAPI(r)
 
 	// Control-dashboard HTTP API (design 005 DB1–DB4). Mutating endpoints 403
 	// unless control mode is enabled.
 	s.registerControlAPI(r)
+	s.registerPackagesAPI(r)
 
 	// electronAPI-parity API (roadmap Phase 3): /api/env, /api/workspaces,
 	// /api/voice/*. Read-only except transcription; token-gated like all routes.
 	s.registerParityAPI(r)
+
+	// W5: browser "agent needs you" notifications (push_api.go); 404 unless configured.
+	s.registerPushAPI(r)
+	// G1b: the install manifest and home-screen icons (pwa.go), independent of push.
+	registerPWA(r)
 
 	// The listener is already bound (see the net.Listen above, which also
 	// resolved the bind address — loopback by default, control mode forced
@@ -430,6 +519,7 @@ func (s *Server) Start() error {
 
 // Stop gracefully shuts down the web server.
 func (s *Server) Stop() error {
+	s.closeForwards(func(*forward) bool { return true }, "the web server stopped")
 	s.mu.Lock()
 
 	// A dead instance (running already false after an async Serve error) still
@@ -444,12 +534,18 @@ func (s *Server) Stop() error {
 	s.running = false
 	s.privateLoopback = false
 	s.privatePort = 0
+	releaseOwn(&s.unOwnPrivate)
 	// The shared door goes with the server it is a door onto — leaving a
 	// listener up after Stop would serve a session nothing is driving.
 	if s.sharedSrv != nil {
 		_ = s.sharedSrv.Close()
 		s.sharedSrv, s.sharedLn = nil, nil
 		s.sharedHost, s.sharedPort = "", 0
+	}
+	releaseOwn(&s.unOwnShared)
+	if s.approRespSub != nil {
+		_ = s.approRespSub.Unsubscribe()
+		s.approRespSub = nil
 	}
 	if s.approSub != nil {
 		_ = s.approSub.Unsubscribe()
@@ -466,6 +562,10 @@ func (s *Server) Stop() error {
 	if s.webActivateSub != nil {
 		_ = s.webActivateSub.Unsubscribe()
 		s.webActivateSub = nil
+	}
+	if s.artifactOpenSub != nil {
+		_ = s.artifactOpenSub.Unsubscribe()
+		s.artifactOpenSub = nil
 	}
 	if s.webDeactivateSub != nil {
 		_ = s.webDeactivateSub.Unsubscribe()
@@ -490,6 +590,10 @@ func (s *Server) Stop() error {
 	if s.emailChangedSub != nil {
 		_ = s.emailChangedSub.Unsubscribe()
 		s.emailChangedSub = nil
+	}
+	if s.taskWatchStop != nil {
+		s.taskWatchStop()
+		s.taskWatchStop = nil
 	}
 	if s.companySnapSub != nil {
 		_ = s.companySnapSub.Unsubscribe()
@@ -606,6 +710,21 @@ func (s *Server) handleWebSocket(c *gin.Context) {
 		streamContent: stream,
 		sizeClientID:  fmt.Sprintf("web:%d", s.nextClientSeq.Add(1)),
 		sizedPanes:    make(map[string]bool),
+		ownerDoor:     s.privateDoorOpen(c.Request),
+	}
+	client.login = s.connLogin(c, client.ownerDoor)
+	if !client.ownerDoor {
+		// authMiddleware let the upgrade through only for an approved device.
+		if v, ok := c.Get(ctxDeviceKey); ok {
+			client.device, _ = v.(Device)
+		}
+		client.tokens, _ = presentedTokens(c)
+		client.route, client.source = routeOf(c.Request), c.Request.RemoteAddr
+		// Read the device before trackDeviceConn: from then on watchDeviceConns
+		// rewrites client.device under devMu (0.2.24 -race).
+		devID := client.device.ID
+		s.trackDeviceConn(client)
+		s.remoteAuditLog().Write(AuditEntry{Device: devID, Route: client.route, Source: client.source, Action: "connect", Result: "ok"})
 	}
 	// Stream clients render from a layout-only snapshot + per-pane content
 	// deltas. Seed them with the layout, then the content in byte-bounded
@@ -794,6 +913,9 @@ func (s *Server) subscribeBrowserRequests() {
 		if len(parts) >= 3 {
 			paneID = parts[2]
 		}
+		if s.runAgentBrowserAction(paneID, req) {
+			return
+		}
 
 		data, err := json.Marshal(map[string]interface{}{
 			"type": "browser_action",
@@ -812,6 +934,43 @@ func (s *Server) subscribeBrowserRequests() {
 		return
 	}
 	s.browserSub = sub
+}
+
+// runAgentBrowserAction executes an agent's browser_action on the pane's
+// shared browser when this server's web pane holds it and no headless executor
+// has claimed the pane (design 120 S1: one browser, one executor, so a viewer
+// on a phone sees exactly what the agent does). It honours the control lock,
+// answers on browser.response and pushes a frame. It returns false — the
+// request is forwarded to app clients as before — when it does not own it.
+func (s *Server) runAgentBrowserAction(paneID string, req *msg.MsgBrowserActionRequest) bool {
+	if paneID == "" || s.browsers().HasAgentExecutor(paneID) {
+		return false
+	}
+	s.webPaneMu.Lock()
+	sess := s.webPanes[paneID]
+	s.webPaneMu.Unlock()
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	b := sess.browser
+	sess.mu.Unlock()
+	if b == nil {
+		return false
+	}
+	go func() {
+		resp := &msg.MsgBrowserActionResponse{RequestID: req.RequestID}
+		if err := s.browsers().AgentMayAct(paneID); err != nil {
+			resp.Error = err.Error()
+		} else if result, shot, err := b.Do(req.Action, req.Params); err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Success, resp.Result, resp.Screenshot = true, result, shot
+		}
+		_ = s.pub.Send(msg.T("pane", paneID, "browser", "response"), resp)
+		s.pushWebPaneFrame(sess)
+	}()
+	return true
 }
 
 // subscribeWebPrompts forwards web-AI prompt notices (published by
@@ -1425,6 +1584,12 @@ func (s *Server) handleCommand(action string, data json.RawMessage) {
 			break
 		}
 
+		// C6: a request answered elsewhere or withdrawn by an interrupt is
+		// closed; an answer to it would reach nobody, so say so instead.
+		if s.approvalResolved(cmd.RequestID) {
+			s.pushApprovalError(cmd.PaneID, cmd.RequestID, "this request is no longer open (it was withdrawn or already answered)")
+			break
+		}
 		subject := msg.T("pane", cmd.PaneID, "approval", "response")
 		resp := &msg.MsgApprovalResponse{
 			RequestID: cmd.RequestID,

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	sharedagentic "github.com/rysh-ai/rysh-cli-shared/agentic"
 
@@ -23,7 +24,14 @@ import (
 // ##policy reload, so neither can skip the org file. LoadOrg fails closed on a
 // configured-but-missing org file; Merge fails closed on either side's error.
 func (w *WorkspaceActor) loadPolicy() *policy.Policy {
-	return policy.Merge(policy.LoadOrg(w.orgPolicyFile()), policy.Load(w.cfg.RyshDir))
+	project := policy.Load(w.cfg.RyshDir)
+	if w.workspaceUntrustedNow() {
+		// WT-3: a policy.yaml the user has not trusted may restrict, never
+		// loosen — its auto_approve and bash.allow are dropped, so only the
+		// org/user policy can auto-approve.
+		project.AutoApprove, project.BashAllow = nil, nil
+	}
+	return policy.Merge(policy.LoadOrg(w.orgPolicyFile()), project)
 }
 
 // centralPolicyFile is where a policy document pulled from rysh-server is
@@ -32,6 +40,24 @@ func (w *WorkspaceActor) loadPolicy() *policy.Policy {
 // central distribution only changes where the org file comes from — never what
 // it means, and never how it merges.
 const centralPolicyFile = "org-policy-central.yaml"
+
+// mergeRules is the merge: section of the policy as it is on disk now, for
+// the review door's merge gate (SC-C2), which runs off the actor goroutine:
+// it reads only the config and centralPolicySeen, never actor state. The
+// same org-file choice as orgPolicyFile.
+func mergeRulesFor(ryshDir, orgFile string, central *atomic.Pointer[string]) func() policy.MergeRules {
+	return func() policy.MergeRules {
+		org := strings.TrimSpace(orgFile)
+		if org == "" {
+			if p := central.Load(); p != nil {
+				if _, err := os.Stat(*p); err == nil {
+					org = *p
+				}
+			}
+		}
+		return policy.Merge(policy.LoadOrg(org), policy.Load(ryshDir)).MergeRules()
+	}
+}
 
 // orgPolicyFile resolves which org policy the merge reads.
 //
@@ -78,6 +104,7 @@ func (w *WorkspaceActor) applyCentralPolicy(body []byte) {
 		return
 	}
 	w.centralPolicyPath = path
+	w.centralPolicySeen.Store(&path)
 	w.policy = w.loadPolicy()
 	w.syncPolicyGate()
 	if w.policy.Err != nil {
@@ -124,6 +151,7 @@ func (w *WorkspaceActor) handlePolicyCommand(out *strings.Builder, paneID string
 			w.policy = policy.Empty()
 		}
 		fmt.Fprintf(out, "%s", w.policy.Summary())
+		w.renderManaged(out)
 		w.renderRequiredSecretStatus(out)
 	default:
 		fmt.Fprintf(out, "usage: ##policy [show] | ##policy reload\n")
@@ -161,6 +189,11 @@ func (w *WorkspaceActor) syncPolicyGate() {
 	// Memory rules first: they fail closed on their own (MemoryRules) and must
 	// follow every load, including the early returns below.
 	w.syncMemoryPolicy()
+	// SC-E8: the org policy's managed: section (model, pane env, privacy).
+	w.syncManagedPolicy()
+	// Design 119 S1: the remote: section's approval rule and max_scope.
+	w.syncWebRemoteRules()
+	w.reportPolicyApplied() // SC-E8 item 4: the version (or failed) the next pull reports
 	if w.policy != nil && w.policy.Err != nil {
 		path := w.policy.Path
 		if path == "" {

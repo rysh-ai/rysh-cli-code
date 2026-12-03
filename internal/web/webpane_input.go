@@ -49,7 +49,7 @@ type webPaneInputCmd struct {
 
 // webPaneInput forwards one input event to a pane's headless page. Every
 // failure path pushes a webpane_error so a dropped event is always visible.
-func (s *Server) webPaneInput(cmd webPaneInputCmd) {
+func (s *Server) webPaneInput(holder string, cmd webPaneInputCmd) {
 	s.webPaneMu.Lock()
 	sess := s.webPanes[cmd.PaneID]
 	s.webPaneMu.Unlock()
@@ -69,6 +69,12 @@ func (s *Server) webPaneInput(cmd webPaneInputCmd) {
 	disp := sess.dispatch()
 	if disp == nil {
 		s.pushWebPaneError(cmd.PaneID, "server-side browser for this pane is not running — reopen the web pane")
+		return
+	}
+	// Input takes the pane's control lock (design 120 S1): refused, visibly,
+	// while another viewer drives.
+	if err := s.browsers().UserInput(cmd.PaneID, holder); err != nil {
+		s.pushWebPaneError(cmd.PaneID, err.Error())
 		return
 	}
 

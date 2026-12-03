@@ -25,13 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 const (
@@ -210,6 +211,26 @@ func (s *Store) Diff(ctx context.Context, n int) (string, error) {
 		return "", err
 	}
 	return s.git(ctx, nil, "diff-tree", "-r", "--no-renames", "--stat", cp.Tree, now)
+}
+
+// ChangedBetween lists the paths that differ between two checkpoint trees
+// (SC-E4: the files a restore put back). Read-only: no ref, index or file is
+// written.
+func (s *Store) ChangedBetween(ctx context.Context, a, b string) ([]string, error) {
+	if a == "" || b == "" || a == b {
+		return nil, nil
+	}
+	out, err := s.git(ctx, nil, "diff-tree", "-r", "--no-renames", "--name-only", a, b)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			files = append(files, l)
+		}
+	}
+	return files, nil
 }
 
 // Restore writes checkpoint n back into the work tree. The state it replaces
@@ -522,16 +543,20 @@ func git(ctx context.Context, dir string, env, extra []string, args ...string) (
 }
 
 func gitIn(ctx context.Context, dir string, env, extra []string, stdin []byte, args ...string) (string, error) {
-	base := []string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "core.quotepath=false"}
+	// core.autocrlf/safecrlf: a checkpoint restores the bytes it saved; Git for
+	// Windows' default autocrlf=true rewrote LF files as CRLF on restore (G10).
+	base := []string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "core.quotepath=false",
+		"-c", "core.autocrlf=false", "-c", "core.safecrlf=false"}
 	base = append(base, extra...)
 	base = append(base, args...)
-	cmd := exec.CommandContext(ctx, "git", base...)
+	cmd := safegit.Command(ctx, base...)
+	cmd.Env = nil
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}
-	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = safegit.Environ(append(cmd.Env, env...))
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

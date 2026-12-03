@@ -108,7 +108,7 @@ func TestServerBindsHostAndPortWithLogin(t *testing.T) {
 	}
 
 	// A signed-in browser gets through with its JWT.
-	tok, err := signJWT(creds.SigningKey(), creds.Username, time.Now(), AccessTokenTTL)
+	tok, err := deviceJWT(s, creds, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatalf("signJWT: %v", err)
 	}

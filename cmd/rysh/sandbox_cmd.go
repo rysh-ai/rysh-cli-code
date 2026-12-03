@@ -11,12 +11,13 @@ package main
 //	rysh sandbox cp <local> <id>:<path> | <id>:<path> <local>
 //	rysh sandbox prompt <id> [--pane p] [--wait s] -- <text>
 //	rysh sandbox steer <id> [--pane p] -- <text>
-//	rysh sandbox interrupt <id> [--pane p]
+//	rysh sandbox interrupt <id> [--pane p]   (steer/interrupt: agent panes only, never a shell)
 //	rysh sandbox events <id>
 //	rysh sandbox create --ssh …            (a fresh key; the host key is pinned)
 //	rysh sandbox ssh <id> [-- <command…>]   (ssh with the pinned config only)
 //	rysh sandbox port <id> ls | public <port> on|off | url <port>
 //	rysh sandbox screenshot <id> <file.png>
+//	rysh sandbox signup --email <addr> --agent-name <name>   (C13; sandbox_signup.go)
 //
 // The server is the upstream: block of rysh.config.yaml (as ##hosted). No
 // model key is read from the environment here. Exit codes: exec returns the
@@ -33,9 +34,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
@@ -43,7 +46,7 @@ import (
 )
 
 const sandboxUsage = `usage: rysh sandbox create [--name n] [--size default] [--ssh-key <file.pub>] [--json]
-       rysh sandbox list [--json]
+       rysh sandbox list [--include-deleted] [--json]
        rysh sandbox get|stop|resume|delete <id> [--json]
        rysh sandbox exec <id> [--cwd d] [--timeout s] [--stdin] -- <argv...>
        rysh sandbox cp <local> <id>:<path> | <id>:<path> <local>
@@ -53,12 +56,17 @@ const sandboxUsage = `usage: rysh sandbox create [--name n] [--size default] [--
        rysh sandbox events <id>
        rysh sandbox create --ssh …   |   rysh sandbox ssh <id> [-- <command…>]
        rysh sandbox port <id> ls | public <port> on|off | url <port>
+       rysh sandbox ai <id> block|unblock
        rysh sandbox screenshot <id> <file.png>
        rysh sandbox fork <id> [--count n]   |   rysh sandbox create --from-snapshot <snap>
        rysh sandbox snapshot create <id> <name> | ls | rm <snap>
        rysh sandbox desktop <id> [--control]
        rysh sandbox env ls | get <name> [--version n] | put <name> <file.json> | rm <name>
+       rysh sandbox signup --email <addr> --agent-name <name> [--server <url>] [--no-wait] [--json] | --poll <signup-id>
        create also takes: --environment <name> --env K=V --secret NAME[:path] --allow host:port[,port]
+         --allow-git github (adds github.com:443 + codeload.github.com:443 to the allow-list, for a clone over HTTPS)
+         --claude-signin (sign in to Claude Code inside the sandbox yourself; rysh never takes the sign-in)
+       resume also takes: --environment <name> [--version n] --env K=V --secret NAME[:path] (a stopped sandbox keeps no secrets)
          (a --secret value is read from the environment variable NAME, never from the command line)`
 
 type sandboxArgs struct {
@@ -68,16 +76,19 @@ type sandboxArgs struct {
 	Argv                                                   []string
 	SSH                                                    bool   // create --ssh
 	PortOp                                                 string // port: ls | public | url
+	AIOp                                                   string // ai: block | unblock
 	Port                                                   int
 	Public                                                 bool
 	Count                                                  int      // fork --count (default 1)
 	SnapOp                                                 string   // snapshot: create | ls | rm
 	Snapshot                                               string   // snapshot id (rm; create --from-snapshot)
 	Control                                                bool     // desktop --control
-	Environment                                            string   // create --environment
-	EnvVars, SecretNames, Allow                            []string // create --env K=V, --secret NAME[:path], --allow host:port[,port]
+	Environment                                            string   // create/resume --environment
+	EnvVars, SecretNames, Allow                            []string // create/resume --env K=V, --secret NAME[:path]; create --allow host:port[,port] (+ --allow-git presets)
 	EnvOp                                                  string   // env: ls | get | put | rm
-	Version                                                int      // env get --version
+	Version                                                int      // env get --version, resume --version
+	IncludeDeleted                                         bool     // list --include-deleted
+	ClaudeSignin                                           bool     // create --claude-signin (C1-SUB)
 }
 
 // extractRepeatedFlag removes every "--name v" / "--name=v" and returns the
@@ -116,6 +127,28 @@ func parseAllow(s string) (hosted.SandboxEgressRule, error) {
 		r.Ports = append(r.Ports, n)
 	}
 	return r, nil
+}
+
+// allowGitPresets are the hosts --allow-git <preset> adds to the egress
+// allow-list: what a clone over HTTPS needs and nothing more (ALLOW-GIT; qa
+// DN-1 cloned a public repo with exactly these two). No port 22: ssh clones
+// are not in the preset.
+var allowGitPresets = map[string][]string{
+	"github": {"github.com:443", "codeload.github.com:443"},
+}
+
+// addAllowGit appends a preset's hosts to allow, skipping any already there.
+func addAllowGit(allow []string, preset string) ([]string, error) {
+	hosts, ok := allowGitPresets[preset]
+	if !ok {
+		return allow, fmt.Errorf("--allow-git %q: the known preset is github", preset)
+	}
+	for _, h := range hosts {
+		if !slices.Contains(allow, h) {
+			allow = append(allow, h)
+		}
+	}
+	return allow, nil
 }
 
 var sandboxSizeNames = map[string]bool{"small": true, "default": true, "large": true, "xlarge": true}
@@ -158,6 +191,8 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 	rest, a.Stdin = extractBoolFlag(rest, "--stdin")
 	rest, a.SSH = extractBoolFlag(rest, "--ssh")
 	rest, a.Control = extractBoolFlag(rest, "--control")
+	rest, a.IncludeDeleted = extractBoolFlag(rest, "--include-deleted")
+	rest, a.ClaudeSignin = extractBoolFlag(rest, "--claude-signin")
 	var count string
 	rest, count = extractStringFlag(rest, "--count")
 	rest, a.Snapshot = extractStringFlag(rest, "--from-snapshot")
@@ -181,15 +216,34 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 			return a, errors.New("--secret needs NAME or NAME:path")
 		}
 	}
-	for _, s := range a.Allow {
+	var allowGit []string
+	var err error
+	if rest, allowGit, err = extractRepeatedFlag(rest, "--allow-git"); err != nil {
+		return a, err
+	}
+	for _, p := range allowGit {
+		if a.Allow, err = addAllowGit(a.Allow, p); err != nil {
+			return a, err
+		}
+	}
+	for _, s := range a.Allow { // the --allow-git hosts too (security-lead AG-1)
 		if _, err := parseAllow(s); err != nil {
 			return a, err
 		}
 	}
-	if (a.Environment != "" || len(a.EnvVars)+len(a.SecretNames)+len(a.Allow) > 0) && a.Sub != "create" {
+	if (a.Environment != "" || len(a.EnvVars)+len(a.SecretNames) > 0) && a.Sub != "create" && a.Sub != "resume" {
 		return a, usage
 	}
-	if a.Version != 0 && a.Sub != "env" {
+	if len(a.Allow) > 0 && a.Sub != "create" { // egress is not settable on resume
+		return a, usage
+	}
+	if a.Version != 0 && a.Sub != "env" && a.Sub != "resume" {
+		return a, usage
+	}
+	if a.IncludeDeleted && a.Sub != "list" {
+		return a, usage
+	}
+	if a.ClaudeSignin && a.Sub != "create" {
 		return a, usage
 	}
 	if count != "" {
@@ -285,6 +339,11 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 			return a, usage
 		}
 		a.ID, a.Dst = rest[0], rest[1]
+	case "ai":
+		if len(rest) != 2 || hasTail || (rest[1] != "block" && rest[1] != "unblock") {
+			return a, usage
+		}
+		a.ID, a.AIOp = rest[0], rest[1]
 	case "port":
 		if len(rest) < 2 || hasTail {
 			return a, usage
@@ -364,6 +423,9 @@ func cpDirection(src, dst string) (up bool, id, remote, local string, err error)
 }
 
 func runSandboxCmd(cfg config.Config, args []string) (int, error) {
+	if len(args) >= 2 && args[1] == "signup" { // public routes: no api key yet
+		return runSandboxSignup(cfg, args[2:])
+	}
 	a, err := parseSandboxArgs(args)
 	if err != nil {
 		return 1, err
@@ -375,10 +437,70 @@ func runSandboxCmd(cfg config.Config, args []string) (int, error) {
 	if err := conn.Validate(); err != nil {
 		return 1, fmt.Errorf("sandbox: %w", err)
 	}
-	c := &hosted.Client{Conn: conn}
+	c := &hosted.Client{Conn: conn, Retry: hosted.Retry503{Notify: capacityNotice(os.Stderr)}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return sandboxDo(ctx, c, a, os.Stdin, os.Stdout, os.Stderr)
+}
+
+// capacityNotice tells the user, on stderr, that the client is waiting out a full sandbox host
+// (rysh-server's 503 + Retry-After, BG go-live S4).
+func capacityNotice(w io.Writer) func(attempt, max int, wait time.Duration) {
+	return func(attempt, max int, wait time.Duration) {
+		fmt.Fprintf(w, "no sandbox host has room right now; trying again in %v (retry %d of %d)\n", wait, attempt, max)
+	}
+}
+
+// sandboxEventsPause is the pause before an events stream is reopened.
+var sandboxEventsPause = 500 * time.Millisecond
+
+// sandboxPollEvery and sandboxWaitMax bound waitSandboxUp (vars for tests).
+var (
+	sandboxPollEvery = 5 * time.Second
+	sandboxWaitMax   = 10 * time.Minute
+)
+
+// waitSandboxUp waits on the server's state after a create or resume: until
+// the sandbox runs, fails, or sandboxWaitMax passes (a dev boot takes ~2.5
+// min). It prints a progress line now and then. A failed sandbox is an
+// error; a timeout returns the sandbox as it is, with a line saying it may
+// still come up and how to check.
+func waitSandboxUp(ctx context.Context, c *hosted.Client, sb hosted.Sandbox, stderr io.Writer) (hosted.Sandbox, error) {
+	start := time.Now()
+	lastLine := time.Time{}
+	for {
+		switch sb.State {
+		case "running":
+			return sb, nil
+		case "failed", "stopped", "deleted":
+			msg := fmt.Sprintf("sandbox %s is %s", sb.ID, sb.State)
+			if sb.Reason != "" {
+				msg += ": " + sb.Reason
+			}
+			return sb, errors.New(msg)
+		}
+		waited := time.Since(start)
+		if waited >= sandboxWaitMax {
+			fmt.Fprintf(stderr, "sandbox %s is still %s after %s; it may still come up: check with rysh sandbox get %s\n",
+				sb.ID, sb.State, sandboxWaitMax.Round(time.Second), sb.ID)
+			return sb, nil
+		}
+		if lastLine.IsZero() || time.Since(lastLine) >= 30*time.Second {
+			fmt.Fprintf(stderr, "waiting for sandbox %s to start (%s, %s so far)…\n", sb.ID, sb.State, waited.Round(time.Second))
+			lastLine = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return sb, ctx.Err()
+		case <-time.After(sandboxPollEvery):
+		}
+		next, err := c.SandboxGet(ctx, sb.ID)
+		if err != nil {
+			fmt.Fprintf(stderr, "sandbox %s: could not read its state (%v); it may still come up: check with rysh sandbox get %s\n", sb.ID, err, sb.ID)
+			return sb, nil
+		}
+		sb = next
+	}
 }
 
 func printSandbox(w io.Writer, sb hosted.Sandbox, asJSON bool) {
@@ -387,7 +509,11 @@ func printSandbox(w io.Writer, sb hosted.Sandbox, asJSON bool) {
 		fmt.Fprintln(w, string(b))
 		return
 	}
-	fmt.Fprintf(w, "%s  %-10s %-8s %s\n", sb.ID, sb.State, sb.Size, sb.Name)
+	line := fmt.Sprintf("%s  %-10s %-8s %s", sb.ID, sb.State, sb.Size, sb.Name)
+	if sb.ClaudeSignin {
+		line += "  claude sign-in: in guest"
+	}
+	fmt.Fprintln(w, line)
 }
 
 // sandboxDo runs one parsed command against c.
@@ -408,6 +534,9 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 	switch a.Sub {
 	case "create":
 		o := hosted.SandboxCreateOptions{Name: a.Name, Size: a.Size, FromSnapshot: a.Snapshot, Environment: a.Environment}
+		if a.ClaudeSignin { // the server requires the claude agent with it
+			o.ClaudeSignin, o.Agents = true, []string{"claude"}
+		}
 		if err := sandboxCreateEnv(&o, a, os.LookupEnv); err != nil {
 			return 1, err
 		}
@@ -430,8 +559,17 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			kp, o.SSHPublicKey = k, k.Public
 		}
 		sb, err := c.SandboxCreate(ctx, o)
+		if errors.Is(err, hosted.ErrStillBooting) {
+			err = nil // the server is still starting it: wait on its state below
+		}
 		if err != nil {
 			return 1, err
+		}
+		if sb, err = waitSandboxUp(ctx, c, sb, stderr); err != nil {
+			return 1, err
+		}
+		if sb.State != "running" {
+			return 1, nil // waitSandboxUp said why on stderr
 		}
 		if a.SSH {
 			if sb.SSH == nil {
@@ -443,8 +581,11 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			}
 		}
 		printSandbox(stdout, sb, a.JSON)
+		if a.ClaudeSignin && !a.JSON {
+			fmt.Fprint(stderr, claudeSigninSteps(sb.ID, a.SSH || a.SSHKey != ""))
+		}
 	case "list":
-		l, err := c.SandboxList(ctx)
+		l, err := c.SandboxListDeleted(ctx, a.IncludeDeleted)
 		if err != nil {
 			return 1, err
 		}
@@ -453,11 +594,27 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 		}
 	case "get", "stop", "resume", "delete":
 		f := map[string]func(context.Context, string) (hosted.Sandbox, error){
-			"get": c.SandboxGet, "stop": c.SandboxStop, "resume": c.SandboxResume, "delete": c.SandboxDelete,
+			"get": c.SandboxGet, "stop": c.SandboxStop, "delete": c.SandboxDelete,
+			"resume": func(ctx context.Context, id string) (hosted.Sandbox, error) {
+				o := hosted.SandboxResumeOptions{Environment: a.Environment, EnvironmentVersion: a.Version}
+				var err error
+				if o.Env, o.Secrets, err = sandboxEnvSecrets(a, os.LookupEnv); err != nil {
+					return hosted.Sandbox{}, err
+				}
+				return c.SandboxResumeWith(ctx, id, o)
+			},
 		}[a.Sub]
 		sb, err := f(ctx, a.ID)
 		if err != nil {
 			return 1, err
+		}
+		if a.Sub == "resume" {
+			if sb, err = waitSandboxUp(ctx, c, sb, stderr); err != nil {
+				return 1, err
+			}
+			if sb.State != "running" {
+				return 1, nil
+			}
 		}
 		printSandbox(stdout, sb, a.JSON)
 	case "exec":
@@ -507,18 +664,28 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			fmt.Fprintf(stderr, "rysh sandbox prompt: %s %s\n", res.Status, res.Detail)
 			return 1, nil
 		}
-	case "steer":
-		p, err := pane()
+	case "steer", "interrupt":
+		ps, err := c.SandboxPanes(ctx, a.ID)
 		if err != nil {
 			return 1, err
 		}
-		return boolCode(c.SandboxSteer(ctx, a.ID, p, a.Text))
-	case "interrupt":
-		p, err := pane()
+		p, err := agentPane(ps, a.Pane)
 		if err != nil {
 			return 1, err
 		}
-		return boolCode(c.SandboxInterrupt(ctx, a.ID, p))
+		if a.Sub == "steer" {
+			err = c.SandboxSteer(ctx, a.ID, p.ID, a.Text)
+		} else {
+			err = c.SandboxInterrupt(ctx, a.ID, p.ID)
+		}
+		if err != nil {
+			return 1, err
+		}
+		prog := progBase(p.Program)
+		if prog == "" {
+			prog = "unknown program"
+		}
+		fmt.Fprintf(stdout, "%s: sent to %s (pane %s)\n", a.Sub, prog, p.ID)
 	case "ssh":
 		_, p, err := sandboxStore().Load(a.ID)
 		if err != nil {
@@ -555,6 +722,16 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			fmt.Fprintln(stdout, u.URL)
 			fmt.Fprintf(stderr, "rysh sandbox port: the url works until %s\n", u.ExpiresAt.Local().Format("15:04"))
 		}
+	case "ai":
+		blocked, err := c.SandboxSetAIAccess(ctx, a.ID, a.AIOp == "block")
+		if err != nil {
+			return 1, err
+		}
+		state := "allowed"
+		if blocked {
+			state = "blocked"
+		}
+		fmt.Fprintf(stdout, "%s\tai access %s\n", a.ID, state)
 	case "desktop":
 		mode := "watch"
 		if a.Control {
@@ -630,15 +807,73 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 		}
 		return boolCode(os.WriteFile(a.Dst, png, 0o600))
 	case "events":
-		err := c.SandboxEvents(ctx, a.ID, func(e hosted.Event) error {
-			fmt.Fprintf(stdout, "%s %s\n", e.Name, e.Data)
-			return nil
-		})
-		if err != nil && ctx.Err() == nil {
-			return 1, err
+		// The server ends a stream every 5 min with "reconnect" (or just
+		// closes it): open a new one, as hosted/runci.go does, until ctx ends
+		// or an "end" event says the sandbox has no more to tell.
+		for ctx.Err() == nil {
+			sawEnd := false
+			err := c.SandboxEvents(ctx, a.ID, func(e hosted.Event) error {
+				switch e.Name {
+				case "reconnect":
+					return nil
+				case "end":
+					sawEnd = true
+				}
+				fmt.Fprintf(stdout, "%s %s\n", e.Name, e.Data)
+				return nil
+			})
+			if ctx.Err() != nil {
+				break
+			}
+			if err != nil {
+				return 1, err
+			}
+			if sawEnd {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(sandboxEventsPause):
+			}
 		}
 	}
 	return 0, nil
+}
+
+// AGT (out/agt-design.md): steer and interrupt act on an agent CLI, never on a
+// shell, where steer's text would run as a command. The pane's program
+// (hosted Pane.Program) decides; a server too old to send one is let through
+// and the receipt says the program is unknown. Without --pane, the first pane
+// that is not a shell is taken.
+var sandboxShells = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "ksh": true,
+	"tcsh": true, "csh": true, "nu": true, "pwsh": true, "login": true,
+}
+
+func progBase(program string) string {
+	if strings.TrimSpace(program) == "" {
+		return ""
+	}
+	return strings.TrimPrefix(filepath.Base(strings.TrimSpace(program)), "-")
+}
+
+func agentPane(ps []hosted.Pane, want string) (hosted.Pane, error) {
+	for _, p := range ps {
+		if want != "" && p.ID != want {
+			continue
+		}
+		if prog := progBase(p.Program); sandboxShells[prog] {
+			if want == "" {
+				continue
+			}
+			return hosted.Pane{}, fmt.Errorf("pane %s runs %s, not an agent; nothing was sent (use rysh sandbox exec for shell commands)", p.ID, prog)
+		}
+		return p, nil
+	}
+	if want != "" {
+		return hosted.Pane{}, fmt.Errorf("the sandbox has no pane %s", want)
+	}
+	return hosted.Pane{}, errors.New("the sandbox has no agent pane yet")
 }
 
 // sandboxStore keeps each sandbox's ssh key and pinned host key
@@ -679,20 +914,9 @@ func boolCode(err error) (int, error) {
 // value comes from the environment variable of the same name (never argv, so
 // it stays out of shell history and process lists); unset is an error.
 func sandboxCreateEnv(o *hosted.SandboxCreateOptions, a sandboxArgs, lookup func(string) (string, bool)) error {
-	for _, kv := range a.EnvVars {
-		k, v, _ := strings.Cut(kv, "=")
-		if o.Env == nil {
-			o.Env = map[string]string{}
-		}
-		o.Env[k] = v
-	}
-	for _, s := range a.SecretNames {
-		name, path, _ := strings.Cut(s, ":")
-		v, ok := lookup(name)
-		if !ok {
-			return fmt.Errorf("--secret %s: the environment variable %s is not set (rysh reads the value from it)", name, name)
-		}
-		o.Secrets = append(o.Secrets, hosted.SandboxSecret{Name: name, Value: v, Path: path})
+	var err error
+	if o.Env, o.Secrets, err = sandboxEnvSecrets(a, lookup); err != nil {
+		return err
 	}
 	if len(a.Allow) > 0 {
 		o.Egress = &hosted.SandboxEgress{Mode: "allowlist"}
@@ -702,4 +926,40 @@ func sandboxCreateEnv(o *hosted.SandboxCreateOptions, a sandboxArgs, lookup func
 		}
 	}
 	return nil
+}
+
+// sandboxEnvSecrets reads --env and --secret (create and resume). A secret's
+// value comes from the environment variable of its name, never from argv.
+func sandboxEnvSecrets(a sandboxArgs, lookup func(string) (string, bool)) (map[string]string, []hosted.SandboxSecret, error) {
+	var env map[string]string
+	var secrets []hosted.SandboxSecret
+	for _, kv := range a.EnvVars {
+		k, v, _ := strings.Cut(kv, "=")
+		if env == nil {
+			env = map[string]string{}
+		}
+		env[k] = v
+	}
+	for _, s := range a.SecretNames {
+		name, path, _ := strings.Cut(s, ":")
+		v, ok := lookup(name)
+		if !ok {
+			return nil, nil, fmt.Errorf("--secret %s: the environment variable %s is not set (rysh reads the value from it)", name, name)
+		}
+		secrets = append(secrets, hosted.SandboxSecret{Name: name, Value: v, Path: path})
+	}
+	return env, secrets, nil
+}
+
+// claudeSigninSteps is what create prints (stderr) for a --claude-signin
+// sandbox (C1-SUB). The customer signs in with claude's own /login inside the
+// sandbox; rysh never takes the credential, so there is nothing to pass here.
+func claudeSigninSteps(id string, ssh bool) string {
+	route := "  1. rysh sandbox ssh " + id + "   (ssh is end to end: the sign-in goes straight to the sandbox)\n"
+	if !ssh {
+		route = "  1. open the sandbox's terminal in the web app (this sandbox has no ssh key; create with --ssh to sign in over ssh)\n"
+	}
+	return "claude sign-in: in guest. Sign in to Claude Code inside the sandbox yourself:\n" + route +
+		"  2. run claude, then /login, and finish Anthropic's sign-in there\n" +
+		"rysh never reads, copies or stores the sign-in. Sign in before you share anything from the sandbox.\n"
 }

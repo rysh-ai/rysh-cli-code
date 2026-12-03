@@ -41,6 +41,7 @@ func TestContainerCodexHome(t *testing.T) {
 }
 
 func TestMacOSCodexHome(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := filepath.Join(l.root, "opt", "bin", "codex")
 	writeFile(t, agent, "\x7fELF")

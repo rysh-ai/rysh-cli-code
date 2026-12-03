@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
@@ -56,6 +57,11 @@ type budgetChecker struct {
 	// nil ⇒ no ledger configured ⇒ everything is allowed.
 	request func(subject string, m interface{}, timeout time.Duration) (interface{}, error)
 
+	// failClosed (SC-E6, `[proxy] budget_fail_closed`) refuses when the ledger
+	// cannot answer, instead of allowing. Atomic: set from the workspace while
+	// the proxy may already be serving.
+	failClosed atomic.Bool
+
 	mu    sync.Mutex
 	cache map[string]budgetEntry
 	// now is injectable so tests can advance the clock without sleeping.
@@ -85,8 +91,11 @@ func newBudgetChecker(pub *msg.NATSPublisher) *budgetChecker {
 // the stricter of the two binds. It is part of the cache key, because two panes
 // under different tenants must not share a verdict.
 func (b *budgetChecker) check(paneID, tenant string) (allowed bool, reply msg.MsgUsageCheckReply) {
-	if b == nil || b.request == nil || paneID == "" {
+	if b == nil || paneID == "" {
 		return true, msg.MsgUsageCheckReply{PaneID: paneID, Ok: true}
+	}
+	if b.request == nil {
+		return b.unchecked(paneID)
 	}
 
 	key := paneID
@@ -100,20 +109,32 @@ func (b *budgetChecker) check(paneID, tenant string) (allowed bool, reply msg.Ms
 	raw, err := b.request(msg.UsageCheckSubject(),
 		&msg.MsgUsageCheck{PaneID: paneID, Tenant: tenant}, budgetCheckTimeout)
 	if err != nil {
-		slog.Error("proxy: budget check failed — allowing request (fail-open, cost control only)",
-			"pane", paneID, "err", err)
-		return true, msg.MsgUsageCheckReply{PaneID: paneID, Ok: true}
+		slog.Error("proxy: budget check failed", "pane", paneID, "fail_closed", b.failClosed.Load(), "err", err)
+		return b.unchecked(paneID)
 	}
 
 	r, ok := raw.(*msg.MsgUsageCheckReply)
 	if !ok || r == nil {
-		slog.Error("proxy: budget check returned an unexpected reply — allowing request",
-			"pane", paneID, "type", fmt.Sprintf("%T", raw))
-		return true, msg.MsgUsageCheckReply{PaneID: paneID, Ok: true}
+		slog.Error("proxy: budget check returned an unexpected reply",
+			"pane", paneID, "fail_closed", b.failClosed.Load(), "type", fmt.Sprintf("%T", raw))
+		return b.unchecked(paneID)
 	}
 
 	b.store(key, *r)
 	return r.Ok, *r
+}
+
+// budgetScopeUnchecked marks a refusal because the ledger could not answer
+// (fail-closed); the figures are then unknown, never invented.
+const budgetScopeUnchecked = "unchecked"
+
+// unchecked is the verdict when the ledger cannot answer: allowed by default
+// (fail-open, documented above), refused with budget_fail_closed.
+func (b *budgetChecker) unchecked(paneID string) (bool, msg.MsgUsageCheckReply) {
+	if b.failClosed.Load() {
+		return false, msg.MsgUsageCheckReply{PaneID: paneID, Ok: false, Scope: budgetScopeUnchecked}
+	}
+	return true, msg.MsgUsageCheckReply{PaneID: paneID, Ok: true}
 }
 
 func (b *budgetChecker) cached(paneID string) (msg.MsgUsageCheckReply, bool) {
@@ -220,6 +241,17 @@ func budgetMessage(r msg.MsgUsageCheckReply) string {
 	// Name the ceiling that actually bound. Telling an operator their PANE is
 	// over budget when the TENANT's cap is what refused them points at the wrong
 	// command and the wrong number.
+	if r.Scope == budgetScopeUnchecked {
+		return "rysh budget could not be checked for this pane (the usage ledger did not " +
+			"answer), and [proxy] budget_fail_closed is on, so the request was refused. " +
+			"Retry shortly; inspect spend with `##cost`."
+	}
+	if r.Scope == msg.UsageScopePaneUSD {
+		return "rysh budget exceeded for this pane: an estimated " + usage.FormatUSD(r.SpentMicroUSD) +
+			" of " + usage.FormatUSD(r.CeilingMicroUSD) + " used today (rysh's price-table estimate, " +
+			"not the provider's invoice). Raise or clear it with `##cost budget $<amount>` " +
+			"(`##cost budget $0` clears), or inspect spend with `##cost`."
+	}
 	if r.Scope == msg.UsageScopeTenant {
 		return "rysh budget exceeded for tenant " + r.Tenant + ": " +
 			formatTokens(r.SpentTokens) + " of " + formatTokens(r.CeilingTokens) +

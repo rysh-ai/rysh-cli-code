@@ -65,13 +65,20 @@ const (
 
 // fsRequest is the inbound JSON request on the .fs subject.
 type fsRequest struct {
-	Op           string `json:"op"` // "list" | "read" | "stat"
+	Op           string `json:"op"` // "list" | "read" | "stat" | "artifact" | "artifact_list"
 	RequestID    string `json:"request_id"`
 	ShareID      string `json:"share_id"`
 	TargetPaneID string `json:"target_pane_id"`
 	Path         string `json:"path"`
 	Offset       int64  `json:"offset"`
 	Length       int64  `json:"length"`
+	// Name is the artifact file name for op="artifact" (E7-ART, I-6).
+	Name string `json:"name,omitempty"`
+	// Guest and LinkID mark a guest artifact-link read (CW-N1 A.2): it is
+	// answered only for a name this share published, with this link id. The
+	// flag only narrows: a member read without it is unchanged.
+	Guest  bool   `json:"guest,omitempty"`
+	LinkID string `json:"link_id,omitempty"`
 }
 
 // fsEntry is one directory entry in a "list" reply.
@@ -151,6 +158,7 @@ func (u *UpstreamShareActor) subscribeFileBrowse() {
 		return
 	}
 	u.fsSub = sub
+	u.subscribeArtifactComments()
 	slog.Info("upstream-share: file-browse responder subscribed",
 		"shareID", u.shareID, "subject", subject,
 		"allowFileBrowse", u.restrictions.AllowFileBrowse, "allowAbsolute", u.restrictions.AllowAbsolute)
@@ -159,6 +167,7 @@ func (u *UpstreamShareActor) subscribeFileBrowse() {
 // unsubscribeFileBrowse tears down the .fs responder (on disconnect/close).
 // Safe to call when not subscribed.
 func (u *UpstreamShareActor) unsubscribeFileBrowse() {
+	u.unsubscribeArtifactComments()
 	if u.fsSub != nil {
 		_ = u.fsSub.Unsubscribe()
 		u.fsSub = nil
@@ -183,15 +192,48 @@ func (u *UpstreamShareActor) handleFileBrowseRequest(nMsg *nats.Msg) {
 		respondFSError(nMsg, "", "io_error", "invalid request json")
 		return
 	}
+	if u.entityType == selfShareEntityType {
+		// R-6: files are not shared by relay. The sender is the server's stamp.
+		u.relayDeny("", nMsg.Header.Get(shareCommandSenderHeader), "fs", "files", false, "")
+		respondFSError(nMsg, req.RequestID, "scope_denied", "files are not shared by relay")
+		return
+	}
 
 	if !u.restrictions.AllowFileBrowse {
 		respondFSError(nMsg, req.RequestID, "disabled", "file browsing is not enabled for this share")
 		return
 	}
 
+	// CW-N1 B.1 (security-lead 1174 CW-1): comments come on the server-only
+	// .comment subject; members may publish on .fs, so one here could carry a
+	// forged author.
+	if req.Op == "artifact_comment" {
+		respondFSError(nMsg, req.RequestID, "bad_request", "comments are not taken on this subject")
+		return
+	}
+	// CW-N1 A.2: a guest read names nothing but the link; the pane comes from
+	// the publish list, never the request.
+	if req.Guest {
+		p, ok := artifactPublishes.guestRead(u.shareID, req.Name, req.LinkID)
+		if !ok || req.Op != "artifact" {
+			respondFSError(nMsg, req.RequestID, "not_published", "that artifact is not published by this link")
+			return
+		}
+		req.TargetPaneID = p.PaneID
+	}
+
 	root, errCode, errMsg := u.resolveBrowseRoot(req.TargetPaneID)
 	if errCode != "" {
 		respondFSError(nMsg, req.RequestID, errCode, errMsg)
+		return
+	}
+
+	// E7-ART (I-6): artifacts are read through the one artifact reader, behind
+	// the same AllowFileBrowse gate and browse root; never AllowAbsolute, and
+	// never req.Path — the name is the only input.
+	switch req.Op {
+	case "artifact", "artifact_list":
+		u.fsArtifact(nMsg, req, root)
 		return
 	}
 
@@ -355,6 +397,12 @@ func fsListCore(root, abs, relPath, requestID string) (fsListReply, string, stri
 		}
 		// Entries the fs: rules deny are left out (design 068).
 		if policy.ActiveFS().Check(filepath.Join(abs, de.Name()), policy.FSRead) != nil {
+			continue
+		}
+		// So are the files FS-1 refuses, and symlinks that lead to them.
+		if p := filepath.Join(abs, de.Name()); browseSecretDenied(p) {
+			continue
+		} else if real, err := filepath.EvalSymlinks(p); err == nil && browseSecretDenied(real) {
 			continue
 		}
 		e := fsEntry{
@@ -541,8 +589,12 @@ func resolveSandboxedPath(root, reqPath string, allowAbsolute bool) (abs, rel, e
 
 	reqPath = strings.TrimSpace(reqPath)
 
+	// A rooted path (/x; on Windows also \x or C:x) is absolute here on every
+	// OS; filepath.IsAbs alone misses "/x" on Windows and joined it onto the
+	// root (G10). On unix this is filepath.IsAbs.
+	rooted := strings.HasPrefix(filepath.ToSlash(reqPath), "/") || filepath.VolumeName(reqPath) != ""
 	var target string
-	if filepath.IsAbs(reqPath) {
+	if filepath.IsAbs(reqPath) || rooted {
 		if !allowAbsolute {
 			return "", "", "denied", "absolute paths are not permitted for this share"
 		}
@@ -583,6 +635,11 @@ func resolveSandboxedPath(root, reqPath string, allowAbsolute bool) (abs, rel, e
 	for _, p := range []string{target, realTarget} {
 		if err := policy.CheckFS(p, policy.FSRead); err != nil {
 			return "", "", "denied", err.Error()
+		}
+		// FS-1: the web login, devices registry, control secret and sandbox
+		// hidden paths, by name and through symlinks.
+		if browseSecretDenied(p) {
+			return "", "", "denied", browseSecretMsg
 		}
 	}
 
@@ -916,6 +973,52 @@ func statErrorCode(err error) string {
 	default:
 		return "io_error"
 	}
+}
+
+// fsArtifactReply / fsArtifactListReply are the share relay's artifact replies:
+// {name,size,html} and {artifacts:[{name,size,mtime}]}, with ok + request_id
+// like every other .fs reply.
+type fsArtifactReply struct {
+	OK        bool   `json:"ok"`
+	RequestID string `json:"request_id"`
+	artifactDoc
+}
+
+type fsArtifactListReply struct {
+	OK        bool            `json:"ok"`
+	RequestID string          `json:"request_id"`
+	Artifacts []artifactEntry `json:"artifacts"`
+}
+
+// fsArtifact answers op="artifact" and op="artifact_list". A reply larger
+// than the connection's max payload is a too_large error, never truncated.
+func (u *UpstreamShareActor) fsArtifact(nMsg *nats.Msg, req fsRequest, root string) {
+	var v any
+	if req.Op == "artifact_list" {
+		list, code, m := listArtifacts(root)
+		if code != "" {
+			respondFSError(nMsg, req.RequestID, code, m)
+			return
+		}
+		v = fsArtifactListReply{OK: true, RequestID: req.RequestID, Artifacts: list}
+	} else {
+		doc, code, m := readArtifact(root, req.Name)
+		if code != "" {
+			respondFSError(nMsg, req.RequestID, code, m)
+			return
+		}
+		v = fsArtifactReply{OK: true, RequestID: req.RequestID, artifactDoc: doc}
+	}
+	data, err := marshalArtifactJSON(v)
+	if err != nil {
+		respondFSError(nMsg, req.RequestID, "io_error", "could not encode the reply")
+		return
+	}
+	if nc := u.remoteNC; nc != nil && int64(len(data)) > nc.MaxPayload() {
+		respondFSError(nMsg, req.RequestID, "too_large", "the reply is larger than the relay allows")
+		return
+	}
+	_ = nMsg.Respond(data)
 }
 
 // respondFS marshals v and sends it as the reply.

@@ -174,6 +174,9 @@ func (w *WorkspaceActor) collectSnapshot(layoutOnly, noHistories bool, historyPa
 	if tab := w.currentTab(); tab != nil {
 		snap.ActiveTabID = tab.id
 	}
+	// QA-38: a lost syncActivePane must not pin the focus on the old pane.
+	w.reconcileActivePaneFromSnapshots(snap.Tabs)
+	snap.ActivePaneID = w.activePaneID
 
 	// Append mirror tabs (read-only views of remote shared tabs) after the real
 	// tabs. They are rendered from the latest received layout document; the TUI
@@ -239,6 +242,9 @@ func (w *WorkspaceActor) collectSnapshot(layoutOnly, noHistories bool, historyPa
 	// Status-bar spend (design 003 §3.5): TTL-cached, so this adds a ledger
 	// round-trip at most once per spendTTL regardless of snapshot frequency.
 	snap.SpendMicroUSD, snap.SpendWarn = w.snapshotSpend()
+	w.snapshotTrust(&snap)
+	w.snapshotRelay(&snap)
+	w.snapshotModels(&snap)
 
 	return snap
 }
@@ -454,24 +460,28 @@ func (w *WorkspaceActor) restoreFromKV(ctx actor.Context) bool {
 		return false
 	}
 	key := w.kvKey()
-	entry, err := w.wKV.Get(key)
-	if err != nil {
+	// Patient: this is the whole layout, and a read that is taken for "no
+	// layout" bootstraps a fresh one that then overwrites the stored one
+	// (session-persist RC-1, the same mistake the panes made).
+	entry, err := restoreReadN(w.wKV, key, workspaceReadAttempts)
+	if err != nil && kvAbsent(err) && w.workspaceIdx == 0 && key != "state" {
 		// Legacy single-workspace sessions stored their state under the fixed
 		// "state" key. Migrate the primary workspace's state forward.
-		if w.workspaceIdx == 0 && key != "state" {
-			entry, err = w.wKV.Get("state")
+		entry, err = restoreReadN(w.wKV, "state", workspaceReadAttempts)
+	}
+	if err != nil {
+		if !kvAbsent(err) {
+			slog.Error("workspace layout could not be read from KV", "key", key, "err", err)
 		}
-		if err != nil {
-			return false
-		}
+		return w.restoreLayoutFromManifest(ctx, err.Error())
 	}
 
 	var state workspaceKV
 	if err := json.Unmarshal(entry.Value(), &state); err != nil {
-		return false
+		return w.restoreLayoutFromManifest(ctx, "stored layout undecodable: "+err.Error())
 	}
 	if len(state.Tabs) == 0 {
-		return false
+		return w.restoreLayoutFromManifest(ctx, "stored layout has no tabs")
 	}
 
 	// Check if this is old format (has PaneGroups instead of Lanes).
@@ -492,7 +502,12 @@ func (w *WorkspaceActor) restoreFromKV(ctx actor.Context) bool {
 		}
 		return false
 	}
+	return w.restoreFromState(ctx, state)
+}
 
+// restoreFromState spawns the tabs of a workspace layout — the one read from
+// KV, or one rebuilt from the session manifest.
+func (w *WorkspaceActor) restoreFromState(ctx actor.Context, state workspaceKV) bool {
 	for _, tkv := range state.Tabs {
 		tkvCopy := tkv // capture for closure
 

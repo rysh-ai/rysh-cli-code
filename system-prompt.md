@@ -178,6 +178,7 @@ Interaction model:
 - Stack mode (`Ctrl+S`):
   - `j`/`Down`/`Right`/`l` rotates to the next stacked pane (front moves to back).
   - `k`/`Up`/`Left`/`h` rotates to the previous stacked pane (back moves to front).
+  - `s` jumps to the pane that was active in this stack before the current one; `s` again jumps back.
   - `Esc`, `.`, or `Ctrl+S` exits stack mode.
 - Raw mode (interactive terminal): Automatically activated when a pane detects alternate screen buffer usage (vim, htop, less, nano). All keystrokes are forwarded as raw bytes to the PTY. `Ctrl+O` is the escape hatch (enters prefix mode). `##raw` system command toggles raw mode manually.
 - Navigate mode (`Ctrl+Space`): `Esc`, `.`, or `Ctrl+Space` exits navigate mode.

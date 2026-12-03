@@ -46,7 +46,25 @@ const (
 	FrameAck    = "ack"
 	FramePing   = "ping"
 	FramePong   = "pong"
+	// FrameQuery asks the server to read something about one pane (Query
+	// names what, Params tunes it); FrameResult answers it under the same id
+	// with Result, or Error. Sent only for a kind the server's hello listed in
+	// Caps, so an older server never sees one (it would answer an error
+	// frame). Additive: ProtoVersion is unchanged.
+	FrameQuery  = "query"
+	FrameResult = "result"
 )
+
+// Capabilities a server may list in its hello.
+const (
+	// CapTimeline: the server answers FrameQuery "timeline" with the pane's
+	// timeline (row TL), as its daemon's ##pane timeline --json does.
+	CapTimeline = "timeline"
+)
+
+// ErrUnsupported is returned by Client.Query for a kind the server did not
+// offer; nothing was sent.
+var ErrUnsupported = errors.New("the remote rysh does not offer this query; upgrade it")
 
 // Command types a client may send. They are the control-mode command types the
 // mirror-tab path already produces (MsgUpstreamSendCommand), so a remote tab is
@@ -97,9 +115,15 @@ type Frame struct {
 	ID uint64 `json:"id,omitempty"`
 
 	// hello
-	Proto   int    `json:"proto,omitempty"`
-	Version string `json:"version,omitempty"`
-	Session string `json:"session,omitempty"`
+	Proto   int      `json:"proto,omitempty"`
+	Version string   `json:"version,omitempty"`
+	Session string   `json:"session,omitempty"`
+	Caps    []string `json:"caps,omitempty"` // hello from the server: queries it answers
+
+	// query (Pane is the target) and result
+	Query  string          `json:"query,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
 
 	// error
 	Code  string `json:"code,omitempty"`
@@ -130,6 +154,7 @@ type Hello struct {
 	Proto   int
 	Version string
 	Session string
+	Caps    []string
 }
 
 // Command is one input for a remote pane.

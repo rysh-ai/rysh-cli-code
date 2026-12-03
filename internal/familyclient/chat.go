@@ -67,7 +67,7 @@ func (c *Client) OpenChat(ctx context.Context, fam Family, opts FollowOptions) (
 		return nil, err
 	case <-ctx.Done():
 		cancel()
-		return nil, fmt.Errorf("connecting to the family socket: %w", ctx.Err())
+		return nil, fmt.Errorf("connecting to the mates socket: %w", ctx.Err())
 	}
 	// Wait briefly for hello: the server sends it once the subscription is live.
 	grace := time.NewTimer(2 * time.Second)
@@ -86,7 +86,7 @@ func (c *Client) OpenChat(ctx context.Context, fam Family, opts FollowOptions) (
 			return nil, err
 		case <-ctx.Done():
 			cancel()
-			return nil, fmt.Errorf("connecting to the family socket: %w", ctx.Err())
+			return nil, fmt.Errorf("connecting to the mates socket: %w", ctx.Err())
 		}
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 093 H1: `##pane profile` and the pane's forwarding of its profile to
@@ -90,7 +91,7 @@ func TestPaneProfileSet_CopiesPromptAndWritesMeta(t *testing.T) {
 	if err != nil || string(b) != "You are Grandma Ada." {
 		t.Fatalf("stored prompt = %q, %v", b, err)
 	}
-	if fi, _ := os.Stat(stored); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(stored); wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("stored prompt mode = %v, want 0600", fi.Mode().Perm())
 	}
 	if !strings.Contains(out, "agent profile set") || !strings.Contains(out, "family_ask, family_reply, family_status") {
@@ -341,7 +342,11 @@ func TestPaneProfileSurvivesRestart(t *testing.T) {
 	probe1PID := sys.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return probe1 }))
 	before := &PaneActor{id: "pane-1", nc: nc, kvStore: kv, cfg: paneCfg}
 	host1 := sys.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return &paneHost{p: before, probe: probe1PID} }))
+	// As ##pane profile does (sendPaneMetaAsDaemon): reserved keys are granted
+	// in-process before the send, or the pane refuses them (ledger 335 PM-1).
+	grantReservedPaneMeta("pane-1", domain.PaneMetaAgentPromptFile, prompt)
 	sys.Root.Send(host1, &msg.MsgPaneSetMeta{Key: domain.PaneMetaAgentPromptFile, Value: prompt})
+	grantReservedPaneMeta("pane-1", domain.PaneMetaAgentTools, "family_reply,family_status")
 	sys.Root.Send(host1, &msg.MsgPaneSetMeta{Key: domain.PaneMetaAgentTools, Value: "family_reply,family_status"})
 	sys.Root.Send(host1, &msg.MsgPaneSetMeta{Key: "unrelated", Value: "x"}) // not a profile key: no send
 	got := probe1.wait(t, 2)
@@ -366,7 +371,9 @@ func TestPaneProfileSurvivesRestart(t *testing.T) {
 	}
 
 	// clear → the empty profile (session defaults) is sent.
+	grantReservedPaneMeta("pane-1", domain.PaneMetaAgentTools, "")
 	sys.Root.Send(host2, &msg.MsgPaneSetMeta{Key: domain.PaneMetaAgentTools})
+	grantReservedPaneMeta("pane-1", domain.PaneMetaAgentPromptFile, "")
 	sys.Root.Send(host2, &msg.MsgPaneSetMeta{Key: domain.PaneMetaAgentPromptFile})
 	got = probe2.wait(t, 3)
 	if last := got[2]; len(last.AllowTools) != 0 || last.SystemPrompt != "" {

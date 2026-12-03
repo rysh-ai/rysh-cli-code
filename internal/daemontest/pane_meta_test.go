@@ -110,3 +110,40 @@ func TestPaneListReportsRunningProgram(t *testing.T) {
 	// rather than a cheerful zero.
 	s.MustFail(t, "##cmd ws --running shell true")
 }
+
+// PM-3d: the session ids are reserved at the sink, but ##pane meta is the
+// owner's command path: it may still set and delete a VALID session id
+// (granted), refuses an invalid one, and refuses the usage-limit keys, which
+// only ##limit resume sets.
+func TestPM3dPaneMetaOwnerPath(t *testing.T) {
+	s := daemontest.Fresh(t)
+	const sid = "22222222-3333-4444-5555-666666666666"
+	s.MustSucceed(t, "##pane meta set claude.session_id "+sid)
+	waitList := func(want bool) string {
+		var list string
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			list = s.MustSucceed(t, "##pane meta list")
+			if strings.Contains(list, sid) == want {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return list
+	}
+	if list := waitList(true); !strings.Contains(list, sid) {
+		t.Fatalf("##pane meta set of a valid session id did not land:\n%s", list)
+	}
+	if out := s.MustFail(t, "##pane meta set claude.session_id not-a-session; touch x"); !strings.Contains(out, "valid") {
+		t.Errorf("an invalid session id was accepted:\n%s", out)
+	}
+	for _, k := range []string{"usage_limit.resume", "usage_limit.resume_text"} {
+		if out := s.MustFail(t, "##pane meta set "+k+" on"); !strings.Contains(out, "reserved") {
+			t.Errorf("##pane meta set %s:\n%s", k, out)
+		}
+	}
+	s.MustSucceed(t, "##pane meta delete claude.session_id")
+	if list := waitList(false); strings.Contains(list, sid) {
+		t.Errorf("##pane meta delete of the session id did not land:\n%s", list)
+	}
+}

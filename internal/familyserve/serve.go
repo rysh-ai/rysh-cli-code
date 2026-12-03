@@ -20,9 +20,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 
+	"github.com/rysh-ai/rysh-cli-shared/knowledge"
+
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/fleet"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 )
 
 // Config is everything serve needs. NC must be connected to the session's
@@ -274,6 +277,15 @@ func (t *turn) cancelRequested() bool {
 
 // finish emits the turn's one done and forgets it.
 func (s *server) finish(t *turn, status, text, errMsg string) {
+	s.finishParts(t, status, text, errMsg, nil)
+}
+
+// finishParts is finish with the photos under the reply; they ride only a
+// done with status "done".
+func (s *server) finishParts(t *turn, status, text, errMsg string, parts []knowledge.Part) {
+	if status != StatusDone || len(parts) == 0 {
+		parts = nil
+	}
 	t.doneOnce.Do(func() {
 		s.mu.Lock()
 		if s.turns[t.id] == t {
@@ -281,7 +293,7 @@ func (s *server) finish(t *turn, status, text, errMsg string) {
 		}
 		s.mu.Unlock()
 		s.out.emitFit(text, func(txt string, cut bool) any {
-			return doneEvent{Ev: EvDone, ID: t.id, Pane: t.pane, Status: status, Text: txt, Error: errMsg, Truncated: cut}
+			return doneEvent{Ev: EvDone, ID: t.id, Pane: t.pane, Status: status, Text: txt, Error: errMsg, Truncated: cut, Parts: parts}
 		})
 	})
 }
@@ -367,6 +379,7 @@ const (
 	evStatus paneEventKind = iota
 	evOutput
 	evApproval
+	evPart // a show_image photo (tools.KnowledgePartSubject); it names no run
 )
 
 type paneEvent struct {
@@ -376,6 +389,7 @@ type paneEvent struct {
 	reqID   string // evStatus: the prompt's RequestID, on a run's planning status
 	typ     string // evOutput
 	content string // evOutput text, evApproval description
+	part    knowledge.Part
 }
 
 type paneWorker struct {
@@ -437,11 +451,14 @@ func (w *paneWorker) subscribe() error {
 			}
 		},
 	}
-	// One channel for all three subjects: the connection's read loop fills it
+	// show_image's photos (raw JSON, not an envelope), on the same channel so
+	// a photo never overtakes its run's done status.
+	partSubject := tools.KnowledgePartSubject(w.pane)
+	// One channel for all four subjects: the connection's read loop fills it
 	// in wire order. Separate async subscriptions each deliver on their own
 	// goroutine, so a turn's done status could overtake its text (QA-32).
 	ch := make(chan *nats.Msg, cap(w.events))
-	for subject := range handlers {
+	for _, subject := range append(keys(handlers), partSubject) {
 		sub, err := w.s.cfg.NC.ChanSubscribe(subject, ch)
 		if err != nil {
 			return err
@@ -456,6 +473,13 @@ func (w *paneWorker) subscribe() error {
 			case <-stop:
 				return
 			case m := <-ch:
+				if m.Subject == partSubject {
+					var p knowledge.Part
+					if len(m.Data) <= 4096 && json.Unmarshal(m.Data, &p) == nil {
+						w.push(paneEvent{kind: evPart, part: p})
+					}
+					continue
+				}
 				if fn := handlers[m.Subject]; fn != nil {
 					if d, ok := decode(m.Data); ok {
 						fn(d)
@@ -465,6 +489,14 @@ func (w *paneWorker) subscribe() error {
 		}
 	}()
 	return nil
+}
+
+func keys(m map[string]func(interface{})) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 func (w *paneWorker) unsubscribe() {
@@ -615,6 +647,9 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 		approval   string
 		cancelSent bool
 		grace      <-chan time.Time
+		// parts: the photos of this turn's run, each re-checked; deduped by
+		// URL and capped at knowledge.MaxPartsPerReply.
+		parts knowledge.Collector
 	)
 	cancelCh := t.cancelCh
 	timeout := time.NewTimer(s.cfg.TurnTimeout)
@@ -648,7 +683,7 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 			if reply != "" {
 				reply += "\n\n"
 			}
-			s.finish(t, StatusDone, reply+"["+why+"]", why)
+			s.finishParts(t, StatusDone, reply+"["+why+"]", why, parts.Take())
 		case phase == "error":
 			e := strings.TrimSpace(errText.String())
 			if e == "" {
@@ -658,7 +693,7 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 		case phase == "cancelled":
 			s.finish(t, StatusCancelled, text.String(), "")
 		default: // done, or paused (the reply so far is the answer)
-			s.finish(t, StatusDone, text.String(), "")
+			s.finishParts(t, StatusDone, text.String(), "", parts.Take())
 		}
 	}
 	// handle applies one event of this turn's run; true when the turn ended.
@@ -702,6 +737,21 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 			finalize("")
 			return
 		case ev := <-w.events:
+			if ev.kind == evPart {
+				// A photo names no run. It is this turn's only while this
+				// turn's run is known and not yet ended (the pane runs one
+				// run at a time); before that it is another run's (a
+				// courier delivery, a sibling's family_ask) and dropped.
+				if orch == "" {
+					continue
+				}
+				if p, ok := knowledge.CheckPart(ev.part); ok {
+					parts.Add(p)
+				} else {
+					s.log.Warn("familyserve: a part failed the check; dropped", "pane", t.pane, "turn", t.id)
+				}
+				continue
+			}
 			if orch == "" {
 				// The run is ours from its "planning" status, which the
 				// LLM actor emits when it starts the prompt and which names
@@ -741,18 +791,29 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 
 // FamilyTools is the only allow-list serve drives: a pane whose agent
 // profile allows anything else (bash, files, the web …) is never prompted
-// from outside the container (e20 N1).
+// from outside the container (e20 N1). The read-only heymates knowledge
+// lookups over embedded packs (KnowledgeTools) are the one addition.
 var FamilyTools = map[string]bool{"family_ask": true, "family_reply": true, "family_status": true}
 
+// KnowledgeTools are the heymates knowledge tools (rysh-shared knowledge) a
+// hosted avatar may also hold: read-only lookups, no shell, files or web.
+var KnowledgeTools = func() map[string]bool {
+	out := map[string]bool{}
+	for _, n := range knowledge.AllToolNames() {
+		out[n] = true
+	}
+	return out
+}()
+
 // FamilyOnly reports whether pane meta carries an agent profile whose
-// allow-list is non-empty and holds only family tools.
+// allow-list is non-empty and holds only family and knowledge tools.
 func FamilyOnly(meta map[string]string) bool {
 	allow := domain.ParseAgentTools(meta[domain.PaneMetaAgentTools])
 	if len(allow) == 0 {
 		return false
 	}
 	for _, t := range allow {
-		if !FamilyTools[t] {
+		if !FamilyTools[t] && !KnowledgeTools[t] {
 			return false
 		}
 	}
@@ -776,7 +837,7 @@ func (s *server) refuseReason(pane string) string {
 		return "pane has no agent profile in this session"
 	}
 	if !FamilyOnly(meta) {
-		return "pane's agent profile allows tools beyond family_ask, family_reply and family_status; serve drives family-only panes"
+		return "pane's agent profile allows tools beyond family_ask, family_reply, family_status and the knowledge lookups; serve drives family-only panes"
 	}
 	return ""
 }

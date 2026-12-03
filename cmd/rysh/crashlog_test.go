@@ -6,9 +6,12 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The child half of both tests below. It runs in a re-exec'd copy of the test
@@ -70,7 +73,11 @@ func TestCrashLogSurvivesGoHeadless(t *testing.T) {
 		t.Errorf("panic exit code = %d, want 2 (the code the supervisor reports)", got)
 	}
 
-	if s := strings.TrimSpace(stderr.String()); s != "" {
+	// goHeadless is a no-op on Windows (headless_windows.go), so there the
+	// child's stderr keeps the panic; the crash file half is checked on every OS.
+	if runtime.GOOS == "windows" {
+		t.Logf("%s: child stderr empty (goHeadless does not detach stdio on windows)", wintest.NotChecked)
+	} else if s := strings.TrimSpace(stderr.String()); s != "" {
 		t.Errorf("child stderr should be empty (goHeadless sent it to /dev/null); got:\n%s", s)
 	}
 

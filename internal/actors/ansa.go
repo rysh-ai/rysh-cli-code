@@ -177,6 +177,10 @@ type ansaTransport interface {
 	// has an executor, so silence here means nothing is running in it. That is
 	// the safe reading: it costs a no-op, never a missed stop.
 	TurnStatus(paneID string) (inFlight, paused bool, err error)
+	// WithdrawApproval asks the pane to withdraw the approval its native agent
+	// holds: a refusal under that request's id (MsgPaneWithdrawApproval). The
+	// held tool never runs and the pane stops saying "needs you" (C6).
+	WithdrawApproval(paneID string) error
 	// CancelTurn cancels the in-flight native turn with PAUSE semantics: the
 	// orchestrator's context is cancelled and the conversation is checkpointed,
 	// so ContinueTurn can pick it up. It is NOT a signal and NOT ESC.
@@ -537,6 +541,16 @@ func (t *natsAnsaTransport) SetMeta(paneID, key, value string) error {
 // identically whether ANSA is reached in-process or over the bus.
 func (t *natsAnsaTransport) TurnStatus(paneID string) (bool, bool, error) {
 	return ansaTurnStatus(t.pub, paneID)
+}
+
+func (t *natsAnsaTransport) WithdrawApproval(paneID string) error {
+	return ansaWithdrawApproval(t.pub, paneID)
+}
+
+// ansaWithdrawApproval asks the pane to withdraw its native agent's held
+// approval (C6): the pane answers it with a refusal under its own id.
+func ansaWithdrawApproval(pub *msg.NATSPublisher, paneID string) error {
+	return pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneWithdrawApproval{PaneID: paneID, Reason: "interrupted"})
 }
 
 func (t *natsAnsaTransport) CancelTurn(paneID string) error {
@@ -1436,6 +1450,25 @@ func (r *ansaRouter) Interrupt(paneID string) *msg.MsgAnsaRouteResult {
 	if err := r.tr.Interrupt(target.ID); err != nil {
 		return msg.AnsaRefusal(msg.AnsaErrPublishFailed,
 			"interrupt for pane %s failed, nothing was sent: %v", target.ID, err)
+	}
+	// rysh's own agent runs inside the daemon, so its pane has no foreground
+	// program and the ESC above reaches only the shell (C6). Withdraw the
+	// approval that agent holds, on EVERY interrupt: the pane acts only if it
+	// really holds one (a refusal under its id: the tool never runs; it then
+	// cancels that turn itself), and harness panes never do. It must not wait
+	// on the turn status: on a slow host that read times out while the agent
+	// waits for the approval, and a timeout reads as idle (C6 run 3d). A turn
+	// the status does see in flight is cancelled here too, with pause
+	// semantics, as killNativeTurn does.
+	if err := r.tr.WithdrawApproval(target.ID); err != nil {
+		return msg.AnsaRefusal(msg.AnsaErrPublishFailed,
+			"ESC sent to pane %s, but its agent's held approval could not be withdrawn: %v", target.ID, err)
+	}
+	if inFlight, _, err := r.tr.TurnStatus(target.ID); err == nil && inFlight {
+		if err := r.tr.CancelTurn(target.ID); err != nil {
+			return msg.AnsaRefusal(msg.AnsaErrPublishFailed,
+				"ESC sent to pane %s and its held approval withdrawn, but its agent's turn could not be cancelled: %v", target.ID, err)
+		}
 	}
 	return &msg.MsgAnsaRouteResult{
 		OK:            true,

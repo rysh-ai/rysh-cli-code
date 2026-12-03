@@ -60,7 +60,7 @@ func OneLine(s string) string {
 // avatar with its kind and live status.
 func FormatFamilies(w io.Writer, fams []Family) {
 	if len(fams) == 0 {
-		fmt.Fprintln(w, "no families yet (create one in the rysh-family web app)")
+		fmt.Fprintln(w, "no mates yet (create your mates in the heymates web app)")
 		return
 	}
 	for i, f := range fams {

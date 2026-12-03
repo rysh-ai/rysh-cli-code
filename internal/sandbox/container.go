@@ -120,7 +120,7 @@ func (c *Container) Prepare(s Spec) (*Plan, error) {
 	// here. Outside it a rule has nothing to restrict (the path is not mounted,
 	// or mounted read-only), so it never adds a mount there.
 	for _, l := range layered(s.Rules) {
-		if !insideAny(l.Path, rwAreas) || isAnyOf(l.Path, rwAreas) || within(l.Path, s.RyshDir) || deniedByRules(l.Path, s.Rules) {
+		if !insideAny(l.Path, rwAreas) || isAnyOf(l.Path, rwAreas) || insideAny(l.Path, s.stateDirs()) || deniedByRules(l.Path, s.Rules) {
 			continue
 		}
 		if _, err := os.Stat(l.Path); err != nil {
@@ -165,8 +165,15 @@ func (c *Container) Prepare(s Spec) (*Plan, error) {
 			hide = append(hide, d)
 		}
 	}
-	if s.RyshDir != "" && within(s.RyshDir, s.Workspace) {
-		hide = append(hide, s.RyshDir)
+	// The rysh dir and any bus store outside it (design 101 PM-3b): hidden
+	// wherever the container could see them; outside the workspace only when
+	// they exist (a missing target would be created on the host).
+	for _, d := range s.stateDirs() {
+		if within(d, s.Workspace) {
+			hide = append(hide, d)
+		} else if _, err := os.Lstat(d); err == nil && insideAny(d, visible) {
+			hide = append(hide, d)
+		}
 	}
 	for _, sp := range SensitivePaths(s.HostHome) {
 		if within(sp, s.Workspace) {
@@ -290,7 +297,7 @@ func gitMounts(s Spec, rwAreas []string, add func(Mount) error) error {
 		return err
 	}
 	for _, p := range parents {
-		if !insideAny(p, rwAreas) || within(p, s.RyshDir) || deniedByRules(p, s.Rules) || isAnyOf(p, rwAreas) {
+		if !insideAny(p, rwAreas) || insideAny(p, s.stateDirs()) || deniedByRules(p, s.Rules) || isAnyOf(p, rwAreas) {
 			continue
 		}
 		if fi, err := os.Lstat(p); err != nil || !fi.IsDir() {
@@ -301,7 +308,7 @@ func gitMounts(s Spec, rwAreas []string, add func(Mount) error) error {
 		}
 	}
 	for _, p := range pins {
-		if !insideAny(p, rwAreas) || within(p, s.RyshDir) || deniedByRules(p, s.Rules) {
+		if !insideAny(p, rwAreas) || insideAny(p, s.stateDirs()) || deniedByRules(p, s.Rules) {
 			continue
 		}
 		fi, err := os.Lstat(p)

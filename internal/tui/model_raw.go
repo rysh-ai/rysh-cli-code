@@ -246,6 +246,68 @@ func (m Model) handleRawScrollMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// rawPaneSelectMouse runs rysh's drag-to-copy on the active interactive pane
+// whose program has mouse tracking on (claude, vim, htop, ...). It reports
+// ok=false for every event it leaves to the program: Alt-modified events, the
+// wheel, buttons other than left, and motion with no rysh drag under way.
+//
+// A left press is held back, not forwarded, because it is not yet known to be
+// a click or the start of a drag. On release, a press that never moved is
+// replayed to the program as press + release — a click still reaches it — and
+// one that moved copies the selection, exactly as handleMouse does.
+func (m Model) rawPaneSelectMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd, bool) {
+	if msg.Alt {
+		return m, nil, false
+	}
+	active := m.snapshot.ActivePaneID
+	switch msg.Action {
+	case tea.MouseActionPress:
+		if msg.Button != tea.MouseButtonLeft {
+			return m, nil, false
+		}
+		paneID, localX, localY := m.hitTestPane(msg.X, msg.Y)
+		if paneID == "" || paneID != active {
+			return m, nil, false
+		}
+		m.selection = mouseSelection{
+			dragging: true,
+			paneID:   paneID,
+			startX:   localX,
+			startY:   localY,
+			endX:     localX,
+			endY:     localY,
+		}
+		return m, nil, true
+
+	case tea.MouseActionMotion:
+		if !m.selection.dragging || m.selection.paneID != active {
+			return m, nil, false
+		}
+		next, cmd := m.handleMouse(msg)
+		return next, cmd, true
+
+	case tea.MouseActionRelease:
+		if !m.selection.dragging || m.selection.paneID != active {
+			return m, nil, false
+		}
+		localX, localY := m.clampToPane(msg.X, msg.Y, m.selection.paneID)
+		moved := localX != m.selection.startX || localY != m.selection.startY
+		if m.selection.dragged || moved {
+			next, cmd := m.handleMouse(msg)
+			return next, cmd, true
+		}
+		// A click: give the program the press it never saw, then the release.
+		m.selection = mouseSelection{}
+		press := msg
+		press.Action = tea.MouseActionPress
+		press.Button = tea.MouseButtonLeft
+		next, _ := m.forwardRawMouse(press)
+		next, cmd := next.(Model).forwardRawMouse(msg)
+		return next, cmd, true
+	}
+	return m, nil, false
+}
+
 // forwardRawKey converts a Bubble Tea key event to raw bytes and publishes them
 // to the active pane's PTY via the data-plane bypass NATS subject.
 // For remote interactive panes, the raw bytes are base64-encoded and forwarded

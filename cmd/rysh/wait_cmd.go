@@ -7,7 +7,8 @@ package main
 //
 //	rysh wait [--session <n>] --pane-id <pane> --until idle|needs-you|exited|any
 //	          [--timeout <dur>] [--interval <dur>] [--json]
-//	rysh screen [--session <n>] --pane-id <pane> [--json]
+//	rysh wait --capture <pane|file> [--dir <dir>] [--timeout <dur>] [--json]
+//	rysh screen [--session <n>] --pane-id <pane> [--json]   (json: pane_id, interactive, rows)
 //
 // The missing primitive for scripts and the SDKs: `rysh prompt` waits for a
 // rysh-native turn, but nothing could wait on a claude or codex running in a
@@ -31,6 +32,9 @@ package main
 //
 // Exit codes are `rysh run`'s where they apply: 0 reached, 1 error (including
 // waiting for idle/needs-you on a pane that is gone), 5 timeout.
+//
+// --capture waits for a `##cmd … --capture` run instead (capture_wait.go): it
+// needs no daemon and does not poll — it wakes on the capture file's events.
 
 import (
 	"encoding/json"
@@ -56,7 +60,8 @@ const (
 )
 
 const waitUsage = "usage: rysh wait [--session <name>] --pane-id <pane> --until idle|needs-you|exited|any " +
-	"[--timeout <dur>] [--interval <dur>] [--json]"
+	"[--timeout <dur>] [--interval <dur>] [--json]\n" +
+	"       rysh wait --capture <pane|file> [--dir <dir>] [--timeout <dur>] [--json]"
 
 type waitOptions struct {
 	Session  string
@@ -65,6 +70,8 @@ type waitOptions struct {
 	Timeout  time.Duration
 	Interval time.Duration
 	JSON     bool
+	Capture  string // --capture: wait for this pane's (or file's) --capture run
+	Dir      string // --capture: the session's working directory; default cwd
 }
 
 func parseWaitArgs(args []string) (waitOptions, error) {
@@ -77,8 +84,27 @@ func parseWaitArgs(args []string) (waitOptions, error) {
 	rest, timeoutStr = extractStringFlag(rest, "--timeout")
 	rest, intervalStr = extractStringFlag(rest, "--interval")
 	rest, opts.JSON = extractBoolFlag(rest, "--json")
+	rest, opts.Capture = extractStringFlag(rest, "--capture")
+	rest, opts.Dir = extractStringFlag(rest, "--dir")
 	if len(rest) > 0 {
 		return opts, fmt.Errorf("unexpected argument %q\n%s", rest[0], progname.Rewrite(waitUsage))
+	}
+	if opts.Capture != "" {
+		if opts.PaneID != "" || opts.Until != "" || intervalStr != "" {
+			return opts, fmt.Errorf("--capture takes no --pane-id, --until or --interval: it waits for the run's end, woken by the file\n%s", progname.Rewrite(waitUsage))
+		}
+		opts.Timeout = waitCaptureDefaultTimeout
+		if timeoutStr != "" {
+			d, err := time.ParseDuration(timeoutStr)
+			if err != nil || d < 0 {
+				return opts, fmt.Errorf("invalid --timeout %q", timeoutStr)
+			}
+			opts.Timeout = d
+		}
+		return opts, nil
+	}
+	if opts.Dir != "" {
+		return opts, fmt.Errorf("--dir applies to --capture only\n%s", progname.Rewrite(waitUsage))
 	}
 	if opts.PaneID == "" || opts.Until == "" {
 		return opts, errors.New(progname.Rewrite(waitUsage))
@@ -242,6 +268,9 @@ func runWaitCmd(cfg config.Config, args []string) (int, error) {
 	if err != nil {
 		return runExitError, err
 	}
+	if opts.Capture != "" {
+		return runWaitCapture(opts)
+	}
 	if opts.Session == "" {
 		opts.Session = cfg.SessionName
 	}
@@ -312,22 +341,30 @@ func runScreenCmd(cfg config.Config, args []string) error {
 		return err
 	}
 	defer c.Close()
-	rows, err := actors.ReadPaneScreen(c.Publisher(), rec.ID)
+	rows, interactive, err := actors.ReadPaneScreenVT(c.Publisher(), rec.ID)
 	if err != nil {
 		return fmt.Errorf("read screen of pane %s: %w", rec.ID, err)
 	}
 	if asJSON {
-		if rows == nil {
-			rows = []string{}
-		}
-		fmt.Println(jsonLine(struct {
-			PaneID string   `json:"pane_id"`
-			Rows   []string `json:"rows"`
-		}{rec.ID, rows}))
+		fmt.Println(screenJSON(rec.ID, rows, interactive))
 		return nil
 	}
 	for _, r := range rows {
 		fmt.Println(strings.TrimRight(r, " "))
 	}
 	return nil
+}
+
+// screenJSON is `rysh screen --json`. interactive is true when rows are a
+// running program's VT grid, raw with their SGR codes (ryshfan reads dim text
+// from them), and false when they are a shell pane's output.
+func screenJSON(paneID string, rows []string, interactive bool) string {
+	if rows == nil {
+		rows = []string{}
+	}
+	return jsonLine(struct {
+		PaneID      string   `json:"pane_id"`
+		Interactive bool     `json:"interactive"`
+		Rows        []string `json:"rows"`
+	}{paneID, interactive, rows})
 }

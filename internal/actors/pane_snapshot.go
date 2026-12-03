@@ -12,6 +12,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/review"
 )
 
 // ---------------------------------------------------------------------------
@@ -34,6 +35,7 @@ func (p *PaneActor) buildSnapshot(includeContent, includeConversations, includeH
 		ID:                    p.id,
 		Title:                 p.title,
 		PaneType:              p.paneType,
+		StateUnread:           p.snapUnread.Load() || p.metaUnread.Load(),
 		Mode:                  p.mode,
 		PreferredMode:         p.preferredMode,
 		EnabledModes:          p.enabledModes,
@@ -407,7 +409,7 @@ func (p *PaneActor) maybePersist() {
 }
 
 func (p *PaneActor) persistNow(snap domain.PaneSnapshot) {
-	if p.kvStore == nil || p.removed.Load() {
+	if p.kvStore == nil || p.removed.Load() || p.snapUnread.Load() {
 		return
 	}
 	data, err := json.Marshal(snap)
@@ -424,7 +426,7 @@ func (p *PaneActor) persistNow(snap domain.PaneSnapshot) {
 // persistBuffers writes the private buffer to its own KV key,
 // separate from the pane snapshot.
 func (p *PaneActor) persistBuffers() {
-	if p.kvStore == nil || p.removed.Load() {
+	if p.kvStore == nil || p.removed.Load() || p.snapUnread.Load() {
 		return
 	}
 	_, _ = p.kvStore.Put(p.id+".private", []byte(p.privateBuffer.String()))
@@ -446,7 +448,7 @@ func (p *PaneActor) FlushKV() {
 // ".llm_session" is the agentic session (rysh-shared SessionMemory, written by
 // the pane's LLM execution child); it was missing here, so every closed pane
 // that ever ran a prompt left its whole conversation in KV for good (F-69).
-var paneKVSuffixes = []string{"", ".private", ".public", ".llm_conversation", ".llm_session", paneMetaKVSuffix}
+var paneKVSuffixes = []string{"", ".private", ".public", ".llm_conversation", ".llm_session", paneMetaKVSuffix, review.StoreSuffix}
 
 // DeleteKV marks the pane removed and deletes everything it persisted. Called
 // by the parent that is closing the pane, just before it stops the actor.
@@ -632,7 +634,7 @@ type paneMetaKV struct {
 // LOGGED, not swallowed — a silent persist failure is precisely how F-54
 // stayed invisible until a restart destroyed every fleet's addressing.
 func (p *PaneActor) persistDurableMeta() {
-	if p.kvStore == nil || p.removed.Load() {
+	if p.kvStore == nil || p.removed.Load() || p.metaUnread.Load() {
 		return
 	}
 	data, err := json.Marshal(paneMetaKV{GivenName: p.givenName, Meta: p.metaCopy()})
@@ -647,18 +649,23 @@ func (p *PaneActor) persistDurableMeta() {
 // restoreDurableMeta overlays the sidecar record onto the pane, AFTER any big
 // snapshot restore. Called even when that snapshot was missing or unreadable —
 // that is the whole point. A missing sidecar (pre-sidecar pane, or meta never
-// set) restores nothing and keeps whatever the snapshot carried.
-func (p *PaneActor) restoreDurableMeta() {
+// set) restores nothing and keeps whatever the snapshot carried. A sidecar the
+// store did not answer for is an error, which the caller must not take for
+// absence (pane_durable_restore.go).
+func (p *PaneActor) restoreDurableMeta() error {
 	if p.kvStore == nil {
-		return
+		return nil
 	}
-	entry, err := p.kvStore.Get(p.id + paneMetaKVSuffix)
+	entry, err := restoreRead(p.kvStore, p.id+paneMetaKVSuffix)
 	if err != nil {
-		return
+		if kvAbsent(err) {
+			return nil
+		}
+		return err
 	}
 	var mk paneMetaKV
 	if json.Unmarshal(entry.Value(), &mk) != nil {
-		return
+		return nil
 	}
 	// Unconditional: the sidecar is written whole on every change, so both
 	// fields are authoritative — including an empty meta map after the last
@@ -666,4 +673,5 @@ func (p *PaneActor) restoreDurableMeta() {
 	p.givenName = mk.GivenName
 	p.meta = mk.Meta
 	p.noteMetaChanged()
+	return nil
 }

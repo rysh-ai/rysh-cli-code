@@ -15,6 +15,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/board"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	msgpkg "github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 052: f shows the board as a flow — the chain tree with prompt edges
@@ -24,6 +25,7 @@ import (
 // boardFlowModel loads ../board/testdata/flow-input.json into a store and the
 // snapshot, with the board pane on the fixture's board.
 func boardFlowModel(t *testing.T) Model {
+	wintest.NeedRepoFile(t, "../board/testdata/flow-input.json")
 	t.Helper()
 	raw, err := os.ReadFile("../board/testdata/flow-input.json")
 	if err != nil {
@@ -66,6 +68,7 @@ func boardViewTextWidth(m Model, width int) string {
 }
 
 func TestBoardFlowViewRenders(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	m := boardFlowModel(t)
 	pressBoardKey(t, &m, 'f')
 	if v := m.boardViewFor(boardPaneID).boardView(); v != board.ViewFlow {
@@ -120,6 +123,7 @@ func TestBoardFlowViewRenders(t *testing.T) {
 }
 
 func TestBoardFlowArrowsPointAtTheRecipient(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	m := boardFlowModel(t)
 	f := m.boardFlow("fleet-x")
 	cols := boardFlowColumns(f)

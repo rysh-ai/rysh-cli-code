@@ -51,20 +51,37 @@ type humanoidFrontmatter struct {
 	// to gate every consequential tool call on an explicit owner "yes".
 	// Policy `always_gate` / `bash.deny` rules still override this (design 013,
 	// restrictive-wins) — auto-approval cannot un-gate what policy gates.
-	AutoApprove *bool                        `yaml:"auto_approve"`
-	Contacts    map[string]msg.ChannelConfig `yaml:"contacts"`
+	AutoApprove *bool `yaml:"auto_approve"`
+	// PaneTail is the `pane_tail:` field (N3a, sprint 0.2.18): true lets the
+	// owner's assistant relay the tail of the pane the owner pinned a chat to
+	// (/use), redacted and audited. Absent = false = off.
+	PaneTail bool `yaml:"pane_tail"`
+	// ContactsRunCommands is the `contacts_run_commands:` field (HF-1,
+	// security-lead ledger 494). Absent = false: every host tool (contactHostTools,
+	// 16 tools: bash, file_write, edit, pane_send, rysh_command, …) waits for an
+	// owner "yes", even under auto_approve. true LETS THIS HUMANOID'S CHANNEL
+	// CONTACTS RUN COMMANDS unattended: bash in the contact sandbox (HF-2), the
+	// refused tools still refused.
+	ContactsRunCommands bool `yaml:"contacts_run_commands"`
+	// Role is the `role:` block (G15a); nil = not a role agent.
+	Role     *msg.HumanoidRole            `yaml:"role"`
+	Contacts map[string]msg.ChannelConfig `yaml:"contacts"`
 }
 
 // humanoidDefinition holds the parsed result of a humanoid skill file.
 type humanoidDefinition struct {
-	Name         string
-	Description  string
-	Provider     string
-	Model        string
-	Profile      string
-	AutoApprove  *bool // nil = default (true); see humanoidFrontmatter
-	SystemPrompt string
-	Contacts     map[string]msg.ChannelConfig
+	Name        string
+	Description string
+	Provider    string
+	Model       string
+	Profile     string
+	AutoApprove *bool // nil = default (true); see humanoidFrontmatter
+	PaneTail    bool
+	// ContactsRunCommands: see humanoidFrontmatter (HF-1); false = gated.
+	ContactsRunCommands bool
+	Role                *msg.HumanoidRole
+	SystemPrompt        string
+	Contacts            map[string]msg.ChannelConfig
 }
 
 // contactHasExplicitKey reports whether the raw frontmatter's
@@ -316,18 +333,27 @@ func parseHumanoidFile(path string, expand func(string) string) (*humanoidDefini
 		resolved[channelType] = cc
 	}
 
+	// A role agent posts to Slack only after a Slack approval (G15a), so its
+	// Slack channel cannot run AI-governed.
+	if fm.Role != nil && strings.EqualFold(strings.TrimSpace(resolved["slack"].Governance), "ai") {
+		return nil, fmt.Errorf("humanoid %s: a role agent's slack governance must be human (it posts only after a Slack approval)", path)
+	}
+
 	return &humanoidDefinition{
 		Name:        fm.Name,
 		Description: fm.Description,
 		// Provider/model/profile pass through the ${ENV} expander like every
 		// other frontmatter value (they are not secrets, but a "${...}"
 		// reference expands harmlessly and consistently).
-		Provider:     strings.TrimSpace(expand(fm.Provider)),
-		Model:        fm.Model,
-		Profile:      strings.TrimSpace(expand(fm.Profile)),
-		AutoApprove:  fm.AutoApprove,
-		SystemPrompt: strings.TrimSpace(expand(body)),
-		Contacts:     resolved,
+		Provider:            strings.TrimSpace(expand(fm.Provider)),
+		Model:               fm.Model,
+		Profile:             strings.TrimSpace(expand(fm.Profile)),
+		AutoApprove:         fm.AutoApprove,
+		PaneTail:            fm.PaneTail,
+		ContactsRunCommands: fm.ContactsRunCommands,
+		Role:                fm.Role,
+		SystemPrompt:        strings.TrimSpace(expand(body)),
+		Contacts:            resolved,
 	}, nil
 }
 

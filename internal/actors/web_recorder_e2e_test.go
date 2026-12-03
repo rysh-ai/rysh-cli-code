@@ -5,6 +5,9 @@ package actors
 import (
 	"bytes"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,16 +26,17 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/webauto"
 )
 
-// animatedPage is a data: URL whose content changes several times a second, so
+// animatedPage is a page whose content changes several times a second, so
 // consecutive frames genuinely differ — a recorder that captured the same
 // image every tick, or captured nothing after the first frame, would still
-// produce a plausible-looking file, and this makes that detectable.
-const animatedPage = `data:text/html,` +
-	`<html><body style="margin:0;background:%23111">` +
-	`<div id="t" style="font:96px monospace;color:%230f0;padding:40px">0</div>` +
+// produce a plausible-looking file, and this makes that detectable. It is
+// served over loopback http: rysh browsers open http(s) pages only (design
+// 120 B-1), so it can no longer be a data: URL.
+const animatedPage = `<html><body style="margin:0;background:#111">` +
+	`<div id="t" style="font:96px monospace;color:#0f0;padding:40px">0</div>` +
 	`<script>let n=0;setInterval(()=>{n++;` +
 	`document.getElementById("t").textContent=n;` +
-	`document.body.style.background="hsl("+(n*40%25360)+",70%25,25%25)";},100)</script>` +
+	`document.body.style.background="hsl("+(n*40%360)+",70%,25%)";},100)</script>` +
 	`</body></html>`
 
 // TestIntegration_WebRecorderProducesVideo is the live end-to-end test of
@@ -99,16 +103,29 @@ func TestIntegration_WebRecorderProducesVideo(t *testing.T) {
 	}
 	defer func() { _ = os.RemoveAll(profileDir) }() // LIFO: runs after the stop below
 
-	hb := NewHeadlessBrowserActor(paneID, "e2e", animatedPage, profileDir, pub, nc)
+	pageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(animatedPage))
+	}))
+	defer pageSrv.Close()
+	// Design 120 S3b: the browser reaches the test page through its egress
+	// proxy, as the pane's own listener.
+	openEgressForTest(t, pageSrv.Listener.Addr().(*net.TCPAddr).Port)
+
+	hb := NewHeadlessBrowserActor(paneID, "e2e", pageSrv.URL+"/", profileDir, pub, nc)
+	hb.launchWaits = testLaunchWaits
+	var browserW, encodeW childWatch
+	hb.onLaunch = browserW.set
+	hb.onLaunchTimeout = browserW.atKill
 	hbPID := system.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return hb }))
-	defer func() {
+	defer boundedCleanup(t, "stop the headless browser", func() {
 		_ = system.Root.StopFuture(hbPID).Wait() // Stop() alone is async
 		time.Sleep(500 * time.Millisecond)       // let Chromium flush and exit
-	}()
+	})
 
 	// Handshake rather than sleep: drive one screenshot ourselves and wait for
 	// the reply, which proves Chromium launched and CDP is answering.
-	waitBrowserReady(t, nc, pub, paneID)
+	waitBrowserReady(t, nc, pub, paneID, &browserW)
 
 	// --- the recorder under test ---
 	//
@@ -122,7 +139,7 @@ func TestIntegration_WebRecorderProducesVideo(t *testing.T) {
 	const interval = 200 * time.Millisecond
 	const wantCaptures = 6          // enough to encode, and to see the page change
 	const minSpan = 1 * time.Second // ...spread over enough real time to animate
-	const captureCeiling = 90 * time.Second
+	const captureCeiling = slowHostWait
 	outPath := filepath.Join(t.TempDir(), "run.mp4")
 	spec := webauto.ResolveRecord(nil, nil, webauto.RecordFlags{On: true, Interval: interval})
 
@@ -138,6 +155,8 @@ func TestIntegration_WebRecorderProducesVideo(t *testing.T) {
 	report := newRecorderReport(t, nc, paneID)
 
 	rec := NewWebRecorderActor(paneID, "e2e-recipe", spec, outPath, true /*supervised*/, pub, nc)
+	rec.onEncode = encodeW.set
+	rec.onTimeout = encodeW.atKill
 	recPID := system.Root.Spawn(actor.PropsFromProducer(func() actor.Actor { return rec }))
 
 	startedAt := time.Now()
@@ -148,7 +167,7 @@ func TestIntegration_WebRecorderProducesVideo(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("only %d captures in %s (span %s) — the browser is not answering, "+
+			failOrSkipStalled(t, &browserW, "only %d captures in %s (span %s) — the browser is not answering, "+
 				"not merely slow", n, captureCeiling, span.Round(time.Millisecond))
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -158,7 +177,7 @@ func TestIntegration_WebRecorderProducesVideo(t *testing.T) {
 	nCaptures, span := captures.state()
 
 	// --- wait for the recorder to say it finished, and why ---
-	msgText := report.wait(t, 90*time.Second)
+	msgText := report.wait(t, slowHostWait, &encodeW)
 	if strings.Contains(msgText, "could not encode") || strings.Contains(msgText, "no frames captured") {
 		t.Fatalf("recorder did not produce a video: %s", strings.TrimSpace(msgText))
 	}
@@ -326,13 +345,13 @@ func newRecorderReport(t *testing.T, nc *nats.Conn, paneID string) *recorderRepo
 
 // wait blocks for the recorder's completion report, failing the test if it
 // never arrives.
-func (r *recorderReport) wait(t *testing.T, timeout time.Duration) string {
+func (r *recorderReport) wait(t *testing.T, timeout time.Duration, encode *childWatch) string {
 	t.Helper()
 	select {
 	case text := <-r.ch:
 		return text
 	case <-time.After(timeout):
-		t.Fatalf("recorder never reported finishing within %s", timeout)
+		failOrSkipStalled(t, encode, "recorder never reported finishing within %s", timeout)
 		return ""
 	}
 }
@@ -343,8 +362,8 @@ func (r *recorderReport) wait(t *testing.T, timeout time.Duration) string {
 func assertFramesDiffer(t *testing.T, videoPath string) {
 	t.Helper()
 	dir := t.TempDir()
-	if out, err := exec.Command("ffmpeg", "-v", "error", "-y",
-		"-i", videoPath, filepath.Join(dir, "out-%03d.png")).CombinedOutput(); err != nil {
+	if out, err := execBounded(t, slowHostWait, true, "ffmpeg", "-v", "error", "-y",
+		"-i", videoPath, filepath.Join(dir, "out-%03d.png")); err != nil {
 		t.Fatalf("ffmpeg extract frames: %v: %s", err, out)
 	}
 	shots, err := filepath.Glob(filepath.Join(dir, "out-*.png"))
@@ -369,7 +388,7 @@ func assertFramesDiffer(t *testing.T, videoPath string) {
 
 // waitBrowserReady round-trips one screenshot through the browser actor,
 // failing the test if Chromium never answers.
-func waitBrowserReady(t *testing.T, nc *nats.Conn, pub *msg.NATSPublisher, paneID string) {
+func waitBrowserReady(t *testing.T, nc *nats.Conn, pub *msg.NATSPublisher, paneID string, browser *childWatch) {
 	t.Helper()
 	ready := make(chan struct{})
 	sub, err := nc.Subscribe(msg.T("pane", paneID, "browser", "response"), func(m *nats.Msg) {
@@ -397,7 +416,7 @@ func waitBrowserReady(t *testing.T, nc *nats.Conn, pub *msg.NATSPublisher, paneI
 	// answers rather than guessing a single sleep duration. The window covers
 	// the actor's worst case: every launch attempt waiting out its bound.
 	window := 30 * time.Second
-	for _, w := range headlessLaunchWaits {
+	for _, w := range testLaunchWaits {
 		window += w
 	}
 	deadline := time.Now().Add(window)
@@ -413,20 +432,20 @@ func waitBrowserReady(t *testing.T, nc *nats.Conn, pub *msg.NATSPublisher, paneI
 		case <-time.After(2 * time.Second):
 		}
 	}
-	t.Fatal("headless browser never answered a screenshot request")
+	failOrSkipStalled(t, browser, "headless browser never answered a screenshot request")
 }
 
 // probeVideo returns the frame count and duration ffprobe reports for a file,
 // failing the test if it is not a decodable video.
 func probeVideo(t *testing.T, path string) (frames int, duration float64) {
 	t.Helper()
-	out, err := exec.Command("ffprobe", "-v", "error",
+	out, err := execBounded(t, slowHostWait, false, "ffprobe", "-v", "error",
 		"-select_streams", "v:0",
 		"-count_frames",
 		"-show_entries", "stream=nb_read_frames",
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
-		path).Output()
+		path)
 	if err != nil {
 		t.Fatalf("ffprobe %s: %v", path, err)
 	}

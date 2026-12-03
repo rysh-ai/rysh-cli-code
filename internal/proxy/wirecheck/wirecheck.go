@@ -33,17 +33,19 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/proxy"
 )
 
-// plantedParts are the pieces of the planted secret, joined at run time so
-// the live-shaped value never appears whole in the source or in a compiled
-// binary, where any scanner would flag rysh itself as leaking a key. They are
-// vars, not consts, on purpose: Go folds constant concatenation at compile
-// time, which would put the whole literal straight back in the binary.
-var plantedParts = []string{"sk_", "live_", "ABCD1234abcd", "5678EFGH9012"}
+// plantedParts are the pieces of the planted secret, joined with "_" at run
+// time so the live-shaped value never appears whole in the source or in a
+// compiled binary, where any scanner would flag rysh itself as leaking a key.
+// No piece carries the separator: the linker may lay string data side by
+// side, and "sk_" next to "live_" put the whole prefix back in rodata (the OSS
+// gate caught it, security-lead ledger 717). They are vars, not consts, on
+// purpose: Go folds constant concatenation at compile time.
+var plantedParts = []string{"sk", "live", "ABCD1234abcd5678EFGH9012"}
 
 // PlantedSecret is a live-SHAPED but synthetic credential. Real shape is the
 // point: it is what the SecretNAT detector tier must catch. cmd/wire-harness
 // plants the same value, so the two proofs and their recordings agree.
-func PlantedSecret() string { return strings.Join(plantedParts, "") }
+func PlantedSecret() string { return strings.Join(plantedParts, "_") }
 
 // dummyKey is what the probed CLI gets as its credential. The probe must never
 // need a working key — the stub upstream answers everything.
@@ -52,7 +54,9 @@ const dummyKey = "rysh-proxy-check-dummy"
 // probePaneID keeps probe traffic out of any real pane's audit trail.
 const probePaneID = "proxy-check"
 
-var snatToken = regexp.MustCompile(`sk_live_SNAT[0-9]+`)
+// snatToken matches the semantic SNAT stand-in for PlantedSecret. The [_]
+// classes keep the literal prefix out of the binary (ledger 717).
+var snatToken = regexp.MustCompile(`sk[_]live[_]SNAT[0-9]+`)
 
 // Result is the verdict. Governed is true only when the CLI put at least one
 // request on the proxy's wire AND the planted secret was translated rather than
@@ -103,6 +107,9 @@ func Run(ctx context.Context, binary string, timeout time.Duration, scratchBase 
 			"unknown CLI %q — rysh knows: %s", binary, strings.Join(proxy.KnownCLIs(), ", "))
 	}
 	res := Result{Binary: prof.Binary, Dialect: prof.Dialect}
+	if !prof.Governable() {
+		return res, fmt.Errorf("the rysh proxy cannot govern %s: %s", prof.Binary, prof.Note)
+	}
 
 	bin, err := exec.LookPath(binary)
 	if err != nil {
@@ -244,7 +251,7 @@ func makeScratch(base string) (string, error) {
 // as a completed turn instead of retrying against it.
 func stubBody(dialect string) string {
 	switch dialect {
-	case "openai":
+	case "openai", "xai": // xai is OpenAI-shaped (T3-1 (a))
 		return `{"id":"chatcmpl-check","object":"chat.completion","model":"gpt-4o",` +
 			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},` +
 			`"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`

@@ -40,6 +40,39 @@ func (w *WorkspaceActor) handleSecretSubcommand(out *strings.Builder, paneID str
 	})
 }
 
+// maskWebLoginPasswordEcho masks a web-login password on a ## command line, in
+// every form the web parsers accept (workspace_web_args.go): password=<p>,
+// pass=<p>, --password <p>, --pass <p>, --password=<p>, --pass=<p>. CL-1
+// (security-lead ledger 541): the echo and history used to carry it in clear.
+// The line may carry its "##" or not: rysh mode submits it without one
+// (implicit prefix) and records that text in the rysh history (CL1-R1). A line
+// with no password form is returned unchanged; a masked one is rebuilt with
+// single spaces.
+func maskWebLoginPasswordEcho(fullText string) string {
+	fields := strings.Fields(fullText)
+	masked := false
+	for i := 0; i < len(fields); i++ {
+		a := fields[i]
+		switch {
+		case a == "--password" || a == "--pass":
+			if i+1 < len(fields) {
+				fields[i+1] = "****"
+				masked = true
+				i++
+			}
+		case strings.HasPrefix(a, "--password="), strings.HasPrefix(a, "--pass="),
+			strings.HasPrefix(a, "password="), strings.HasPrefix(a, "pass="):
+			k, _, _ := strings.Cut(a, "=")
+			fields[i] = k + "=****"
+			masked = true
+		}
+	}
+	if !masked {
+		return fullText
+	}
+	return strings.Join(fields, " ")
+}
+
 // maskSecretCommandEcho rewrites a "##secret new|set|add <NAME> <VALUE>" command
 // line so the secret VALUE is never echoed into the pane output or recorded in
 // history, while keeping --persist/--no-persist flags visible. The "##secrets"
@@ -50,7 +83,7 @@ func maskSecretCommandEcho(fullText string) string {
 	body := strings.TrimPrefix(strings.TrimSpace(fullText), "##")
 	fields := strings.Fields(body)
 	if len(fields) < 4 || (fields[0] != "secret" && fields[0] != "secrets") {
-		return fullText
+		return maskWebLoginPasswordEcho(fullText)
 	}
 	switch fields[1] {
 	case "new", "set", "add":

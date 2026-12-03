@@ -228,3 +228,44 @@ func TestSandboxEnvironmentCalls(t *testing.T) {
 		t.Error("a non-object body was sent")
 	}
 }
+
+// C7 (rr-order-163 F-6): the AI-access switch and custom APIs in environments.
+func TestSandboxAIAccessAndCustomAPIs(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		calls = append(calls, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/api/v1/workspaces/ws1")+" "+string(b))
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ai-access"):
+			_, _ = io.WriteString(w, `{"id":"423b54f6fd36fa94","blocked":`+strings.TrimSuffix(strings.TrimPrefix(string(b), `{"blocked":`), "}")+`}`)
+		default:
+			_, _ = io.WriteString(w, `{"name":"pay","version":1,"custom_apis":[{"name":"STRIPE_API_KEY","upstream":"https://api.stripe.com","auth_header":"X-Custom-Key","auth_query":"api_key"}]}`)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{Conn: Conn{URL: srv.URL, APIKey: drvKey, WorkspaceID: "ws1"}}
+	ctx := context.Background()
+	if got, err := c.SandboxSetAIAccess(ctx, "423b54f6fd36fa94", true); err != nil || !got {
+		t.Fatalf("block = %v %v", got, err)
+	}
+	if got, err := c.SandboxSetAIAccess(ctx, "423b54f6fd36fa94", false); err != nil || got {
+		t.Fatalf("unblock = %v %v", got, err)
+	}
+	if _, err := c.SandboxSetAIAccess(ctx, "../x", true); err == nil {
+		t.Fatal("a bad id was sent")
+	}
+	e, err := c.SandboxEnvironment(ctx, "pay", 0)
+	if err != nil || len(e.CustomAPIs) != 1 || e.CustomAPIs[0].Name != "STRIPE_API_KEY" || e.CustomAPIs[0].Upstream != "https://api.stripe.com" ||
+		e.CustomAPIs[0].Header != "X-Custom-Key" || e.CustomAPIs[0].Query != "api_key" {
+		t.Fatalf("env custom APIs = %+v %v", e.CustomAPIs, err)
+	}
+	all := strings.Join(calls, "\n")
+	for _, want := range []string{`PUT /sandboxes/423b54f6fd36fa94/ai-access {"blocked":true}`, `PUT /sandboxes/423b54f6fd36fa94/ai-access {"blocked":false}`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no call %q in\n%s", want, all)
+		}
+	}
+	if len(calls) != 3 {
+		t.Errorf("calls = %d, want 3 (the bad id never sent)", len(calls))
+	}
+}

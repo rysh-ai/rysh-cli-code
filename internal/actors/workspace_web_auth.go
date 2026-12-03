@@ -160,6 +160,9 @@ func (w *WorkspaceActor) handleWebAuth(out *strings.Builder, args []string) {
 		if w.webServer != nil {
 			setWebCredentials(w.webServer, creds, out)
 		}
+		// The new key already killed every token; mark the device rows to match
+		// (design 119 R-4), so the list says what the key did.
+		w.webDeviceAdmin().PasswordChanged()
 		// The password was typed on a command line, so it is sitting in this
 		// pane's scrollback — worth saying out loud on a shared or recorded tab.
 		fmt.Fprintf(out, "[rysh] the password is in this pane's scrollback — clear it if this tab is shared\n")

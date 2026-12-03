@@ -32,6 +32,43 @@
       ]
     },
     {
+      "type": "approval_resolved",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "decision",
+        "pane_id",
+        "reason",
+        "request_id"
+      ]
+    },
+    {
+      "type": "artifact_comments",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "name",
+        "pane_id",
+        "queued",
+        "share_id"
+      ]
+    },
+    {
+      "type": "artifact_open",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "name",
+        "pane_id"
+      ]
+    },
+    {
       "type": "board_result",
       "envelope": [
         "data",
@@ -80,6 +117,28 @@
       ]
     },
     {
+      "type": "command_refused",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "action",
+        "error",
+        "need"
+      ]
+    },
+    {
+      "type": "comments_changed",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "pane_id"
+      ]
+    },
+    {
       "type": "company_snapshot",
       "envelope": [
         "data",
@@ -110,6 +169,16 @@
       "data_fields": [
         "control",
         "session"
+      ]
+    },
+    {
+      "type": "diff_changed",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "pane_id"
       ]
     },
     {
@@ -290,12 +359,39 @@
       ]
     },
     {
+      "type": "pr_changed",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "pane_id"
+      ]
+    },
+    {
       "type": "share_list",
       "envelope": [
         "data",
         "type"
       ],
       "data_go_expr": "r.Shares"
+    },
+    {
+      "type": "share_presence",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "controller_user_id",
+        "guests",
+        "me_user_id",
+        "pane_id",
+        "pane_ids",
+        "share_id",
+        "sharer_user_id",
+        "viewers"
+      ]
     },
     {
       "type": "snapshot",
@@ -305,6 +401,35 @@
         "type"
       ],
       "data_go_expr": "\u0026r.Snapshot"
+    },
+    {
+      "type": "task_changed",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "rev",
+        "task"
+      ]
+    },
+    {
+      "type": "task_reply",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_go_expr": "r"
+    },
+    {
+      "type": "timeline_changed",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "pane_id"
+      ]
     },
     {
       "type": "web_activate",
@@ -340,6 +465,18 @@
       ]
     },
     {
+      "type": "webpane_control",
+      "envelope": [
+        "data",
+        "type"
+      ],
+      "data_fields": [
+        "controller",
+        "pane_id",
+        "yours"
+      ]
+    },
+    {
       "type": "webpane_error",
       "envelope": [
         "data",
@@ -357,12 +494,14 @@
         "type"
       ],
       "data_fields": [
+        "controller",
         "pane_id",
         "screenshot",
         "source_height",
         "source_width",
         "title",
-        "url"
+        "url",
+        "watchers"
       ]
     },
     {
@@ -469,6 +608,17 @@
       ]
     },
     {
+      "action": "artifact_publish",
+      "params": [
+        "comments",
+        "label",
+        "name",
+        "pane_id",
+        "request_id",
+        "ttl_seconds"
+      ]
+    },
+    {
       "action": "board_get",
       "params": [
         "board",
@@ -502,10 +652,55 @@
       "action": "close_pane"
     },
     {
+      "action": "comment_add",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "comment_delete",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "comment_list",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "comment_state",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
       "action": "company_query"
     },
     {
       "action": "company_refresh"
+    },
+    {
+      "action": "company_write",
+      "params": [
+        "data_b64",
+        "entry",
+        "file_name",
+        "id",
+        "kind",
+        "owner_note",
+        "request_id",
+        "status"
+      ]
     },
     {
       "action": "completion_get",
@@ -517,6 +712,14 @@
         "request_id",
         "shell_pid",
         "token"
+      ]
+    },
+    {
+      "action": "conflict_send",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
       ]
     },
     {
@@ -533,6 +736,22 @@
     },
     {
       "action": "create_tab"
+    },
+    {
+      "action": "diff_file",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "diff_files",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
     },
     {
       "action": "email_focus",
@@ -706,6 +925,30 @@
       ]
     },
     {
+      "action": "merge_approve",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "merge_plan",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "merge_records",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
       "action": "move_tab",
       "params": [
         "direction"
@@ -754,6 +997,31 @@
         "pane_id",
         "passive",
         "rows"
+      ]
+    },
+    {
+      "action": "pane_timeline",
+      "params": [
+        "limit",
+        "pane_id",
+        "request_id",
+        "since"
+      ]
+    },
+    {
+      "action": "pr_conflicts",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "pr_status",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
       ]
     },
     {
@@ -807,9 +1075,41 @@
       ]
     },
     {
+      "action": "review_approve",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "review_plan",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
+      "action": "review_send",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
       "action": "set_tab_orientation",
       "params": [
         "orientation"
+      ]
+    },
+    {
+      "action": "share_control",
+      "params": [
+        "pane_id",
+        "request_id",
+        "to_user_id"
       ]
     },
     {
@@ -818,6 +1118,14 @@
         "entity_id",
         "entity_type",
         "mode"
+      ]
+    },
+    {
+      "action": "share_follow",
+      "params": [
+        "on",
+        "pane_id",
+        "request_id"
       ]
     },
     {
@@ -857,6 +1165,22 @@
       "params": [
         "direction",
         "index"
+      ]
+    },
+    {
+      "action": "task_command",
+      "params": [
+        "body",
+        "filter",
+        "id",
+        "no_script",
+        "note",
+        "request_id",
+        "sandbox",
+        "setup",
+        "title",
+        "to",
+        "verb"
       ]
     },
     {
@@ -933,7 +1257,23 @@
       ]
     },
     {
+      "action": "webpane_release",
+      "params": [
+        "pane_id",
+        "profile",
+        "url"
+      ]
+    },
+    {
       "action": "webpane_reload",
+      "params": [
+        "pane_id",
+        "profile",
+        "url"
+      ]
+    },
+    {
+      "action": "webpane_take_control",
       "params": [
         "pane_id",
         "profile",

@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/forge"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
@@ -72,11 +75,16 @@ type UpstreamShareActor struct {
 	remoteSub   *nats.Subscription   // command subscription (control mode)
 	bufferSub   *nats.Subscription   // .buffer request responder (remote)
 	fsSub       *nats.Subscription   // .fs file-browse request responder (remote)
+	commentSub  *nats.Subscription   // .comment artifact comment responder (remote, CW-N1)
 	convSubs    []*nats.Subscription // per-pane conversation output/history subs (local)
 	connected   bool
 	viewers     int
 	stopRetry   chan struct{}
 	paneIDs     []string // tracked pane IDs for multi-entity shares
+	// SC-C4 part C (C2): the sharer's focus on .focus; focusPub is a test seam
+	// (nil = publish on remoteNC).
+	focus    shareFocus
+	focusPub func(paneID string)
 	// readOnlyKey is set (actor thread only) once the upstream refused this
 	// share's key as read-only: the share is stopped and never reconnects.
 	readOnlyKey bool
@@ -125,11 +133,26 @@ type UpstreamShareActor struct {
 	// invoke_op command; handleInvokeOp validates (forge-origin + allow/deny gate),
 	// runs it on forgeRunner with the owner's real credentials, redacts the result
 	// when redact is on, and replies. forgeRunner is nil when forge is unavailable.
-	forgeRunner  forgeOpRunner
-	redact       bool     // scrub secrets from invoke results before they leave the owner
-	apiAllow     []string // glob allow-list for invokable ops (config: forged_api_allow)
-	apiBlock     []string // glob block-list (config: forged_api_block)
-	apiDelegated bool     // Model B: honor a subscriber-supplied token (config: forged_api_delegated_auth)
+	forgeRunner forgeOpRunner
+	redact      bool // scrub secrets from invoke results before they leave the owner
+
+	// Design 119 S3 (session share by relay): ryshDir holds the remote-reach
+	// audit (audit/remote.jsonl); selfUserID is a test seam (nil = myUserID).
+	ryshDir    string
+	selfUserID func() string
+	// selfShareNotify reaches the owning workspace in-process (stop, control).
+	selfShareNotify func(*selfShareEvent)
+	apiAllow        []string // glob allow-list for invokable ops (config: forged_api_allow)
+	apiBlock        []string // glob block-list (config: forged_api_block)
+	apiDelegated    bool     // Model B: honor a subscriber-supplied token (config: forged_api_delegated_auth)
+
+	// routeKey is a session share's SS-5 route key (self_share.go), read by
+	// the NATS callbacks under routeKeyMu (the wipe at stop takes it, so no
+	// callback signs with half-wiped bytes); probeSubs answer .routekey and
+	// .probe.
+	routeKeyMu sync.RWMutex
+	routeKey   []byte
+	probeSubs  []*nats.Subscription
 
 	// Actor identity for sending messages from nats.go callbacks to the actor thread.
 	selfPID     *actor.PID
@@ -335,6 +358,7 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 		// Capture actor identity for use in nats.go callbacks.
 		u.selfPID = ctx.Self()
 		u.actorSystem = ctx.ActorSystem()
+		u.armRouteProbe()
 
 		// Set up local bridge to receive shared output from panes.
 		u.localBr = bridge.New(u.localNC, ctx.Self(), ctx.ActorSystem(), u.pub.Codecs())
@@ -428,6 +452,9 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 			"paneCount", len(u.paneIDs), "connected", u.connected)
 
 	case *actor.Stopping:
+		// The share ends: its SS-5 route key goes with it, and a session
+		// share tells its workspace (FIX-1).
+		u.endSelfShare("actor_stopped")
 		// Notify panes that sharing has ended before tearing down.
 		for _, paneID := range u.paneIDs {
 			_ = u.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetSharingState{
@@ -436,6 +463,8 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 			})
 		}
 		close(u.stopRetry)
+		// CW-N1 A.2: the share ending forgets its publishes and comments.
+		artifactPublishes.clearShare(u.shareID)
 		u.unregisterShare()
 		// Tear down the per-pane conversation subscriptions on the local conn.
 		for _, sub := range u.convSubs {
@@ -504,6 +533,7 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 			_ = u.fsSub.Unsubscribe()
 			u.fsSub = nil
 		}
+		u.unsubscribeArtifactComments()
 		if u.remoteNC != nil {
 			u.remoteNC.Close()
 			u.remoteNC = nil
@@ -744,6 +774,11 @@ func (u *UpstreamShareActor) connectRemote() {
 	}
 	opts = append(opts, nats.ReconnectWait(reconnectInterval))
 
+	if err := localonly.Check("upstream"); err != nil {
+		slog.Warn("upstream-share: not connecting", "err", err)
+		u.connected = false
+		return
+	}
 	nc, err := nats.Connect(wsURL, opts...)
 	if err != nil {
 		slog.Error("upstream-share: connect failed",
@@ -767,10 +802,13 @@ func (u *UpstreamShareActor) connectRemote() {
 	// Subscribe to subscriber join notifications so we can immediately push
 	// current restrictions when a remote viewer/controller connects.
 	u.subscribeSubscriberNotifications()
+	u.subscribeSharePresence()
 
 	// Answer .buffer requests so subscribers can hydrate historical per-mode
 	// output (shell/ai/chat/rysh) on connect.
 	u.subscribeBufferRequests()
+	u.subscribeServerStop()
+	u.subscribeRouteProbe()
 
 	// Answer .fs file-browse requests for the life of the connection. File
 	// browsing is always enabled; AllowAbsolute (from restrictions) only widens
@@ -802,6 +840,7 @@ func (u *UpstreamShareActor) stopForReadOnlyKey() {
 		u.bufferSub = nil
 	}
 	u.unsubscribeFileBrowse()
+	u.endSelfShare("read_only_key")
 	u.connected = false
 	if u.remoteNC != nil {
 		u.remoteNC.Close()
@@ -829,6 +868,10 @@ func (u *UpstreamShareActor) disconnectRemote() {
 		u.bufferSub = nil
 	}
 	u.unsubscribeFileBrowse()
+	for _, sub := range u.probeSubs {
+		_ = sub.Unsubscribe()
+	}
+	u.probeSubs = nil
 	if u.remoteNC != nil {
 		u.publishRemoteStatus("disconnected")
 		_ = u.remoteNC.Drain()
@@ -967,6 +1010,8 @@ func (u *UpstreamShareActor) layoutLoop() {
 			}
 			u.actorSystem.Root.Send(u.selfPID, &reconcileMirrorPanesMsg{PaneIDs: ids})
 		}
+		// SC-C4 part C: the sharer's focus for viewers who follow.
+		u.maybePublishFocus(doc.Tab.ActivePaneID, seen)
 
 		// Tick faster while an interactive program is on screen so the mirrored
 		// VT stays responsive; fall back to the slow cadence otherwise.
@@ -1577,6 +1622,34 @@ func (u *UpstreamShareActor) unregisterShare() {
 	_ = u.remoteNC.Flush() // Force immediate delivery
 }
 
+// shareCommandSenderHeader is the header rysh-server stamps on every share
+// command with the user it vouches for (rysh-server internal/service
+// ShareCommandSenderHeader; P3c-3).
+const shareCommandSenderHeader = "Rysh-Share-Sender"
+
+// remoteShareCommand parses one inbound share command. The sender is the user
+// rysh-server vouches for in shareCommandSenderHeader (P3c-3, security-lead
+// HF-3): the payload's sender_id is the client's word and is dropped, and a
+// command without the header (an older server) has an unknown sender ("").
+// SenderName stays display-only.
+func remoteShareCommand(nMsg *nats.Msg, shareID string) (*msg.MsgUpstreamCommand, error) {
+	var cmd msg.MsgUpstreamCommand
+	if err := json.Unmarshal(nMsg.Data, &cmd); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cmd.CommandType) == "" {
+		// Not a command (RT-2, ledger 366): e.g. a buffer reply a member
+		// pointed at this subject through a reply-to field.
+		return nil, errors.New("share command without a command_type")
+	}
+	cmd.ShareID = shareID
+	cmd.SenderID = ""
+	if nMsg.Header != nil {
+		cmd.SenderID = nMsg.Header.Get(shareCommandSenderHeader)
+	}
+	return &cmd, nil
+}
+
 // subscribeRemoteCommands subscribes to the remote command subject (control mode).
 func (u *UpstreamShareActor) subscribeRemoteCommands() {
 	if u.remoteNC == nil {
@@ -1586,24 +1659,24 @@ func (u *UpstreamShareActor) subscribeRemoteCommands() {
 	subject := fmt.Sprintf("ws.%s.share.%s.command", u.workspace, u.shareID)
 
 	sub, err := u.remoteNC.Subscribe(subject, func(nMsg *nats.Msg) {
-		var cmd msg.MsgUpstreamCommand
-		if err := json.Unmarshal(nMsg.Data, &cmd); err != nil {
+		cmd, err := remoteShareCommand(nMsg, u.shareID)
+		if err != nil {
 			slog.Warn("upstream-share: invalid command message",
 				"shareID", u.shareID, "err", err)
 			return
 		}
-		cmd.ShareID = u.shareID
 
 		// Forged-API invocation (phase 2b) needs the NATS reply subject so the
 		// op result can be returned to the caller; handle it here (in the
 		// subscription goroutine, off the actor mailbox) where nMsg is available.
-		if cmd.CommandType == "invoke_op" {
-			u.handleInvokeOp(&cmd, nMsg.Reply)
+		// A session share never runs one: handleRemoteCommand refuses it (R-6).
+		if cmd.CommandType == "invoke_op" && u.entityType != selfShareEntityType {
+			u.handleInvokeOp(cmd, nMsg.Reply)
 			return
 		}
 
 		// Route to the local pane via the publisher.
-		u.handleRemoteCommand(&cmd)
+		u.handleRemoteCommand(cmd)
 	})
 	if err != nil {
 		slog.Error("upstream-share: subscribe commands failed",
@@ -1667,6 +1740,9 @@ func (u *UpstreamShareActor) subscribeSubscriberNotifications() {
 
 // handleRemoteCommand validates and routes an inbound command from a remote user.
 func (u *UpstreamShareActor) handleRemoteCommand(cmd *msg.MsgUpstreamCommand) {
+	if u.entityType == selfShareEntityType && !u.relayAdmits(cmd) {
+		return
+	}
 	if u.mode != "control" {
 		slog.Warn("upstream-share: command rejected (view-only mode)",
 			"shareID", u.shareID, "sender", cmd.SenderID)
@@ -1863,6 +1939,14 @@ func (u *UpstreamShareActor) handleTabOp(cmd *msg.MsgUpstreamCommand) {
 // the source pane's PTY so the running application re-renders at the
 // subscriber's terminal dimensions. This bypasses command allow/block lists
 // since it's a display-only operation, not a shell command.
+// maxRemoteResizeRows / maxRemoteResizeCols bound the size a controlling
+// subscriber may ask the source PTY for (P3c-2, ledger 358): far above any real
+// screen, far below the PTY ioctl's 16-bit fields.
+const (
+	maxRemoteResizeRows = 1000
+	maxRemoteResizeCols = 1000
+)
+
 func (u *UpstreamShareActor) handleRemoteResize(cmd *msg.MsgUpstreamCommand) {
 	var dims struct {
 		Rows int `json:"rows"`
@@ -1874,7 +1958,7 @@ func (u *UpstreamShareActor) handleRemoteResize(cmd *msg.MsgUpstreamCommand) {
 		u.sendCommandAck(cmd.CommandID, false, "invalid resize payload")
 		return
 	}
-	if dims.Rows <= 0 || dims.Cols <= 0 {
+	if dims.Rows <= 0 || dims.Cols <= 0 || dims.Rows > maxRemoteResizeRows || dims.Cols > maxRemoteResizeCols {
 		u.sendCommandAck(cmd.CommandID, false, "invalid dimensions")
 		return
 	}
@@ -2662,4 +2746,23 @@ func (u *UpstreamShareActor) publishRemoteStatus(status string) {
 
 	_ = u.remoteNC.Publish(subject, data)
 	_ = u.remoteNC.Flush() // Force immediate delivery over WebSocket
+}
+
+// subscribeSharePresence relays the server's presence for this share to local
+// clients (the sharer's own desktop header), with the share's local pane ids.
+// The server is the only publisher on .presence. SC-C4 part C.
+func (u *UpstreamShareActor) subscribeSharePresence() {
+	if u.remoteNC == nil || u.pub == nil {
+		return
+	}
+	subject := fmt.Sprintf("ws.%s.share.%s.presence", u.workspace, u.shareID)
+	_ = myUserID(u.config) // start learning our own user id before presence arrives
+	if _, err := u.remoteNC.Subscribe(subject, func(m *nats.Msg) {
+		u.noteRelayPresence(m.Data)
+		ids := append([]string(nil), u.paneIDs...)
+		_ = u.pub.Send(msg.T("share", "presence"), &msg.MsgSharePresenceEvent{ShareID: u.shareID, PaneIDs: ids,
+			Presence: append([]byte(nil), m.Data...), MeUserID: myUserID(u.config)})
+	}); err != nil {
+		slog.Warn("upstream-share: subscribe presence failed", "shareID", u.shareID, "err", err)
+	}
 }

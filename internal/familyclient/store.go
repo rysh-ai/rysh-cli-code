@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // TokenStore is the file `rysh family login` writes: one entry per server,
@@ -17,7 +19,7 @@ import (
 // already uses (<rysh dir>/family/auth.json), mode 0600 in a 0700 directory.
 //
 // rysh-server's existing upstream credential (`[upstream] api_key`, a
-// workspace key) is not accepted by the JWT-only /api/family routes, so the
+// workspace key) is not accepted by the JWT-only /api/mates routes, so the
 // family commands keep their own user session here.
 type TokenStore struct {
 	Path string
@@ -66,32 +68,15 @@ func (s *TokenStore) load() (storeFile, error) {
 
 func (s *TokenStore) save(f storeFile) error {
 	dir := filepath.Dir(s.Path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 		return err
 	}
-	_ = os.Chmod(dir, 0o700)
+	_ = privfile.TightenDir(dir)
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".auth-*.json")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name) // no-op after the rename
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, s.Path)
+	return privfile.WriteFile(s.Path, append(b, '\n'))
 }
 
 // DefaultServer is the server the last login used ("" if none).

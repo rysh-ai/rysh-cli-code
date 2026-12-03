@@ -3,11 +3,13 @@
 package provider
 
 import (
+	"context"
 	"strings"
 
 	sharedprovider "github.com/rysh-ai/rysh-cli-shared/provider"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Type aliases — these ARE the rysh-shared/provider types.
@@ -163,6 +165,10 @@ func IsKnownProviderName(name string) bool {
 // This is the single seam the agentic setup uses so a new provider needs no
 // orchestrator changes.
 func NewAgenticProvider(cfg config.Config) AgenticProvider {
+	// SC-E9 / ledger 434 E9-3: rysh's own gateway is a rysh server.
+	if err := localonly.CheckURL("model provider", providerEndpoint(cfg)); err != nil {
+		return &refusedProvider{name: cfg.ProviderName, err: err}
+	}
 	switch strings.ToLower(strings.TrimSpace(cfg.ProviderName)) {
 	case "openai", "ollama", "gemini":
 		return NewOpenAIAgenticProvider(cfg)
@@ -171,4 +177,34 @@ func NewAgenticProvider(cfg config.Config) AgenticProvider {
 	default: // "", "claude", "anthropic", "claude-agentic"
 		return NewClaudeAgenticProvider(cfg)
 	}
+}
+
+// providerEndpoint is the endpoint NewAgenticProvider would call.
+func providerEndpoint(cfg config.Config) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.ProviderName)) {
+	case "openai", "ollama", "gemini":
+		_, apiURL, _ := openAIFamilyDefaults(cfg.ProviderName, cfg.APIURL, cfg.DefaultModel)
+		return apiURL
+	case "claude-cli":
+		return ""
+	}
+	if cfg.APIURL == "" {
+		return config.DefaultAnthropicAPIURL
+	}
+	return cfg.APIURL
+}
+
+// refusedProvider answers every call with the local-only refusal: it never
+// makes a request.
+type refusedProvider struct {
+	name string
+	err  error
+}
+
+func (r *refusedProvider) Name() string { return r.name }
+
+func (r *refusedProvider) Complete(context.Context, string) (string, error) { return "", r.err }
+
+func (r *refusedProvider) CompleteWithTools(context.Context, []ConversationTurn, []ToolSpec, string) (*sharedprovider.AgenticResponse, error) {
+	return nil, r.err
 }

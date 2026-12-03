@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	pc "github.com/rysh-ai/rysh-cli-shared/peercoord"
 	"github.com/rysh-ai/rysh-cli-code/internal/peer"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 func validName(s string) bool { return pc.ValidName(s) }
@@ -618,7 +618,7 @@ func (r *Runtime) Command(ctx context.Context, workspace, pane string, args []st
 	return resp, err
 }
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := safegit.Command(ctx, append([]string{"-C", dir}, args...)...)
 	b, e := cmd.CombinedOutput()
 	if e != nil {
 		return "", fmt.Errorf("git: %s", strings.TrimSpace(string(b)))

@@ -234,12 +234,12 @@ func (a *applier) apply(m Manifest) (*Result, error) {
 			}
 			touched[av.ID] = true
 		}
-		prof, err := a.profile("get", pid, "")
+		prof, err := a.profile("get", pid, nil, "")
 		if err != nil {
 			return nil, err
 		}
-		if !profileMatches(prof, av.Prompt) {
-			if _, err := a.profile("set", pid, av.Prompt); err != nil {
+		if !profileMatches(prof, ToolsFor(av.Kind), av.Prompt) {
+			if _, err := a.profile("set", pid, ToolsFor(av.Kind), av.Prompt); err != nil {
 				return nil, err
 			}
 			touched[av.ID] = true
@@ -326,12 +326,12 @@ func (a *applier) retire(p pane, fleetName string, fl *fleet.Fleet) (closed bool
 	// them. It is replaced by the inert retired profile instead — the same
 	// three family tools, and a prompt that carries no persona — so the
 	// avatar's prompt text leaves the disk even when the pane is closed.
-	prof, err := a.profile("get", p.ID, "")
+	prof, err := a.profile("get", p.ID, nil, "")
 	if err != nil {
 		return false, err
 	}
-	if !profileMatches(prof, RetiredPrompt) {
-		if _, err := a.profile("set", p.ID, RetiredPrompt); err != nil {
+	if !profileMatches(prof, Tools, RetiredPrompt) {
+		if _, err := a.profile("set", p.ID, Tools, RetiredPrompt); err != nil {
 			return false, err
 		}
 	}
@@ -435,25 +435,25 @@ func givenNames(m Manifest, avatarPane map[string]string, panes []pane) map[stri
 	return out
 }
 
-func profileMatches(p *msg.MsgCLIPaneProfileReply, prompt string) bool {
-	return p != nil && toolsExact(p.Tools) && p.HasPrompt && p.PromptErr == "" && p.Prompt == prompt
+func profileMatches(p *msg.MsgCLIPaneProfileReply, want []string, prompt string) bool {
+	return p != nil && toolsExact(p.Tools, want) && p.HasPrompt && p.PromptErr == "" && p.Prompt == prompt
 }
 
-// toolsExact: the allow-list is exactly Tools (order free, no extras).
-func toolsExact(tools []string) bool {
-	if len(tools) != len(Tools) {
+// toolsExact: the allow-list is exactly want (order free, no extras).
+func toolsExact(tools, want []string) bool {
+	if len(tools) != len(want) {
 		return false
 	}
 	set := map[string]bool{}
 	for _, t := range tools {
 		set[t] = true
 	}
-	for _, t := range Tools {
+	for _, t := range want {
 		if !set[t] {
 			return false
 		}
 	}
-	return len(set) == len(Tools)
+	return len(set) == len(want)
 }
 
 func memberMatches(m fleet.Member, av Avatar) bool {
@@ -507,13 +507,13 @@ func (a *applier) check(m Manifest, avatarPane, names map[string]string, retired
 		if p.GivenName != names[av.ID] {
 			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s is named %q, want %q", av.ID, pid, p.GivenName, names[av.ID]))
 		}
-		prof, err := a.profile("get", pid, "")
+		prof, err := a.profile("get", pid, nil, "")
 		if err != nil {
 			return nil, err
 		}
 		switch {
-		case !toolsExact(prof.Tools):
-			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s allows %v, want exactly %v", av.ID, pid, prof.Tools, Tools))
+		case !toolsExact(prof.Tools, ToolsFor(av.Kind)):
+			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s allows %v, want exactly %v", av.ID, pid, prof.Tools, ToolsFor(av.Kind)))
 		case !prof.HasPrompt || prof.PromptErr != "":
 			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s has no readable prompt (%s)", av.ID, pid, prof.PromptErr))
 		case prof.Prompt != av.Prompt:
@@ -532,11 +532,11 @@ func (a *applier) check(m Manifest, avatarPane, names map[string]string, retired
 			problems = append(problems, fmt.Sprintf("retired pane %.8s still claims avatar %s", pid, p.Meta[MetaAvatarID]))
 		}
 		// N1: a retired pane left open stays family-only.
-		prof, err := a.profile("get", pid, "")
+		prof, err := a.profile("get", pid, nil, "")
 		if err != nil {
 			return nil, err
 		}
-		if !toolsExact(prof.Tools) {
+		if !toolsExact(prof.Tools, Tools) {
 			problems = append(problems, fmt.Sprintf("retired pane %.8s allows %v, want exactly %v", pid, prof.Tools, Tools))
 		}
 	}
@@ -669,11 +669,12 @@ func (a *applier) newPane(before []pane) (string, []pane, error) {
 	}
 }
 
-// profile runs one MsgCLIPaneProfile op ("get", "set" with prompt, "clear").
-func (a *applier) profile(op, pane, prompt string) (*msg.MsgCLIPaneProfileReply, error) {
+// profile runs one MsgCLIPaneProfile op ("get", "set" with tools and
+// prompt, "clear").
+func (a *applier) profile(op, pane string, tools []string, prompt string) (*msg.MsgCLIPaneProfileReply, error) {
 	req := &msg.MsgCLIPaneProfile{Op: op, PaneID: pane}
 	if op == "set" {
-		req.Tools = append([]string(nil), Tools...)
+		req.Tools = append([]string(nil), tools...)
 		req.Prompt = prompt
 	}
 	reply, err := a.request(msg.T("ws", "inbox"), req)

@@ -27,7 +27,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,10 +133,18 @@ func Plan(t Target, isSocket func(string) bool) (Route, error) {
 		}
 		if t.PGID > 0 {
 			for _, dir := range SocketDirs() {
-				if p := filepath.Join(dir, strconv.Itoa(t.PGID)+".sock"); isSocket(p) {
+				// path.Join: Claude Code's socket dirs are POSIX paths on
+				// every OS (WIN-P P4); filepath.Join turned them into \tmp\... on Windows.
+				if p := path.Join(dir, strconv.Itoa(t.PGID)+".sock"); isSocket(p) {
 					return Route{RouteClaudeInbox, p}, nil
 				}
 			}
+		}
+		if r, ok, err := planOpenCode(t, meta); err != nil || ok {
+			return r, err
+		}
+		if r, ok := planCodexSteer(t, meta); ok {
+			return r, nil
 		}
 		if id := strings.TrimSpace(meta[MetaCodexSession]); id != "" && isCodex(t) {
 			return Route{RouteCodexQueue, id}, nil

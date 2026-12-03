@@ -42,6 +42,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 const (
@@ -118,24 +119,7 @@ func claudeAccountActiveScope() string {
 // writeFileAtomic writes data to path at 0600 by rename, so exec-clean never
 // reads a half-written token.
 func writeFileAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp) // no-op after a successful rename
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return privfile.WriteFile(path, data)
 }
 
 // claudeAccountWrite makes account (read from scope) active with token.
@@ -144,10 +128,10 @@ func claudeAccountWrite(account, scope, token string) error {
 	if dir == "" {
 		return fmt.Errorf("HOME is not set, so there is nowhere to keep the active account")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(dir); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := privfile.TightenDir(dir); err != nil {
 		return err
 	}
 	// Never let the directory reach a git repository by accident.
@@ -318,8 +302,11 @@ func (w *WorkspaceActor) handleClaudeAccount(out *strings.Builder, paneID string
 		claudeAccountUsage(out)
 		return fmt.Errorf("##claude account: unknown subcommand %q", sub)
 	}
+	if w.proxyServer != nil && w.proxyServer.FollowsClaudeAccount() {
+		fmt.Fprintf(out, "  claudes routed through the governance proxy (%s) switch on their next request — no restart\n", w.proxyServer.BaseURL())
+	}
 	if !restart {
-		fmt.Fprintf(out, "  running claudes keep the account they started with; new launches and restores get the new one\n")
+		fmt.Fprintf(out, "  claudes outside the proxy keep the account they started with; new launches and restores get the new one\n")
 		fmt.Fprintf(out, "  add %s to restart idle rysh-launched claudes now (conversations are resumed)\n", claudeAccountRestartFlag)
 		return nil
 	}

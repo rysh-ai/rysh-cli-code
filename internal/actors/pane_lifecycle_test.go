@@ -58,7 +58,9 @@ func TestPaneLifecycle_EventsCarryTheSandboxStamp(t *testing.T) {
 	p.noteProgramEvents(foregroundEvents("", "claude"))
 	p.setMeta(metaAgentSandbox, "")
 	p.noteProgramEvents(foregroundEvents("claude", ""))
-	applyBirthMeta(p, map[string]string{metaAgentSandbox: "strict"})
+	// Birth meta never carries the stamp (ledger 335 PM-1 drops reserved keys
+	// there); the third edge is a fresh stamp from ##claude --sandbox.
+	p.setMeta(metaAgentSandbox, "strict")
 	p.noteAttentionEdge("", "prompt")
 	if len(*got) != 3 || !(*got)[0].sandboxed || (*got)[1].sandboxed || !(*got)[2].sandboxed {
 		t.Fatalf("events: %+v", *got)

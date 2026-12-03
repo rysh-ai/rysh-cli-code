@@ -191,6 +191,10 @@ var controlSecretDir = func() (string, error) {
 	return filepath.Join(base, "rysh", "web-control"), nil
 }
 
+// ControlSecretDir is the folder a control-mode server writes its own secret
+// file to; the file browser refuses it (FS-1).
+func ControlSecretDir() (string, error) { return controlSecretDir() }
+
 // writeOwnControlSecret writes secret to a new 0600 file with a random name in
 // controlSecretDir (made 0700) and returns its path.
 func writeOwnControlSecret(secret string) (string, error) {
@@ -361,6 +365,56 @@ func loopbackHostPort(hostport string, port int) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// hostOK is hostGuard's rule. A forwarded request is not checked here: a
+// proxy (ngrok, nginx, tailscale serve) sets its own Host, a rebinding page
+// reaches the listener directly, and forwarded requests always need the
+// login. The loopback private listener keeps privateHostOK; the shared
+// listener, and a private one not bound to loopback, need bindHostOK.
+func (s *Server) hostOK(r *http.Request) bool {
+	if forwarded(r) {
+		return true
+	}
+	if arrivedShared(r) {
+		_, port := s.SharedAddr()
+		return bindHostOK(r.Host, port)
+	}
+	s.mu.Lock()
+	loop, port := s.privateLoopback, s.privatePort
+	s.mu.Unlock()
+	if loop {
+		return loopbackHostPort(r.Host, port)
+	}
+	return bindHostOK(r.Host, port)
+}
+
+// bindHostOK reports whether hostport names this machine with exactly port:
+// an IP literal (a rebinding page always has a hostname, never a literal),
+// localhost, or this machine's hostname (its short form and <name>.local
+// too). A Host with no port passes only when the listener is on 80.
+func bindHostOK(hostport string, port int) bool {
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		h, p = hostport, "80"
+	}
+	if p != strconv.Itoa(port) || h == "" {
+		return false
+	}
+	if net.ParseIP(strings.Trim(h, "[]")) != nil || strings.EqualFold(h, "localhost") {
+		return true
+	}
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return false
+	}
+	short, _, _ := strings.Cut(name, ".")
+	for _, ok := range []string{name, short, short + ".local"} {
+		if strings.EqualFold(h, ok) {
+			return true
+		}
+	}
+	return false
 }
 
 // wsOriginAllowed is the /ws CheckOrigin.

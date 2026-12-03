@@ -13,6 +13,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/bus"
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // closedLoopbackPort reserves and frees a loopback port so a later dial to it is
@@ -65,6 +66,7 @@ func newSecretStoreOverBus(t *testing.T) *namedStore {
 // It does not connect to a live IMAP/SMTP server (that needs real credentials);
 // it proves the secret -> humanoid wiring, which is what tab scoping governs.
 func TestEmailHumanoidTabSecretsEndToEnd(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	exampleAbs, err := filepath.Abs(filepath.Join("..", "..", "examples", "humanoids", "email-manager.md"))
 	if err != nil {
 		t.Fatalf("abs path: %v", err)

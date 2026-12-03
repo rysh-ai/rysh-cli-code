@@ -27,6 +27,7 @@ func TestBusTokenDirsAreAlwaysHidden(t *testing.T) {
 }
 
 func TestMacOSDeniesTheBusTokenDir(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, nil)

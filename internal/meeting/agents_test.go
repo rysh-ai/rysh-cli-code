@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // recorder is a fake executor per agent: it records who answered what.
@@ -431,7 +433,7 @@ func TestMeetingAgentToolTurnAuditAndStop(t *testing.T) {
 	if json.Unmarshal([]byte(lines[3]), &e) != nil || e.Status != "error" {
 		t.Fatalf("stopped entry %+v", e)
 	}
-	if info, _ := os.Stat(audit); info.Mode().Perm() != 0o600 {
+	if info, _ := os.Stat(audit); wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Fatalf("audit mode %v", info.Mode())
 	}
 }

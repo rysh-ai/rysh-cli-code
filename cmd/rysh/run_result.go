@@ -24,8 +24,8 @@ package main
 //     is excluded — use --worktree (fresh, clean tree) for exact attribution.
 
 import (
+	"context"
 	"fmt"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +34,7 @@ import (
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // runCollector accumulates a run's observable facts. Safe for concurrent use:
@@ -210,7 +211,7 @@ func (c *runCollector) CostMicroUSD() int64 {
 // false when dir is not inside a git work tree (or git is unavailable), in
 // which case files_changed cannot be honestly derived and stays empty.
 func gitStatusSnapshot(dir string) (state map[string]string, ok bool) {
-	out, err := exec.Command("git", "-C", dir, "status", "--porcelain", "-z").Output()
+	out, err := safegit.Command(context.Background(), "-C", dir, "status", "--porcelain", "-z").Output()
 	if err != nil {
 		return nil, false
 	}

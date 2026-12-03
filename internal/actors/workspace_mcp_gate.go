@@ -11,9 +11,10 @@ package actors
 // central document, merged strictest-wins), and the fail-closed block state.
 // A second copy loaded by the MCP process could disagree with it.
 //
-// The verdict is binary. A call a rule gates is REFUSED, never auto-approved
-// and never turned into an approval prompt: there is no human on the far side
-// of an MCP client to answer one, and a prompt nobody answers is a hang.
+// A call a rule gates is REFUSED, never auto-approved. It becomes an approval
+// prompt only when the call asks to wait (T3-5b, workspace_mcp_approval.go):
+// the human answering is the one in the session, never the MCP client, and a
+// prompt nobody answers is a deny after a bounded wait.
 
 import (
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/meeting"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
@@ -84,6 +86,9 @@ func (w *WorkspaceActor) handleCLIMCPGate(m *msg.MsgCLIMCPGate) *msg.MsgCLIRespo
 		return &msg.MsgCLIResponse{OK: false, Error: "empty MCP gate request"}
 	}
 	reason, rule := evaluateMCPGate(w.policy, m)
+	if reason == "" {
+		reason, rule = mcpBrowserGate(w.browsers(), m)
+	}
 	caller := strings.TrimSpace(m.Caller)
 	if caller == "" {
 		caller = "mcp"
@@ -107,6 +112,30 @@ func (w *WorkspaceActor) handleCLIMCPGate(m *msg.MsgCLIMCPGate) *msg.MsgCLIRespo
 		return &msg.MsgCLIResponse{OK: false, Error: "policy: " + reason}
 	}
 	return &msg.MsgCLIResponse{OK: true}
+}
+
+// mcpBrowserToolPrefix names the MCP browser tools (internal/mcpserve
+// browser.go, design 120 B-3).
+const mcpBrowserToolPrefix = "browser_"
+
+// mcpBrowserGate refuses an MCP browser tool unless the target — the pane the
+// MCP server is bound to — has a pane browser in this process.
+func mcpBrowserGate(reg *browserpane.Registry, m *msg.MsgCLIMCPGate) (reason, rule string) {
+	if !strings.HasPrefix(strings.TrimSpace(m.Tool), mcpBrowserToolPrefix) {
+		return "", ""
+	}
+	pane := strings.TrimSpace(m.Target)
+	if pane == "" || !reg.Has(pane) {
+		return "pane " + pane + " has no pane browser — open it first (##web headless on, or the web pane in the web UI)", "browser.pane"
+	}
+	return "", ""
+}
+
+func (w *WorkspaceActor) browsers() *browserpane.Registry {
+	if w.browserReg != nil {
+		return w.browserReg
+	}
+	return browserpane.Default
 }
 
 func (w *WorkspaceActor) mcpAuditPath() string {

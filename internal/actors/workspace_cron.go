@@ -67,10 +67,18 @@ func (w *WorkspaceActor) startCron() {
 // cronRestore runs once the persisted list has been loaded: sync recipe
 // schedules, recompute next-run times (no backfill), and write the result back.
 func (w *WorkspaceActor) cronRestore() {
+	// The first load of the daemon's life may heal an EMPTY list from the
+	// session manifest (session-persist): the 11-12 reload lost every job.
+	if !w.cronHealDone {
+		w.cronHealDone = true
+		w.healCronFromManifest()
+	}
 	// Recipe-schedule sync: recipes carrying a `schedule:` key get their
 	// auto-<kind>-<name> cron job upserted; jobs whose recipe was deleted are
 	// removed. Recipes without the key are untouched (purely on-demand).
 	w.syncRecipeSchedules()
+	// Role tasks (G15b): role.tasks in humanoid skill files.
+	w.syncRoleTasks()
 	now := w.cronClock()
 	for _, j := range w.cron.jobs {
 		if j.Enabled {
@@ -139,6 +147,11 @@ func (w *WorkspaceActor) handleCronTick(ctx actor.Context) {
 		slog.Info("cron: persisted jobs loaded after retry", "jobs", len(w.cron.jobs))
 		w.cronRestore()
 	}
+	// WT-3: the job list can come with the repository (a shipped .rysh/nats
+	// store or session manifest); no job fires until the workspace is trusted.
+	if w.cfg.WorkspaceUntrusted {
+		return
+	}
 	now := w.cronClock()
 	changed := false
 	for _, j := range w.cron.jobs {
@@ -159,11 +172,17 @@ func (w *WorkspaceActor) handleCronTick(ctx actor.Context) {
 	if changed {
 		w.cronPersist()
 	}
+	// The session manifest follows the session at minute granularity.
+	w.maybeWriteManifest()
 }
 
 // fireCronJob resolves the job's target pane, routes its input through the
 // normal dispatch, and records a run entry.
 func (w *WorkspaceActor) fireCronJob(ctx actor.Context, j *cron.Job) {
+	if j.Mode == cronModeRole {
+		w.fireRoleTask(j)
+		return
+	}
 	paneID := w.cronResolveTarget(j.Target)
 	if paneID == "" {
 		j.RecordRun(cron.Run{At: w.cronClock(), Status: cron.StatusError, Note: "target pane not found: " + j.Target})

@@ -20,6 +20,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
 )
 
@@ -123,6 +124,9 @@ func (w *WhatsAppAdapter) relaySubject(suffix string) string {
 // startRelay dials the upstream server and subscribes this session to its
 // workspace's inbound traffic. No local listener is bound.
 func (w *WhatsAppAdapter) startRelay(ctx context.Context) error {
+	if err := localonly.Check("upstream"); err != nil {
+		return fmt.Errorf("whatsapp relay: %w", err)
+	}
 	cfg := w.config
 	w.mu.Lock()
 	w.relayStopping = false

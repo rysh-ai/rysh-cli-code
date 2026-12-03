@@ -26,6 +26,12 @@ import (
 // doorRouter is router() with the door posture set explicitly: control mode
 // and whether the private listener is bound to loopback.
 func doorRouter(creds *Credentials, control, loopback bool) *gin.Engine {
+	r, _ := doorRouterS(creds, control, loopback)
+	return r
+}
+
+// doorRouterS is doorRouter that also returns its server.
+func doorRouterS(creds *Credentials, control, loopback bool) (*gin.Engine, *Server) {
 	gin.SetMode(gin.TestMode)
 	s := &Server{creds: creds, control: control, privateLoopback: loopback,
 		privatePort: doorPort, controlSecret: handoverSecret()}
@@ -36,7 +42,7 @@ func doorRouter(creds *Credentials, control, loopback bool) *gin.Engine {
 	r.GET("/health", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	r.GET("/ws", func(c *gin.Context) { c.String(http.StatusOK, "ws") })
 	r.GET("/api/env", func(c *gin.Context) { c.String(http.StatusOK, "env") })
-	return r
+	return r, s
 }
 
 // doorPort is doorRouter's private port; doWith sends a loopback Host for it.
@@ -111,11 +117,11 @@ func TestPrivateDoor_ControlModeOffLoopbackIsGated(t *testing.T) {
 // is treated as shared, so it needs the login even in control mode.
 func TestPrivateDoor_ForwardedRequestNeedsTheLogin(t *testing.T) {
 	creds := testCreds(t)
-	tok, err := signJWT(creds.SigningKey(), creds.Username, time.Now(), AccessTokenTTL)
+	r, s := doorRouterS(creds, true, true)
+	tok, err := deviceJWT(s, creds, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := doorRouter(creds, true, true)
 	for _, h := range []map[string]string{
 		{"X-Forwarded-For": "203.0.113.7"},
 		{"X-Real-IP": "203.0.113.7"},

@@ -628,10 +628,19 @@ func (w *WorkspaceActor) cmdAutoRun(out *strings.Builder, paneID string, spec au
 		prompt = contextPrefix + "\n\n" + prompt
 	}
 
+	// G14: a plan: block routes the run through the planner seat.
+	plan, planOn, ok := w.autoPlanFor(out, spec.label, a, spec.loopDef(w))
+	if !ok {
+		return
+	}
+
 	// --dry-run: print the fully-resolved plan and change nothing (no loop
 	// superseded, no dir created, no budget armed, nothing dispatched).
 	if ov.dryRun {
 		w.printDryRun(out, spec.label, a, runtimeArgs, target, workdir, outputDir, prompt, ov, spec.stepDef(w), spec.loopDef(w))
+		if planOn {
+			fmt.Fprintf(out, "[%s] plan: planner %s plans at most %d steps; each runs on the %s's own model\n", spec.label, plan.Model, plan.MaxSteps, spec.label)
+		}
 		return
 	}
 
@@ -652,6 +661,20 @@ func (w *WorkspaceActor) cmdAutoRun(out *strings.Builder, paneID string, spec au
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		fmt.Fprintf(out, "\n[%s] could not prepare results dir %q: %v\n", spec.label, outputDir, err)
 		w.failRysh("could not prepare results dir %q: %v", outputDir, err)
+		return
+	}
+
+	// G14 routed run: the planner turns the prompt into steps and the plan
+	// actor rearms and dispatches one step at a time — nothing goes out here.
+	if planOn {
+		w.registerAutoRun(spec.label, a.Name, execID, runtimeArgs, false)
+		fmt.Fprintf(out, "\n[%s] running automation %q (planner/worker)\n", spec.label, a.Name)
+		fmt.Fprintf(out, "[%s] results dir: %s (view: ##auto %s results %s)\n",
+			spec.label, outputDir, spec.label, webauto.SanitizeName(name))
+		w.registerEachQueue(out, spec.label, a.Name, execID, paneID, false, ov)
+		w.startAutoPlan(out, spec.label, a.Name, execID, paneID, outputDir, prompt, a, spec.loopDef(w), plan,
+			w.loopRearmFunc(execID, a, runtimeArgs, outputDir, ov, spec.stepDef(w), spec.loopDef(w)),
+			w.loopDispatchFor(spec, paneID, target))
 		return
 	}
 

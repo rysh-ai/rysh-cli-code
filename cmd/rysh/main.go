@@ -15,8 +15,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"github.com/rysh-ai/rysh-cli-code/internal/agentcli"
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
+	"github.com/rysh-ai/rysh-cli-code/internal/usagehist"
 	"github.com/rysh-ai/rysh-cli-code/internal/web"
 	"strings"
 	"sync"
@@ -67,6 +69,17 @@ func main() {
 	// discover a daemon or log — it is typed in front of every agent launch.
 	if len(os.Args) > 1 && os.Args[1] == "exec-clean" {
 		os.Exit(agentenv.Main(os.Args[2:], os.Environ(), os.Stdout, os.Stderr, agentenv.SysExec))
+	}
+	// N3-CX Codex: ##codex --steerable types codex-host behind codex's static
+	// scrub; it starts the supervised app-server and execs the TUI on it. Like
+	// exec-clean: no config, no daemon, no log.
+	if len(os.Args) > 1 && os.Args[1] == "codex-host" {
+		os.Exit(agentenv.CodexHostMain(os.Args[2:], os.Environ(), os.Stderr, agentenv.SysExec))
+	}
+	// T3-1: rysh's ACP client for one agent (##acp types it behind
+	// exec-clean). Like exec-clean: no config, no daemon, no log.
+	if len(os.Args) > 1 && os.Args[1] == "acp" {
+		os.Exit(runACPMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	// The two ends of a network: proxy sandbox's bridge (gap01 slice 2). Like
 	// exec-clean: no config, no daemon, no log.
@@ -178,7 +191,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 			if restart {
 				// Ask before killing live work — a restart takes every pane's
 				// PTY with it (see upgrade_guard.go).
-				if err := upgradeDaemon(sessionName, rec, force); err != nil {
+				if err := upgradeDaemon(store, sessionName, rec, force); err != nil {
 					return fmt.Errorf("upgrade: %w", err)
 				}
 				// fall through to spawn a fresh daemon below
@@ -195,7 +208,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 			return err
 		}
 		defer h.cleanup()
-		rec, err := waitForSession(store, sessionName, 10*time.Second, h)
+		rec, err := waitForSession(store, sessionName, daemonStartTimeout(), h)
 		if err != nil {
 			return daemonStartError(sessionName, err)
 		}
@@ -258,7 +271,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 				return derr
 			}
 			if restart {
-				if err := upgradeDaemon(args[1], rec, force); err != nil {
+				if err := upgradeDaemon(store, args[1], rec, force); err != nil {
 					return fmt.Errorf("upgrade: %w", err)
 				}
 				// fall through to spawn a fresh daemon below
@@ -276,7 +289,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 			return serr
 		}
 		defer h.cleanup()
-		rec, err = waitForSession(store, args[1], 10*time.Second, h)
+		rec, err = waitForSession(store, args[1], daemonStartTimeout(), h)
 		if err != nil {
 			return daemonStartError(args[1], err)
 		}
@@ -318,6 +331,8 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		return runRegistryUpdate(cfg, args[1:])
 	case "list-packages":
 		return runRegistryList(cfg)
+	case "uninstall":
+		return runRegistryUninstall(cfg, args[1:])
 	case "eval":
 		return runEval(cfg, configPath, args[1:])
 	case "run":
@@ -369,6 +384,15 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 
 	case "send":
 		// rysh send <session-name> <input> [--pane <pane-id>] [--mode shell|prompt]
+		// With --host <ssh-host> it runs on another machine over ssh (SC-E10).
+		if sendHasHost(args) {
+			code, serr := runRemoteSend(args, os.Stdout, os.Stderr)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), serr)
+			}
+			os.Exit(code)
+			return nil
+		}
 		if len(args) < 3 {
 			return errors.New(progname.Rewrite("usage: rysh send <session-name> <input> [--pane <pane-id>] [--mode shell|prompt]"))
 		}
@@ -386,6 +410,29 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// rysh notify test — one synthetic needs-you alert through the
 		// configured sinks (gap02 / G6).
 		return runNotifyCmd(cfg, args, os.Stdout)
+
+	case "agents":
+		// rysh agents — Claude Code, Codex, OpenCode, Cursor's agent, Grok
+		// Build, Kiro, Antigravity, Pi, Muse Code and fx: installed, logged in,
+		// and how the proxy covers each (SC-E1, T3-1, T3-1b).
+		runAgentsCmd(context.Background(), os.Stdout, agentcli.DefaultDeps())
+		return nil
+
+	case "stop-all":
+		// rysh stop-all --host <ssh-host> — ##agents stop-all on another
+		// machine over ssh (SC-E3).
+		code, serr := runStopAllHost(args, os.Stdout, os.Stderr)
+		if serr != nil {
+			fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), serr)
+		}
+		os.Exit(code)
+		return nil
+
+	case "privacy":
+		// rysh privacy — local-only mode and every path to a rysh server
+		// (SC-E9). Names and states only.
+		runPrivacyCmd(cfg, os.Stdout)
+		return nil
 
 	case "service":
 		// rysh service install|uninstall|status — a launchd/systemd unit that
@@ -436,11 +483,11 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// fleet_cmd.go.
 		return runFleetCmd(cfg, args)
 
-	case "heymates", "family":
-		// rysh heymates ls|show|chat|watch|login|logout|serve|apply — heymates
-		// (design 093) from the terminal: a client of rysh-server's /api/family.
-		// See family_cmd.go. `family` is the old name, kept as an alias for one
-		// release (founder, 2026-11-01): the hosted runner still execs
+	case "mates", "heymates", "family":
+		// rysh mates ls|show|chat|watch|login|logout|serve|apply — heymates
+		// (design 093) from the terminal: a client of rysh-server's /api/mates.
+		// See family_cmd.go. `mates` is the name (hm-order-010); `heymates` and
+		// `family` stay working aliases: the hosted runner still execs
 		// `rysh_local family apply|serve` from a digest-pinned image.
 		return runFamilyCmd(cfg, args)
 
@@ -453,6 +500,21 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		return coord.RunAgent(args[1])
 	case "peer":
 		return runPeerCmd(cfg, args)
+
+	case "skills":
+		// rysh skills status|install|update|remove — the bundled rysh skills
+		// in ~/.claude/skills and the Codex skills dir (row SK). See
+		// skills_cmd.go.
+		return runSkillsCmd(cfg, args, os.Stdout)
+
+	case "usage":
+		// rysh usage history [--days 7|30|90 | --hours 24] [--by
+		// model|workspace|day] [--json] [--csv PATH] and rysh usage limits:
+		// this machine's own agent-harness usage records (design 096 H-4,
+		// T3-6), priced with the config's usage.pricing. See
+		// usage_history_cmd.go.
+		applyUsagePricing(cfg.Usage.Pricing)
+		return runUsageHistory(args, usagehist.DefaultOptions(), os.Stdout)
 
 	case "board":
 		// rysh board post [--as <pane-id>] -- <text> — post to the agents
@@ -515,6 +577,12 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 	case "screen":
 		// rysh screen --pane-id <p> [--json] — a pane's current screen rows.
 		return runScreenCmd(cfg, args)
+	case "keys":
+		// rysh keys --pane-id <p> --b64 <bytes> — raw keys into a pane.
+		return runKeysCmd(cfg, args)
+	case "chats":
+		// rysh chats search <query> [...] — search what was said (= ##search).
+		return runChatsCmd(cfg, args[1:])
 
 	case "web":
 		// rysh web start|stop <session> — design 007's top-level entry to the
@@ -599,13 +667,17 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 			return err
 		}
 		defer h.cleanup()
-		rec, err := waitForSession(store, sessionName, 10*time.Second, h)
+		rec, err := waitForSession(store, sessionName, daemonStartTimeout(), h)
 		if err != nil {
 			return err
 		}
 		if detached {
 			// Detached mode: leave the daemon running headlessly and return to
-			// the shell prompt without attaching a TUI.
+			// the shell prompt without attaching a TUI — once its workspace
+			// answers, so a script or ##command run next is not lost.
+			if err := waitForWorkspace(rec, daemonStartTimeout(), h); err != nil {
+				return err
+			}
 			fmt.Printf(progname.Rewrite("[created session %q in detached mode (PID %d); attach with \"rysh attach %s\"]\n"), sessionName, rec.PID, sessionName)
 			return nil
 		}
@@ -697,6 +769,12 @@ func runDaemon(cfg config.Config, logger *slog.Logger, configPath string) error 
 		sessionName = "default"
 	}
 	msg.SetSessionPrefix(sessionName)
+	// SC-C3: the hosted agent API's tool set (off unless upstream.agent_api).
+	wireAgentAPITools(cfg, sessionName)
+
+	// Row SK: the bundled rysh skills, on first run and after an upgrade, and
+	// RYSH_SKILLS_DIR for every pane — before any pane starts.
+	autoInstallSkills(cfg, logger)
 
 	// Make the session aware of where its configuration and rysh state live.
 	// cfg.ConfigFile / cfg.RyshDir were resolved during config.Load using the
@@ -771,18 +849,30 @@ func runDaemon(cfg config.Config, logger *slog.Logger, configPath string) error 
 	// rysh.config.yaml lives). It is reused as the cwd to respawn the daemon
 	// (session.SpawnDaemon). The pane working directory is per-workspace and is
 	// NOT the session Path.
+	// The bus's store, absolute, for sandboxes to hide (design 101 PM-3b):
+	// bus.New falls back to <cwd>/.rysh/nats when none is configured.
+	natsDataDir := cfg.NATS.DataDir
+	if natsDataDir == "" {
+		natsDataDir = filepath.Join(mustGetwd(), ".rysh", "nats")
+	}
+	if abs, aerr := filepath.Abs(natsDataDir); aerr == nil {
+		natsDataDir = abs
+	} else {
+		natsDataDir = ""
+	}
 	record := session.Record{
-		Name:       cfg.SessionName,
-		Path:       mustGetwd(),
-		State:      "detached",
-		PID:        os.Getpid(),
-		PIDStart:   selfStart(),
-		NATSPort:   b.ClientPort(),
-		Version:    daemonVer,
-		BinHash:    daemonHash,
-		ConfigFile: cfg.ConfigFile,
-		RyshDir:    cfg.RyshDir,
-		Source:     recordSource,
+		Name:        cfg.SessionName,
+		Path:        mustGetwd(),
+		State:       "detached",
+		PID:         os.Getpid(),
+		PIDStart:    selfStart(),
+		NATSPort:    b.ClientPort(),
+		NATSDataDir: natsDataDir,
+		Version:     daemonVer,
+		BinHash:     daemonHash,
+		ConfigFile:  cfg.ConfigFile,
+		RyshDir:     cfg.RyshDir,
+		Source:      recordSource,
 	}
 	if _, err := store.Upsert(record); err != nil {
 		return err
@@ -1118,6 +1208,9 @@ func runAttachUI(cfg config.Config, logger *slog.Logger, store *session.Store, r
 	rec.State = "running"
 	_, _ = store.Upsert(rec)
 
+	if notice := config.UntrustedNotice(cfg); notice != "" {
+		fmt.Fprintln(os.Stderr, notice+" Review it: ##ws trust") // WT-3; also shown in the TUI
+	}
 	model, err := tui.NewModel(cfg, logger, b)
 	if err != nil {
 		return fmt.Errorf(progname.Rewrite("failed to initialize rysh: %w"), err)
@@ -1332,12 +1425,52 @@ func spawnDaemon(sessionName, logLevel, configPath string, shared bool) (daemonH
 	return h, nil
 }
 
+// Daemon start wait. A spawned daemon that dies is reported at once (h.exited),
+// so the ceiling only bounds a live daemon that is still starting: a nested VM
+// needs ~24 s, so the fixed 10 s every start path used failed `rysh create -d`
+// while the daemon was still coming up (competitor-boat 2026-11-12).
+const (
+	daemonStartDefault = 60 * time.Second
+	daemonStartFloor   = 10 * time.Second
+	daemonStartCap     = 10 * time.Minute
+)
+
+// daemonStartNote receives the one "still starting" line after
+// daemonStartNoteAfter (variables for the tests).
+var (
+	daemonStartNote      io.Writer = os.Stderr
+	daemonStartNoteAfter           = 10 * time.Second
+)
+
+// daemonStartTimeout is how long a start path waits for the daemon to
+// register: RYSH_DAEMON_START_TIMEOUT (a Go duration, e.g. 90s) between 10 s
+// and 10 min, else 60 s.
+func daemonStartTimeout() time.Duration {
+	v := strings.TrimSpace(os.Getenv("RYSH_DAEMON_START_TIMEOUT"))
+	if v == "" {
+		return daemonStartDefault
+	}
+	d, err := time.ParseDuration(v)
+	switch {
+	case err != nil || d <= 0:
+		return daemonStartDefault
+	case d < daemonStartFloor:
+		return daemonStartFloor
+	case d > daemonStartCap:
+		return daemonStartCap
+	}
+	return d
+}
+
 // waitForSession polls the session store until the daemon has written its
 // NATSPort (meaning it's ready to accept connections), or until timeout. If the
 // spawned daemon exits first it returns a *daemonExitError carrying the reason
-// the daemon printed, instead of blocking for the full timeout.
+// the daemon printed, instead of blocking for the full timeout. A daemon still
+// starting after daemonStartNoteAfter gets one line on daemonStartNote.
 func waitForSession(store *session.Store, name string, timeout time.Duration, h daemonHandle) (session.Record, error) {
-	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	deadline := start.Add(timeout)
+	noted := false
 	for {
 		rec, err := store.Get(name)
 		if err == nil && rec.NATSPort > 0 && rec.PID > 0 && session.ProcessAlive(rec.PID) {
@@ -1351,7 +1484,13 @@ func waitForSession(store *session.Store, name string, timeout time.Duration, h 
 		default:
 		}
 		if time.Now().After(deadline) {
-			return session.Record{}, fmt.Errorf("timed out waiting for session %q daemon to start", name)
+			return session.Record{}, fmt.Errorf("timed out after %s waiting for session %q daemon to start (a slow host can set RYSH_DAEMON_START_TIMEOUT, e.g. 120s)",
+				timeout.Round(time.Second), name)
+		}
+		if !noted && time.Since(start) >= daemonStartNoteAfter {
+			noted = true
+			fmt.Fprintf(daemonStartNote, "session %q daemon is still starting (waiting up to %s; RYSH_DAEMON_START_TIMEOUT sets the limit)\n",
+				name, timeout.Round(time.Second))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1554,7 +1693,7 @@ func promptYesNo(prompt string) bool {
 // binary) can replace it. It first warns about any other attached TUIs, which
 // will lose their connection when the daemon exits (they do not auto-reconnect),
 // then stops the daemon and waits for it to flush state to KV and exit.
-func upgradeDaemon(sessionName string, rec session.Record, force bool) error {
+func upgradeDaemon(store *session.Store, sessionName string, rec session.Record, force bool) error {
 	// Before anything is stopped: a restart takes every pane's PTY with it.
 	// Checked HERE rather than at the call sites because there are two of them —
 	// `rysh <session>` and `rysh attach <session>` — and guarding only the first
@@ -1577,6 +1716,7 @@ func upgradeDaemon(sessionName string, rec session.Record, force bool) error {
 			fmt.Printf("[warning: %d other TUI(s) attached to session %q will be disconnected by the upgrade and must reattach]\n", count, sessionName)
 		}
 	}
+	snapshotBeforeStop(store, sessionName)
 	fmt.Printf("[upgrading session %q: stopping daemon (PID %d)...]\n", sessionName, rec.PID)
 	return stopDaemonAndWait(rec, 10*time.Second)
 }
@@ -1837,14 +1977,14 @@ func printUsage() {
 	usageLine("                    cap on fleets up (R11 retired D-14); the token ceiling is the limit.")
 	usageLine("       rysh fleet member add|rm <fleet> --pane <id> [--role <r>] [--label <l>]")
 	usageLine("                    membership, reconciled against the panes that actually exist.")
-	usageLine("       rysh heymates ls|show <family>|watch <family> [--json]")
-	usageLine("                    heymates from the terminal: families, avatars, live status,")
-	usageLine("                    open tasks, and the family's event stream (rysh-server /api/family).")
-	usageLine("       rysh heymates chat <family> <avatar> [--timeout 120s] [-- '<message>']")
+	usageLine("       rysh mates ls|show <mates>|watch <mates> [--json]")
+	usageLine("                    heymates from the terminal: your mates, avatars, live status,")
+	usageLine("                    open tasks, and your mates' event stream (rysh-server /api/mates).")
+	usageLine("       rysh mates chat <mates> <avatar> [--timeout 120s] [-- '<message>']")
 	usageLine("                    talk to one avatar; the reply streams to stdout. Without a")
-	usageLine("                    message: a line-mode chat (Ctrl-D exits). `rysh heymates login`")
+	usageLine("                    message: a line-mode chat (Ctrl-D exits). `rysh mates login`")
 	usageLine("                    signs in; --server and --token-env <NAME> override.")
-	usageLine("                    `rysh family …` is the old name and still works for one release.")
+	usageLine("                    `rysh family …` and `rysh heymates …` are older names and still work.")
 	usageLine("       rysh prompt [--session <n>] [--pane-id <p>] [--timeout <d>] [--json] -- '<text>'")
 	usageLine("                    send a prompt to a RUNNING session's pane and block until the")
 	usageLine("                    agentic turn ends. Same exit codes as `rysh run` (0 done,")
@@ -1860,6 +2000,11 @@ func printUsage() {
 	usageLine("                    or approves. Exit 0 reached, 1 error/pane gone, 5 timeout.")
 	usageLine("       rysh screen [--session <n>] --pane-id <p> [--json]")
 	usageLine("                    print a pane's current screen rows.")
+	usageLine("       rysh keys [--session <n>] --pane-id <p> --b64 <base64 bytes>")
+	usageLine("                    write raw bytes to a pane's terminal, as typing would.")
+	usageLine("       rysh chats search <query> [--session <n>|--all-sessions] [--pane <id>] [--regex] [--json]")
+	usageLine("                    search pane output, claude/codex transcripts and shell history (= ##search);")
+	usageLine("                    secrets are redacted before matching.")
 	usageLine("       rysh script <file.rysh> [--print|--check] [--session <n>] [args...]")
 	usageLine("       rysh schedule add <name> \"<cron>\" <input...> | list | logs <name>   (= ##cron)")
 	usageLine("       rysh trigger add <name> <@agent prompt> | listen | list | logs <name>   (= ##trigger)")
@@ -1932,8 +2077,10 @@ func printUsage() {
 	usageLine("       rysh --history")
 	usageLine("       rysh --hop        <pane-name> | resume | status | clear")
 	usageLine("       rysh --share      pane|panegroup|lane|tab [view|control] | list | status")
+	usageLine("                         | control <user-id>|back [--share <id>]   (one person in control of a control share)")
 	usageLine("       rysh --unshare    pane|panegroup|lane|tab")
 	usageLine("       rysh --upstream   status | my-shares | list-remote")
+	usageLine("                         | follow on|off [--share <id>]   (move your own view with the sharer's focus)")
 	usageLine("                         | subscribe <shareID> [view|control] | unsubscribe [shareID] | send <text>")
 	usageLine("       rysh --ws|--workspace  list | create <name> <api_key>")
 	usageLine("       rysh --pipe|--pipeline  help|list|load|unload|show|build|run|status|clear|name|placeholder")

@@ -15,22 +15,43 @@ import (
 type trailingDebounce struct {
 	wait, maxWait time.Duration
 	fire          func()
+	clock         debounceClock
 
 	mu    sync.Mutex
-	timer *time.Timer
+	timer debounceTimer
 	first time.Time // first Trigger of the pending burst; zero when idle
 	gen   uint64    // bumps on every (re)arm and Stop, so a stale timer does nothing
 }
 
+// debounceTimer and debounceClock are the time source: the real one in use, a
+// fake one in tests, so they never depend on how fast the machine schedules.
+type debounceTimer interface{ Stop() bool }
+
+type debounceClock interface {
+	Now() time.Time
+	AfterFunc(d time.Duration, f func()) debounceTimer
+}
+
+type realDebounceClock struct{}
+
+func (realDebounceClock) Now() time.Time { return time.Now() }
+func (realDebounceClock) AfterFunc(d time.Duration, f func()) debounceTimer {
+	return time.AfterFunc(d, f)
+}
+
 func newTrailingDebounce(wait, maxWait time.Duration, fire func()) *trailingDebounce {
-	return &trailingDebounce{wait: wait, maxWait: maxWait, fire: fire}
+	return newTrailingDebounceClock(wait, maxWait, fire, realDebounceClock{})
+}
+
+func newTrailingDebounceClock(wait, maxWait time.Duration, fire func(), clock debounceClock) *trailingDebounce {
+	return &trailingDebounce{wait: wait, maxWait: maxWait, fire: fire, clock: clock}
 }
 
 // Trigger (re)arms the timer.
 func (d *trailingDebounce) Trigger() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	now := time.Now()
+	now := d.clock.Now()
 	if d.first.IsZero() {
 		d.first = now
 	}
@@ -46,7 +67,7 @@ func (d *trailingDebounce) Trigger() {
 	}
 	d.gen++
 	gen := d.gen
-	d.timer = time.AfterFunc(delay, func() {
+	d.timer = d.clock.AfterFunc(delay, func() {
 		d.mu.Lock()
 		if gen != d.gen {
 			d.mu.Unlock()

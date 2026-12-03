@@ -9,12 +9,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/familyclient"
 	"github.com/rysh-ai/rysh-cli-code/internal/familyclient/familytest"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func newClient(s *familytest.Server) *familyclient.Client {
@@ -78,7 +81,7 @@ func TestFamiliesAndShowFormatting(t *testing.T) {
 
 	var empty bytes.Buffer
 	familyclient.FormatFamilies(&empty, nil)
-	if !strings.Contains(empty.String(), "no families yet") {
+	if !strings.Contains(empty.String(), "no mates yet") {
 		t.Errorf("empty list rendered as %q", empty.String())
 	}
 }
@@ -109,7 +112,7 @@ func TestResolveFamilyAndAvatar(t *testing.T) {
 		t.Fatalf("ambiguous prefix: got %v, want AmbiguousError", err)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, `family "fam-a" is ambiguous`) || !strings.Contains(msg, "Home (fam-aaaa-1111)") || !strings.Contains(msg, "Holiday Crew (fam-aabb-2222)") {
+	if !strings.Contains(msg, `mates group "fam-a" is ambiguous`) || !strings.Contains(msg, "Home (fam-aaaa-1111)") || !strings.Contains(msg, "Holiday Crew (fam-aabb-2222)") {
 		t.Errorf("ambiguous error does not name the candidates: %s", msg)
 	}
 
@@ -168,7 +171,7 @@ func TestRefreshOn401ThenRetry(t *testing.T) {
 	if !errors.As(err, &ae) || ae.Status != 401 {
 		t.Fatalf("static token after expiry: got %v, want 401", err)
 	}
-	if !strings.Contains(err.Error(), "rysh family login") {
+	if !strings.Contains(err.Error(), "rysh mates login") {
 		t.Errorf("401 error does not say how to sign in: %v", err)
 	}
 }
@@ -367,12 +370,20 @@ func TestTokenStoreIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("token file mode %v, want 0600", fi.Mode().Perm())
 	}
 	di, _ := os.Stat(filepath.Dir(st.Path))
-	if di.Mode().Perm() != 0o700 {
+	if wintest.PermDiffers(t, di.Mode(), 0o700) {
 		t.Errorf("token dir mode %v, want 0700", di.Mode().Perm())
+	}
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(st.Path); err != nil {
+			t.Errorf("token file/dir not owner-only: %v", err)
+		}
+		if err := privfile.Check(filepath.Dir(st.Path)); err != nil {
+			t.Errorf("token file/dir not owner-only: %v", err)
+		}
 	}
 	if def, _ := st.DefaultServer(); def != "https://srv.example" {
 		t.Errorf("default server %q", def)

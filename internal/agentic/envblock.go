@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // buildEnvBlock fills the env-block template with concrete values for the
@@ -75,12 +77,15 @@ func gitBranchAndDirty(workDir string) (string, bool) {
 }
 
 func runGit(workDir string, timeout time.Duration, args ...string) string {
+	if !safegit.InWorkTree(workDir) { // CC1-F1: no git outside a repo
+		return ""
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		return ""
 	}
 	ctx, cancel := newContext(timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := safegit.Command(ctx, args...)
 	cmd.Dir = workDir
 	var out bytes.Buffer
 	cmd.Stdout = &out

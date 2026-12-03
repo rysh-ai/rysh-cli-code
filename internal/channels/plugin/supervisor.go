@@ -228,6 +228,11 @@ func (s *PluginSupervisor) spawn(ctx context.Context) error {
 		}
 	}
 
+	// WT-3: the manifest (.rysh/channels/<name>/rysh.channel.toml) is a
+	// project file; its exec runs only in a trusted workspace.
+	if channels.WorkspaceUntrusted() {
+		return fmt.Errorf("plugin %q: %s", s.manifest.Name, channels.UntrustedRefusal)
+	}
 	fields := strings.Fields(s.manifest.Exec)
 	if len(fields) == 0 {
 		return fmt.Errorf("plugin %q: empty exec", s.manifest.Name)

@@ -58,6 +58,11 @@ func newControlTestServer(t *testing.T) (*Server, *nats.Conn, *gin.Engine) {
 	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
 	s := NewServer(23232, "test-session", pub, nc, pub.Codecs())
 	s.SetControl(false) // independent of any ambient RYSH_WEB_CONTROL
+	// No usage ledger runs here: a short budgets wait keeps the usage-history
+	// tests from waiting the full ledger timeout (T3-6b).
+	origBudget := usageBudgetTimeout
+	usageBudgetTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { usageBudgetTimeout = origBudget })
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

@@ -181,7 +181,53 @@ type MsgCompanyQuery struct{}
 // company.refresh). The `g` key and `##company refresh`.
 type MsgCompanyRefresh struct{}
 
+// MsgCompanyWrite asks the CompanyActor to make one named write on the
+// connect key's existing grants (request/reply on company.write; CC2-1, the
+// desktop app's Enquiries and Orders controls). Kind is "enquiry" (status and,
+// when OwnerNote is set, the owner's note; enquiry.update) or "order" (status;
+// order.status). CC2-3 adds the Books: "ledger_entry" (Entry; no ID adds a
+// manual entry, an ID edits one; ledger.write) and "receipt" (one file, Data,
+// attached to the entry ID; receipt.write). IdempotencyKey is the app's
+// request_id, sent on the two POSTs so a retry is not written twice.
+type MsgCompanyWrite struct {
+	Kind           string              `json:"kind"`
+	ID             string              `json:"id"`
+	Status         string              `json:"status"`
+	OwnerNote      *string             `json:"owner_note,omitempty"`
+	Entry          *CompanyLedgerEntry `json:"entry,omitempty"`
+	FileName       string              `json:"file_name,omitempty"`
+	Data           []byte              `json:"data,omitempty"`
+	IdempotencyKey string              `json:"idempotency_key,omitempty"`
+}
+
+// CompanyLedgerEntry is a Books entry write (CC2-3): every field set on an
+// add, only the changed ones on an edit. VATPence is never sent by a key (the
+// server refuses it, A9); it is here so a request carrying it is refused.
+type CompanyLedgerEntry struct {
+	EntryDate   *string `json:"entry_date,omitempty"`
+	Direction   *string `json:"direction,omitempty"`
+	AmountPence *int64  `json:"amount_pence,omitempty"`
+	Category    *string `json:"category,omitempty"`
+	Note        *string `json:"note,omitempty"`
+	VATPence    *int64  `json:"vat_pence,omitempty"`
+}
+
+// MsgCompanyWriteResult answers MsgCompanyWrite. Error is empty on success,
+// else one of bad_request, permission_required (Permission names the missing
+// tick), not_allowed (never for a connect key), write_failed, and for the
+// Books (CC2-3) not_manual, vat_not_allowed and unavailable. Result is the
+// server's JSON for the changed record; ExpiresAt is when the grant used lapses
+// (zero when unknown).
+type MsgCompanyWriteResult struct {
+	Error      string          `json:"error,omitempty"`
+	Message    string          `json:"message,omitempty"`
+	Permission string          `json:"permission,omitempty"`
+	ExpiresAt  time.Time       `json:"expires_at,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+}
+
 // Company subjects. Session-prefixed like every other local subject.
 func CompanySnapshotSubject() string { return T("company", "snapshot") }
 func CompanyQuerySubject() string    { return T("company", "query") }
 func CompanyRefreshSubject() string  { return T("company", "refresh") }
+func CompanyWriteSubject() string    { return T("company", "write") }

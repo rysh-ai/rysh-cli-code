@@ -38,6 +38,18 @@ type Backend interface {
 	Close()
 }
 
+// Querier is a Backend that also answers queries about one pane (FrameQuery).
+// A server whose backend implements it lists the kinds in its hello's Caps.
+type Querier interface {
+	// Query reads kind for a pane of the current layout; params are the
+	// client's, passed through. The result is sent as it is.
+	Query(kind, pane string, params json.RawMessage) (json.RawMessage, error)
+}
+
+// maxQueriesInFlight bounds one connection's queries running at once; over it
+// a query is answered busy at once.
+const maxQueriesInFlight = 4
+
 // ServeOptions tunes Serve. Zero values take the defaults.
 type ServeOptions struct {
 	Proto          int           // default ProtoVersion
@@ -81,7 +93,11 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, b Backend, opts ServeO
 			Error: fmt.Sprintf("protocol %d requested, this remote speaks %d", hello.Proto, opts.Proto)})
 		return mismatchError(opts.Proto, hello.Proto, hello.Version)
 	}
-	if err := fw.write(Frame{T: FrameHello, Proto: opts.Proto, Version: opts.Version, Session: opts.Session}); err != nil {
+	var caps []string
+	if _, ok := b.(Querier); ok {
+		caps = []string{CapTimeline}
+	}
+	if err := fw.write(Frame{T: FrameHello, Proto: opts.Proto, Version: opts.Version, Session: opts.Session, Caps: caps}); err != nil {
 		return err
 	}
 
@@ -104,7 +120,8 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, b Backend, opts ServeO
 		}
 	}()
 
-	s := &serveState{b: b, fw: fw, panes: map[string]bool{}, dirty: map[string]bool{}, sent: map[string][]byte{}}
+	s := &serveState{b: b, fw: fw, panes: map[string]bool{}, dirty: map[string]bool{}, sent: map[string][]byte{},
+		queries: make(chan struct{}, maxQueriesInFlight)}
 	if err := s.sendLayout(); err != nil {
 		return err
 	}
@@ -167,6 +184,7 @@ func Serve(ctx context.Context, r io.Reader, w io.Writer, b Backend, opts ServeO
 }
 
 type serveState struct {
+	queries    chan struct{} // one token per query running
 	b          Backend
 	fw         *frameWriter
 	lastLayout []byte
@@ -268,7 +286,43 @@ func (s *serveState) handle(f Frame) error {
 			}
 		}
 		return s.fw.write(ack)
+	case FrameQuery:
+		return s.query(f)
 	default:
 		return s.fw.write(Frame{T: FrameError, Code: CodeBadFrame, Error: "unexpected frame " + f.T})
 	}
+}
+
+// query answers one FrameQuery on its own goroutine, so a slow read never
+// holds up screens, pings or commands. Fail closed like commands: a kind this
+// server offers, a pane of the current layout, at most maxQueriesInFlight.
+func (s *serveState) query(f Frame) error {
+	res := Frame{T: FrameResult, ID: f.ID}
+	q, ok := s.b.(Querier)
+	switch {
+	case !ok || f.Query != CapTimeline:
+		res.Error = "unknown query " + f.Query
+	case !s.panes[f.Pane]:
+		res.Error = "pane " + f.Pane + " is not in the remote session"
+	}
+	if res.Error != "" {
+		return s.fw.write(res)
+	}
+	select {
+	case s.queries <- struct{}{}:
+	default:
+		res.Error = "busy: too many queries in flight"
+		return s.fw.write(res)
+	}
+	go func() {
+		defer func() { <-s.queries }()
+		out, err := q.Query(f.Query, f.Pane, f.Params)
+		if err != nil {
+			res.Error = err.Error()
+		} else {
+			res.Result = out
+		}
+		_ = s.fw.write(res) // the writer is shared and locked; a dead stream ends Serve anyway
+	}()
+	return nil
 }

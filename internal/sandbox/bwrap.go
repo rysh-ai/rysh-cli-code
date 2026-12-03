@@ -119,7 +119,7 @@ func (b *Bwrap) Prepare(s Spec) (*Plan, error) {
 		rwAreas = append(rwAreas, s.GitCommonDir)
 	}
 	for _, l := range layered(s.Rules) {
-		if !insideAny(l.Path, rwAreas) || isAnyOf(l.Path, rwAreas) || within(l.Path, s.RyshDir) || deniedByRules(l.Path, s.Rules) {
+		if !insideAny(l.Path, rwAreas) || isAnyOf(l.Path, rwAreas) || insideAny(l.Path, s.stateDirs()) || deniedByRules(l.Path, s.Rules) {
 			continue
 		}
 		if _, err := os.Stat(l.Path); err != nil {
@@ -161,8 +161,16 @@ func (b *Bwrap) Prepare(s Spec) (*Plan, error) {
 			hide = append(hide, d)
 		}
 	}
-	if s.RyshDir != "" && within(s.RyshDir, s.Workspace) {
-		hide = append(hide, s.RyshDir)
+	// The rysh dir and any bus store outside it (design 101 PM-3b) are hidden
+	// wherever a mount would show them: the workspace, a read-only profile
+	// path, or a read dir mounted above.
+	mounted := append(append(append([]string(nil), visible...), readDirs...), readLits...)
+	for _, d := range s.stateDirs() {
+		if within(d, s.Workspace) {
+			hide = append(hide, d)
+		} else if _, err := os.Lstat(d); err == nil && insideAny(d, mounted) {
+			hide = append(hide, d)
+		}
 	}
 	for _, h := range hide {
 		if err := add(Mount{Host: h, Target: h, Hidden: true}); err != nil {

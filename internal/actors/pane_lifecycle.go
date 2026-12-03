@@ -49,6 +49,9 @@ func (p *PaneActor) lifecycleEvent(kind paneEventKind, program, reason string) {
 // Called wherever p.meta is written (mailbox goroutine).
 func (p *PaneActor) noteMetaChanged() {
 	p.sandboxedAtomic.Store(strings.TrimSpace(p.meta[metaAgentSandbox]) != "")
+	if p.pub != nil {
+		p.noteUsageLabels(p.pub.SendUsagePaneLabels)
+	}
 }
 
 // noteProgramEvents reports foreground-program transitions.
@@ -56,6 +59,9 @@ func (p *PaneActor) noteProgramEvents(events []processEvent) {
 	for _, ev := range events {
 		switch ev.event {
 		case "start":
+			if isAgentCLI(ev.program) && p.agentRunNoted.CompareAndSwap(false, true) {
+				noteAgentRun(p.id) // A1: an agent CLI pane counts, once per pane
+			}
 			p.lifecycleEvent(paneEventAgentStart, ev.program, "")
 		case "exit":
 			p.lifecycleEvent(paneEventFinish, ev.program, "")

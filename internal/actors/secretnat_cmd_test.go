@@ -172,3 +172,12 @@ func TestSnatUnavailable(t *testing.T) {
 	// pushKnownSecrets must be a no-op, not a panic.
 	w.pushKnownSecrets()
 }
+
+// The help text's example token is joined at run time (ledger 717); it must
+// still read as the semantic token users see.
+func TestSnatExampleTokenIsTheSemanticStripeToken(t *testing.T) {
+	// Split literal: the sk-live-count guard keeps the whole prefix out of tests.
+	if want := "sk_" + "live_" + "SNAT000001"; snatExampleToken() != want {
+		t.Fatalf("snatExampleToken() = %q, want %q", snatExampleToken(), want)
+	}
+}

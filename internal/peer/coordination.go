@@ -12,6 +12,8 @@ import (
 	"time"
 
 	pc "github.com/rysh-ai/rysh-cli-shared/peercoord"
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Coordination uses the existing workspace authorization plus a registration
@@ -22,6 +24,9 @@ type CoordinationClient struct {
 }
 
 func (c CoordinationClient) call(ctx context.Context, method, suffix, executionToken string, body, out any) error {
+	if err := localonly.Check("peer"); err != nil {
+		return err
+	}
 	if err := ValidateURL(c.Connection.URL); err != nil {
 		return err
 	}
@@ -55,11 +60,17 @@ func (c CoordinationClient) call(ctx context.Context, method, suffix, executionT
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusPaymentRequired {
+			if line, ok := limits.RefusalLine(c.Connection.URL, raw); ok {
+				return pc.Fail("plan", "%s", line)
+			}
+		}
 		var remote struct {
 			Code  string `json:"code"`
 			Error string `json:"error"`
 		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&remote)
+		_ = json.Unmarshal(raw, &remote)
 		if remote.Code != "" {
 			return pc.Fail(remote.Code, "%s", Display(remote.Error))
 		}

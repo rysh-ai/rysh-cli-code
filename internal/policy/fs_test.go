@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func loadFSPolicy(t *testing.T, doc string) *Policy {
@@ -151,7 +153,7 @@ func TestFS_TieGoesToReadOnly(t *testing.T) {
 
 func TestFS_HomeExpansion(t *testing.T) {
 	home := realTemp(t)
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home) // os.UserHomeDir reads USERPROFILE on Windows (G10)
 	p := loadFSPolicy(t, "fs:\n  deny: [\"$HOME/.ssh\", \"~/.aws\"]\n")
 	r := p.ResolveFS(realTemp(t))
 	for _, s := range []string{".ssh/id_ed25519", ".aws/credentials"} {
@@ -245,16 +247,19 @@ func TestFS_OrgMergeStrictest(t *testing.T) {
 func TestFS_Mounts(t *testing.T) {
 	root := realTemp(t)
 	home := realTemp(t)
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home)
 	p := loadFSPolicy(t, "fs:\n  read_only: [docs]\n  read_write: [src]\n  deny: [\"$HOME/.ssh\"]\n")
 	m := p.ResolveFS(root).Mounts()
-	if len(m.ReadOnly) != 1 || m.ReadOnly[0] != filepath.Join(root, "docs") {
+	// Mounts are slash-form (expandGlob); the same path as filepath.Join on
+	// unix, C:/... on Windows (G10).
+	slash := func(parts ...string) string { return filepath.ToSlash(filepath.Join(parts...)) }
+	if len(m.ReadOnly) != 1 || m.ReadOnly[0] != slash(root, "docs") {
 		t.Errorf("read_only mounts = %v", m.ReadOnly)
 	}
-	if len(m.ReadWrite) != 1 || m.ReadWrite[0] != filepath.Join(root, "src") {
+	if len(m.ReadWrite) != 1 || m.ReadWrite[0] != slash(root, "src") {
 		t.Errorf("read_write mounts = %v", m.ReadWrite)
 	}
-	if len(m.Deny) != 1 || m.Deny[0] != filepath.Join(home, ".ssh") {
+	if len(m.Deny) != 1 || m.Deny[0] != slash(home, ".ssh") {
 		t.Errorf("deny mounts = %v", m.Deny)
 	}
 	var nilRules *FSRules

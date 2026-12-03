@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The OSS on-ramp. Before `##upstream connect`, the path from `brew install
@@ -66,6 +67,11 @@ func seedConfigFile(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "rysh.config.yaml")
 	if err := os.WriteFile(path, []byte(seedConfigYAML), 0o644); err != nil {
 		t.Fatalf("seed config: %v", err)
+	}
+	// The user's own config, trusted (WT-3): since ledger 368 an untrusted
+	// workspace's upstream block is reset, and connect's own writes keep trust.
+	if err := config.TrustWorkspace(config.RyshDirForConfigFile(path), path); err != nil {
+		t.Fatalf("trust seed config: %v", err)
 	}
 	return path
 }
@@ -137,7 +143,7 @@ func TestUpstreamConnect_HappyPathPersistsUUID(t *testing.T) {
 		t.Errorf("the key value is in the config file:\n%s", got)
 	}
 	secret := filepath.Join(filepath.Dir(path), ".rysh", "secrets", "default", "RYSH_UPSTREAM_API_KEY")
-	if info, err := os.Lstat(secret); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if info, err := os.Lstat(secret); err != nil || !info.Mode().IsRegular() || wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Fatalf("secrets file %s: %v %v", secret, err, info)
 	}
 	if v := readFile(t, secret); v != "rysh_sk_test_key" {

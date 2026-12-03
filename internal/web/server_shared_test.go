@@ -19,6 +19,13 @@ import (
 // posture) with credentials stored, then shares it on a second port.
 func startTwoDoorServer(t *testing.T) (private, shared int, creds *Credentials) {
 	t.Helper()
+	_, private, shared, creds = startTwoDoorServerS(t)
+	return private, shared, creds
+}
+
+// startTwoDoorServerS is startTwoDoorServer that also returns the server.
+func startTwoDoorServerS(t *testing.T) (s *Server, private, shared int, creds *Credentials) {
+	t.Helper()
 	nc := startInProcessNATS(t)
 	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
 
@@ -29,7 +36,7 @@ func startTwoDoorServer(t *testing.T) (private, shared int, creds *Credentials) 
 		t.Fatal(err)
 	}
 
-	s := NewServer(private, "two-door", pub, nc, pub.Codecs())
+	s = NewServer(private, "two-door", pub, nc, pub.Codecs())
 	s.SetHost("127.0.0.1")
 	s.SetControl(true) // the app spawns its daemon this way
 	s.SetCredentials(creds)
@@ -43,7 +50,7 @@ func startTwoDoorServer(t *testing.T) (private, shared int, creds *Credentials) 
 		t.Fatalf("StartShared: %v", err)
 	}
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", shared))
-	return private, shared, creds
+	return s, private, shared, creds
 }
 
 func get(t *testing.T, url, bearer string) int {
@@ -64,7 +71,7 @@ func get(t *testing.T, url, bearer string) int {
 
 // The whole point: same server, same session, opposite postures per door.
 func TestSharedDoor_GatesWhilePrivateStaysOpen(t *testing.T) {
-	private, shared, creds := startTwoDoorServer(t)
+	s, private, shared, creds := startTwoDoorServerS(t)
 
 	if code := get(t, fmt.Sprintf("http://127.0.0.1:%d/api/env", private), ""); code != http.StatusOK {
 		t.Errorf("private door with the control secret = %d, want 200 (the desktop app's posture)", code)
@@ -78,7 +85,7 @@ func TestSharedDoor_GatesWhilePrivateStaysOpen(t *testing.T) {
 		t.Errorf("shared door with the control secret but no login = %d, want 401 (the secret opens only the private door)", code)
 	}
 
-	tok, err := signJWT(creds.SigningKey(), creds.Username, time.Now(), AccessTokenTTL)
+	tok, err := deviceJWT(s, creds, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +245,7 @@ func TestSharedDoorFollowsARotatedCredentialsFile(t *testing.T) {
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", shared))
 
 	api := fmt.Sprintf("http://127.0.0.1:%d/api/env", shared)
-	tokFirst, err := signJWT(first.SigningKey(), first.Username, time.Now(), AccessTokenTTL)
+	tokFirst, err := deviceJWT(s, first, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +263,7 @@ func TestSharedDoorFollowsARotatedCredentialsFile(t *testing.T) {
 		t.Fatal("rotation did not mint a new signing key — the premise of this test is gone")
 	}
 
-	tokSecond, err := signJWT(second.SigningKey(), second.Username, time.Now(), AccessTokenTTL)
+	tokSecond, err := deviceJWT(s, second, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatal(err)
 	}

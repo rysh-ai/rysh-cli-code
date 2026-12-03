@@ -1,0 +1,26 @@
+worktree /fixture-home/src/shop
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /fixture-home/conductor/workspaces/shop/tokyo
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/agent/tokyo
+
+worktree /fixture-home/conductor/workspaces/shop/warsaw-v2
+HEAD 3333333333333333333333333333333333333333
+detached
+
+worktree /fixture-home/src/shop/.conductor/lima
+HEAD 4444444444444444444444444444444444444444
+branch refs/heads/old-lima
+locked
+
+worktree /fixture-home/conductor/workspaces/shop/oslo
+HEAD 5555555555555555555555555555555555555555
+branch refs/heads/oslo
+prunable gitdir file points to non-existent location
+
+worktree /fixture-home/other-worktrees/shop-hotfix
+HEAD 6666666666666666666666666666666666666666
+branch refs/heads/hotfix
+

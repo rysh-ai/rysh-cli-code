@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // TestEveryBusNewPassesASessionName pins F-23.
@@ -30,6 +32,7 @@ import (
 // If this test ever obstructs, the remedy is a real end-to-end attach test that
 // asserts a restored post reaches the view — NOT deleting this one.
 func TestEveryBusNewPassesASessionName(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	src, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatalf("read main.go: %v", err)

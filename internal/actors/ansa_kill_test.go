@@ -107,8 +107,8 @@ func TestAnUnverifiableKillIsNotReportedDead(t *testing.T) {
 // pane 2026-08-11 — resumed, the essay prompt showing, esc-to-interrupt absent.
 // So resume must launch WITH the nudge, or it is a stop with extra steps.
 func TestResumeCommandCarriesTheNudgeInOneLaunch(t *testing.T) {
-	cmd := agentCommandOf(ansaResumeCommand("claude", "981c1920-pane-id", "--dangerously-skip-permissions"))
-	if !strings.HasPrefix(cmd, "claude --resume 981c1920-pane-id") {
+	cmd := agentCommandOf(ansaResumeCommand("claude", "981c1920-0000-4000-8000-000000000001", "--dangerously-skip-permissions"))
+	if !strings.HasPrefix(cmd, "claude --resume 981c1920-0000-4000-8000-000000000001") {
 		t.Errorf("resume must target the pinned session id: %q", cmd)
 	}
 	if !strings.Contains(cmd, "--dangerously-skip-permissions") {
@@ -126,8 +126,8 @@ func TestResumeCommandCarriesTheNudgeInOneLaunch(t *testing.T) {
 // The args are optional (a pane with no stashed agent.args), but the nudge
 // never is.
 func TestResumeNudgesEvenWithNoStashedArgs(t *testing.T) {
-	cmd := agentCommandOf(ansaResumeCommand("claude", "pane-x", ""))
-	if cmd != "claude --resume pane-x "+shellQuote(ansaResumeNudge) {
+	cmd := agentCommandOf(ansaResumeCommand("claude", "44444444-4444-4444-8444-444444444444", ""))
+	if cmd != "claude --resume 44444444-4444-4444-8444-444444444444 "+shellQuote(ansaResumeNudge) {
 		t.Errorf("unexpected resume command with no args: %q", cmd)
 	}
 }
@@ -162,7 +162,7 @@ func TestACodexPaneResumesWithCodex(t *testing.T) {
 // CLI sits idle, because the kill lost the in-flight response and neither
 // re-answers an interrupted turn on its own.
 func TestBothAgentsCarryTheSameNudge(t *testing.T) {
-	c := ansaResumeCommand("claude", "pane-x", "")
+	c := ansaResumeCommand("claude", "44444444-4444-4444-8444-444444444444", "")
 	x := ansaResumeCommand("codex", "", "")
 	if !strings.HasSuffix(c, shellQuote(ansaResumeNudge)) || !strings.HasSuffix(x, shellQuote(ansaResumeNudge)) {
 		t.Errorf("the nudge must survive both branches:\n  %q\n  %q", c, x)
@@ -180,10 +180,10 @@ func TestBothAgentsCarryTheSameNudge(t *testing.T) {
 // falls back to the pane id, codex never does.
 func TestCodexSessionIdIsNeverThePaneId(t *testing.T) {
 	meta := func(string) string { return "" }
-	if got := nativeAgentSessionID("codex", "981c1920-pane-id", meta); got != "" {
+	if got := nativeAgentSessionID("codex", "981c1920-0000-4000-8000-000000000001", meta); got != "" {
 		t.Errorf("a codex pane with no discovered id must resume by --last, got sid %q", got)
 	}
-	if got := nativeAgentSessionID("claude", "981c1920-pane-id", meta); got != "981c1920-pane-id" {
+	if got := nativeAgentSessionID("claude", "981c1920-0000-4000-8000-000000000001", meta); got != "981c1920-0000-4000-8000-000000000001" {
 		t.Errorf("claude's invariant is that the pane id IS the session id, got %q", got)
 	}
 	if cmd := agentCommandOf(ansaResumeCommand("codex", "", "")); !strings.HasPrefix(cmd, "codex resume --last") {
@@ -216,7 +216,7 @@ func TestCodexResumesByIdWhenOneIsKnown(t *testing.T) {
 func TestAnUnknownAgentFallsBackToClaude(t *testing.T) {
 	// The line now runs through the agentenv scrub (exec-clean); the claude
 	// shape is the agent command inside it.
-	if !strings.Contains(ansaResumeCommand("gemini", "pane-x", ""), " exec-clean --agent claude -- claude --resume pane-x") {
+	if !strings.Contains(ansaResumeCommand("gemini", "44444444-4444-4444-8444-444444444444", ""), " exec-clean --agent claude -- claude --resume 44444444-4444-4444-8444-444444444444") {
 		t.Errorf("unknown agent must fall back to the known command shape")
 	}
 }
@@ -453,7 +453,7 @@ func TestARyshAgentWithNoCheckpointIsReportedIdle(t *testing.T) {
 // The claude/codex resume path is untouched: it still builds a CLI command
 // line. The native branch must not swallow the agents that DO have a process.
 func TestTheCLIResumePathStillBuildsACommand(t *testing.T) {
-	if cmd := agentCommandOf(ansaResumeCommand("claude", "pane-x", "")); !strings.HasPrefix(cmd, "claude --resume pane-x") {
+	if cmd := agentCommandOf(ansaResumeCommand("claude", "44444444-4444-4444-8444-444444444444", "")); !strings.HasPrefix(cmd, "claude --resume 44444444-4444-4444-8444-444444444444") {
 		t.Errorf("claude resume changed: %q", cmd)
 	}
 	if cmd := agentCommandOf(ansaResumeCommand("codex", "", "")); !strings.HasPrefix(cmd, "codex resume --last") {

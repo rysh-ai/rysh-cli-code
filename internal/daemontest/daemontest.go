@@ -27,6 +27,23 @@
 //   - Session names carry the pid and a counter, so a crashed run cannot leave
 //     a record that a later run adopts.
 //
+// # Nothing outlives its test
+//
+// A test daemon is a detached process, so it outlives the test binary unless
+// something stops it — and t.Cleanup and Main's teardown never run when the
+// binary dies on a -timeout panic, a signal or SIGKILL. That left 13 dt-*
+// daemons running for up to 24 days (0.2.19 TL). So:
+//
+//   - stop() kills a daemon that `rysh stop` did not stop (by its recorded
+//     PID, after checking its start time, as TerminateDaemon does), and says
+//     so: Fresh fails the test whose daemon outlived it.
+//   - Main stops every live session on SIGINT/SIGTERM and shortly before
+//     -test.timeout would panic.
+//   - Each session directory names the test process that owns it. The first
+//     build in a test binary sweeps sessions whose owner process is gone — the
+//     SIGKILL case. A directory without an owner file (an older run's) is never
+//     touched.
+//
 // # Cost
 //
 // The package runs in about 40 seconds: ~8s to build the binary once, ~12s
@@ -50,15 +67,25 @@
 package daemontest
 
 import (
+	"context"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
+	"github.com/rysh-ai/rysh-cli-code/internal/session"
 )
 
 // bootTimeout bounds daemon spawn plus registry readiness.
@@ -89,7 +116,17 @@ var (
 	sharedErr  error
 
 	nameCounter atomic64
+
+	liveMu sync.Mutex
+	live   []*Session // started and not yet stopped, oldest first
 )
+
+// ownerFileName holds "<pid> <start>" of the test process that owns a session
+// directory, so a later run can tell an orphan from a session in use.
+const ownerFileName = "daemontest-owner"
+
+// processStart is session.ProcessStart; tests replace it.
+var processStart = session.ProcessStart
 
 // Binary builds cmd/rysh once per test process and returns the path.
 //
@@ -123,9 +160,12 @@ func Binary(t *testing.T) string {
 			return
 		}
 		binPath = out
+		if n := sweep(out); n > 0 {
+			fmt.Fprintf(os.Stderr, "daemontest: stopped %d session(s) left by test processes that are gone\n", n)
+		}
 	})
 	if binErr != nil {
-		t.Skipf("daemontest: %v", binErr)
+		t.Skipf("daemontest (SKIP, NOT a pass): %v", binErr)
 	}
 	return binPath
 }
@@ -140,10 +180,35 @@ func Binary(t *testing.T) string {
 // stray daemon per test run is exactly the kind of litter that makes people
 // stop running a suite.
 func Main(m *testing.M) int {
-	code := m.Run()
-	if shared != nil {
-		shared.stop()
+	if !flag.Parsed() {
+		flag.Parse()
 	}
+	// A -timeout panic and a signal both skip every cleanup below, so stop
+	// the sessions first. The watchdog fires shortly before the panic; tests
+	// still running then were going to time out anyway.
+	if f := flag.Lookup("test.timeout"); f != nil {
+		if g, ok := f.Value.(flag.Getter); ok {
+			if d, ok := g.Get().(time.Duration); ok && watchdogDelay(d) > 0 {
+				w := time.AfterFunc(watchdogDelay(d), func() {
+					fmt.Fprintln(os.Stderr, "daemontest: -test.timeout is near: stopping every test daemon")
+					stopAll()
+				})
+				defer w.Stop()
+			}
+		}
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	go func() {
+		if _, ok := <-sigs; ok {
+			stopAll()
+			os.Exit(130)
+		}
+	}()
+
+	code := m.Run()
+	stopAll()
 	if binPath != "" {
 		os.RemoveAll(filepath.Dir(binPath))
 	}
@@ -175,7 +240,7 @@ func Fresh(t *testing.T) *Session {
 	if err != nil {
 		t.Fatalf("daemontest: boot session: %v", err)
 	}
-	t.Cleanup(func() { s.stop() })
+	t.Cleanup(func() { s.stopOrFail(t) })
 	return s
 }
 
@@ -190,8 +255,112 @@ func FreshWithConfig(t *testing.T, extraYAML string) *Session {
 	if err != nil {
 		t.Fatalf("daemontest: boot session: %v", err)
 	}
-	t.Cleanup(func() { s.stop() })
+	t.Cleanup(func() { s.stopOrFail(t) })
 	return s
+}
+
+// FreshWithBinary is Fresh on a given rysh binary — an older release for an
+// upgrade test (BinaryAt). Later commands use that binary until UseBinary
+// switches them.
+func FreshWithBinary(t *testing.T, bin string) *Session {
+	t.Helper()
+	requireSupported(t)
+	s, err := start(bin, strings.ToLower(sanitize(t.Name())), "")
+	if err != nil {
+		t.Fatalf("daemontest: start session on %s: %v", bin, err)
+	}
+	t.Cleanup(func() { s.stopOrFail(t) })
+	return s
+}
+
+// UseBinary points every later command at bin — the new build in an upgrade
+// test, which then restarts the session the way an installed upgrade does.
+func (s *Session) UseBinary(bin string) { s.Bin = bin }
+
+// WaitReady blocks until the daemon answers again, e.g. after a restart.
+func (s *Session) WaitReady(t *testing.T) {
+	t.Helper()
+	if err := s.waitReady(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// BinaryAt builds cmd/rysh as it was at a git ref of this repository — a
+// previous release — against rysh-shared at sharedVersion from the local
+// module cache, the way the release build pins it. Offline by construction
+// (GOPROXY=off): a version that is not cached skips the test rather than
+// fetching. The source is a `git archive` in a temp dir, so no worktree is
+// registered and the repository is not touched.
+func BinaryAt(t *testing.T, ref, sharedVersion string) string {
+	t.Helper()
+	key := ref + "@" + sharedVersion
+	refBinsMu.Lock()
+	defer refBinsMu.Unlock()
+	if bin, ok := refBins[key]; ok {
+		return bin
+	}
+	// Built once per test process, like Binary, into the OS temp dir.
+	dir, err := os.MkdirTemp("", "rysh-daemontest-ref-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := moduleRoot()
+	tarball := filepath.Join(dir, "src.tar")
+	if out, err := safegit.Command(context.Background(), "-C", root, "archive", "--format=tar", "-o", tarball, ref).CombinedOutput(); err != nil {
+		t.Skipf("daemontest: git archive %s: %v\n%s", ref, err, out)
+	}
+	if out, err := exec.Command("tar", "-xf", tarball, "-C", dir).CombinedOutput(); err != nil {
+		t.Fatalf("untar %s: %v\n%s", ref, err, out)
+	}
+	// Go's own environment only: the go-macmini overlay exports a -modfile
+	// for THIS checkout, which must not leak into the archived one.
+	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOPROXY=off",
+		"GOPRIVATE=github.com/rysh-ai/*", "GOTOOLCHAIN=local")
+	editArgs := []string{"mod", "edit", "-dropreplace=github.com/rysh-ai/rysh-cli-shared",
+		"-require=github.com/rysh-ai/rysh-cli-shared@" + sharedVersion}
+	if sharedRef, ok := strings.CutPrefix(sharedVersion, "ref:"); ok {
+		// rysh-shared at a commit with no published tag (a dev build, like
+		// the daemon the founder ran 11-03..11-12): archived from the sibling
+		// checkout and used by path.
+		sharedDir := filepath.Join(dir, "rysh-shared-src")
+		if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sharedTar := filepath.Join(dir, "shared.tar")
+		if out, err := safegit.Command(context.Background(), "-C", filepath.Join(root, "..", "rysh-shared"), "archive", "--format=tar", "-o", sharedTar, sharedRef).CombinedOutput(); err != nil {
+			t.Skipf("daemontest: git archive rysh-shared %s: %v\n%s", sharedRef, err, out)
+		}
+		if out, err := exec.Command("tar", "-xf", sharedTar, "-C", sharedDir).CombinedOutput(); err != nil {
+			t.Fatalf("untar rysh-shared %s: %v\n%s", sharedRef, err, out)
+		}
+		editArgs = []string{"mod", "edit", "-replace=github.com/rysh-ai/rysh-cli-shared=./rysh-shared-src"}
+	}
+	edit := exec.Command("go", editArgs...)
+	edit.Dir, edit.Env = dir, env
+	if out, err := edit.CombinedOutput(); err != nil {
+		t.Fatalf("go mod edit at %s: %v\n%s", ref, err, out)
+	}
+	bin := filepath.Join(dir, "rysh-at-ref")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/rysh")
+	build.Dir, build.Env = dir, env
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("daemontest: build %s against rysh-shared %s (offline): %v\n%s", ref, sharedVersion, err, out)
+	}
+	refBins[key] = bin
+	return bin
+}
+
+var (
+	refBinsMu sync.Mutex
+	refBins   = map[string]string{}
+)
+
+// stopOrFail stops a test's own session and fails the test when its daemon
+// outlived the stop: a leak is a defect of that test, reported where it starts.
+func (s *Session) stopOrFail(t *testing.T) {
+	if err := s.stop(); err != nil {
+		t.Errorf("daemontest: %v", err)
+	}
 }
 
 // requireSupported skips where a rysh daemon cannot run, or where the caller
@@ -212,6 +381,23 @@ func requireSupported(t *testing.T) {
 // start writes an isolated config, spawns a detached daemon and waits for it to
 // register.
 func start(bin, label, extraYAML string) (*Session, error) {
+	return startWith(bin, label, extraYAML, true)
+}
+
+// FreshUntrustedWithConfig is FreshWithConfig for a workspace whose config is
+// NOT trusted on this machine (WT-3): what a cloned repository looks like.
+func FreshUntrustedWithConfig(t *testing.T, extraYAML string) *Session {
+	t.Helper()
+	requireSupported(t)
+	s, err := startWith(Binary(t), "untrusted", extraYAML, false)
+	if err != nil {
+		t.Fatalf("daemontest: start untrusted session: %v", err)
+	}
+	t.Cleanup(func() { s.stopOrFail(t) })
+	return s
+}
+
+func startWith(bin, label, extraYAML string, trusted bool) (*Session, error) {
 	dir, err := os.MkdirTemp("", "rysh-daemontest-")
 	if err != nil {
 		return nil, err
@@ -235,18 +421,40 @@ provider:
 		os.RemoveAll(dir)
 		return nil, err
 	}
+	// The test's own config, trusted as a user's would be (WT-3). The daemon
+	// inherits RYSH_APPROVALS_FILE, so it reads the same temp file, never the
+	// real ~/.rysh.
+	if os.Getenv("RYSH_APPROVALS_FILE") == "" {
+		_ = os.Setenv("RYSH_APPROVALS_FILE", filepath.Join(os.TempDir(), fmt.Sprintf("rysh-daemontest-approvals-%d", os.Getuid()), "approvals.json"))
+	}
+	// Nor does a test daemon send the A1 activation report.
+	_ = os.Setenv("RYSH_NO_ACTIVATION", "1")
+	// Row SK: nor does it install skills into the real HOME.
+	_ = os.Setenv("RYSH_NO_SKILLS", "1")
+	if trusted {
+		if err := config.TrustWorkspace(filepath.Join(dir, ".rysh"), cfgPath); err != nil {
+			os.RemoveAll(dir)
+			return nil, fmt.Errorf("trust the test workspace: %w", err)
+		}
+	}
+
+	if err := writeOwner(dir); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
 
 	s := &Session{Name: name, Dir: dir, Config: cfgPath, Bin: bin}
+	register(s)
 
-	cmd := exec.Command(bin, "--config", cfgPath, "create", name, "--detached")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		os.RemoveAll(dir)
-		return nil, fmt.Errorf("create session: %w\n%s", err, out)
+	// Through run, so a create that hangs is killed at execTimeout instead of
+	// waiting with the test binary (a create client once survived its test).
+	if out, code, err := s.run("create", name, "--detached"); err != nil || code != 0 {
+		_ = s.stop()
+		return nil, fmt.Errorf("create session: exit %d, %v\n%s", code, err, out)
 	}
 
 	if err := s.waitReady(); err != nil {
-		s.stop()
+		_ = s.stop()
 		return nil, err
 	}
 	return s, nil
@@ -270,13 +478,149 @@ func (s *Session) waitReady() error {
 }
 
 // stop tears the session down: stop the daemon, delete the record, remove the
-// directory. Best-effort by design — a test failure must not be compounded by a
-// cleanup failure, but a leaked daemon would poison later runs, so the process
-// is killed if the graceful path does not take.
-func (s *Session) stop() {
+// directory. Each step is attempted whatever the last did — a test failure must
+// not be compounded by a cleanup failure — but a leaked daemon would poison
+// later runs, so a daemon still running after `rysh stop` is killed by its
+// recorded PID (TerminateDaemon: only after its start time matches, so a
+// recycled PID is never signalled). The error says a daemon outlived all that.
+func (s *Session) stop() error {
+	unregister(s)
+	rec, recErr := s.record()
 	_, _, _ = s.run("stop", s.Name)
+	ours := recErr == nil && rec.PID > 0 && rec.PIDStart != 0
+	if ours && sameProcess(rec) {
+		_ = session.TerminateDaemon(rec, 3*time.Second)
+	}
 	_, _, _ = s.run("delete-session", s.Name)
 	os.RemoveAll(s.Dir)
+	if ours && sameProcess(rec) {
+		return fmt.Errorf("session %s: daemon pid %d is still running after stop", s.Name, rec.PID)
+	}
+	return nil
+}
+
+// record reads the session's registry record: the daemon's PID and start time.
+func (s *Session) record() (session.Record, error) {
+	store, err := session.NewStore(config.LoadFrom(s.Config))
+	if err != nil {
+		return session.Record{}, err
+	}
+	return store.Get(s.Name)
+}
+
+// sameProcess reports that rec.PID is still the process that wrote rec.
+func sameProcess(rec session.Record) bool {
+	st, ok := session.ProcessStart(rec.PID)
+	return ok && st == rec.PIDStart
+}
+
+func register(s *Session) {
+	liveMu.Lock()
+	defer liveMu.Unlock()
+	live = append(live, s)
+}
+
+func unregister(s *Session) {
+	liveMu.Lock()
+	defer liveMu.Unlock()
+	for i, l := range live {
+		if l == s {
+			live = append(live[:i], live[i+1:]...)
+			return
+		}
+	}
+}
+
+func liveSessions() []*Session {
+	liveMu.Lock()
+	defer liveMu.Unlock()
+	return append([]*Session(nil), live...)
+}
+
+// stopAll stops every session this process started and has not stopped.
+func stopAll() {
+	for _, s := range liveSessions() {
+		if err := s.stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "daemontest: %v\n", err)
+		}
+	}
+}
+
+// watchdogDelay is when Main stops the sessions under a -test.timeout of d:
+// 30 s before the panic, or at three quarters of a short timeout.
+func watchdogDelay(d time.Duration) time.Duration {
+	switch {
+	case d <= 0:
+		return 0
+	case d >= 2*time.Minute:
+		return d - 30*time.Second
+	}
+	return d * 3 / 4
+}
+
+// writeOwner stamps dir with this test process: its PID and start time.
+// Without a start time it writes nothing: a PID alone cannot tell this process
+// from a recycled one, and an unowned dir is never swept (qa TL F1).
+func writeOwner(dir string) error {
+	pid := os.Getpid()
+	st, ok := processStart(pid)
+	if !ok || st <= 0 {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(dir, ownerFileName), []byte(fmt.Sprintf("%d %d\n", pid, st)), 0o600)
+}
+
+// ownerAlive reports whether the test process that owns dir is still running.
+// known is false for a directory without a readable owner file, which is never
+// swept.
+func ownerAlive(dir string) (alive, known bool) {
+	data, err := os.ReadFile(filepath.Join(dir, ownerFileName))
+	if err != nil {
+		return false, false
+	}
+	f := strings.Fields(string(data))
+	if len(f) != 2 {
+		return false, false
+	}
+	pid, err1 := strconv.Atoi(f[0])
+	start, err2 := strconv.ParseInt(f[1], 10, 64)
+	if err1 != nil || err2 != nil || pid <= 0 || start <= 0 {
+		return false, false
+	}
+	st, ok := processStart(pid)
+	return ok && st == start, true
+}
+
+var sessionNameLine = regexp.MustCompile(`(?m)^\s*session_name:\s*"([^"]+)"`)
+
+// sweep stops the sessions in the OS temp dir whose owning test process is
+// gone, and returns how many. Another run's live sessions are left alone.
+func sweep(bin string) int {
+	dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "rysh-daemontest-*"))
+	n := 0
+	for _, dir := range dirs {
+		if strings.HasPrefix(filepath.Base(dir), "rysh-daemontest-bin-") {
+			continue
+		}
+		if alive, known := ownerAlive(dir); !known || alive {
+			continue
+		}
+		cfgPath := filepath.Join(dir, "rysh.config.yaml")
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			continue
+		}
+		m := sessionNameLine.FindSubmatch(data)
+		if m == nil || !strings.HasPrefix(string(m[1]), "dt-") {
+			continue
+		}
+		s := &Session{Name: string(m[1]), Dir: dir, Config: cfgPath, Bin: bin}
+		if err := s.stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "daemontest: sweep: %v\n", err)
+		}
+		n++
+	}
+	return n
 }
 
 // run invokes the rysh binary against this session's config.
@@ -284,6 +628,8 @@ func (s *Session) run(args ...string) (string, int, error) {
 	full := append([]string{"--config", s.Config}, args...)
 	cmd := exec.Command(s.Bin, full...)
 	cmd.Dir = s.Dir
+	// A daemon that inherited the output pipe must not hold this call open.
+	cmd.WaitDelay = 2 * time.Second
 
 	done := make(chan struct{})
 	var out []byte

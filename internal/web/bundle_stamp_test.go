@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // The web UI is compiled into the binary (//go:embed static/*), and the
@@ -52,6 +53,7 @@ func onDiskStamp(t *testing.T) string {
 }
 
 func TestHealthCarriesTheEmbeddedBundleStamp(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	nc := startInProcessNATS(t)
 	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
 	port := freePort(t)
@@ -79,6 +81,7 @@ func TestHealthCarriesTheEmbeddedBundleStamp(t *testing.T) {
 // sha256(static/index.html) — and nothing else: /health is public, so it
 // carries no paths, versions or host names.
 func TestWebBundleStampMatchesTheShellHash(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	got := webBundleStamp()
 	if got != onDiskStamp(t) {
 		t.Fatalf("webBundleStamp() = %q, want sha256(static/index.html)[:12] = %q", got, onDiskStamp(t))

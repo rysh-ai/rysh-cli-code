@@ -138,6 +138,10 @@ func (t *workspaceAnsaTransport) TurnStatus(paneID string) (bool, bool, error) {
 	return ansaTurnStatus(t.w.pub, paneID)
 }
 
+func (t *workspaceAnsaTransport) WithdrawApproval(paneID string) error {
+	return ansaWithdrawApproval(t.w.pub, paneID)
+}
+
 func (t *workspaceAnsaTransport) CancelTurn(paneID string) error {
 	return t.w.pub.Send(ansaTurnSubject(paneID), &msg.MsgAgenticCancel{})
 }

@@ -1,0 +1,8 @@
+name: "@rysh/sandbox"
+version: "0.1.1"
+type: agent
+description: "Teaches a coding agent to use rysh Sandboxes: create one, run commands, move files, drive its agents, clean up"
+entry: SKILL.md
+min_rysh: "0.2.16"
+declares_tools:
+  - bash

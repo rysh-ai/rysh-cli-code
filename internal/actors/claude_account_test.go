@@ -5,12 +5,14 @@ package actors
 import (
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 const fixtureAccountA = "fixture-account-a"
@@ -81,6 +83,12 @@ func TestClaudeAccountUseListOff(t *testing.T) {
 		t.Fatalf("token file not written: %v", err)
 	}
 	for path, want := range map[string]os.FileMode{tok: 0o600, dir: 0o700} {
+		if runtime.GOOS == "windows" {
+			if err := privfile.Check(path); err != nil {
+				t.Fatalf("%s not owner-only: %v", path, err)
+			}
+			continue
+		}
 		if fi, _ := os.Stat(path); fi == nil || fi.Mode().Perm() != want {
 			t.Fatalf("%s mode wrong", path)
 		}
@@ -155,15 +163,18 @@ func TestClaudeAccountRestartOrderAndScope(t *testing.T) {
 	ansaKillVerifyPause = time.Millisecond
 	t.Cleanup(func() { ansaKillVerifyPause = prevPause })
 
+	// Pane ids are uuids, as in a live session: the pane id is the claude
+	// session id here (no claude.session_id stamp), and only a uuid may be resumed.
+	const caller, worker = "c0000000-0000-4000-8000-000000000001", "c0000000-0000-4000-8000-000000000002"
 	native := map[string]string{metaAgentNative: "1", metaAgentKind: "claude"}
 	tr := &fakeAnsaTransport{program: "claude", panes: []ansaPane{
-		claudePane("caller", native),
-		claudePane("worker", native),
+		claudePane(caller, native),
+		claudePane(worker, native),
 		claudePane("by-hand", nil),
 		claudePane("codexer", map[string]string{metaAgentNative: "1", metaAgentKind: "codex"}),
 	}}
 	var out strings.Builder
-	claudeAccountRestartVia(&out, &ansaRouter{tr: tr}, "caller", false)
+	claudeAccountRestartVia(&out, &ansaRouter{tr: tr}, caller, false)
 
 	var resumed []string
 	for _, d := range tr.delivered {
@@ -172,7 +183,7 @@ func TestClaudeAccountRestartOrderAndScope(t *testing.T) {
 		}
 		resumed = append(resumed, d.PaneID)
 	}
-	if strings.Join(resumed, ",") != "worker,caller" {
+	if strings.Join(resumed, ",") != worker+","+caller {
 		t.Fatalf("resumed %v, want worker then caller\n%s", resumed, out.String())
 	}
 	s := out.String()
@@ -266,7 +277,7 @@ func TestClaudeAccountRestartSkipsBusyUnlessNow(t *testing.T) {
 	prevPause := ansaKillVerifyPause
 	ansaKillVerifyPause = time.Millisecond
 	t.Cleanup(func() { ansaKillVerifyPause = prevPause })
-	native := map[string]string{metaAgentNative: "1", metaAgentKind: "claude"}
+	native := map[string]string{metaAgentNative: "1", metaAgentKind: "claude", metaClaudeSessionID: goodSID}
 	working := [][]string{{"✻ Thinking… (esc to interrupt)"}}
 
 	tr := &fakeAnsaTransport{program: "claude", screens: working, panes: []ansaPane{claudePane("worker", native)}}

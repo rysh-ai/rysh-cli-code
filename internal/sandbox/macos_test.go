@@ -6,9 +6,39 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
+
+// macOSPlanWhy is why a Windows run does not check a macOS plan: the macos
+// backend runs only on darwin (Select refuses it elsewhere, TestSelect), and
+// its profile writer refuses any path holding a backslash, which every Windows
+// path does, so no plan can be built from this host's paths.
+const macOSPlanWhy = "the macos backend runs only on darwin, and its profile writer refuses a path with a backslash (every windows path)"
+
+// needMacOSPlan skips a test of the macOS plan on Windows; the skip says it is
+// not a pass. Elsewhere it does nothing.
+func needMacOSPlan(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skipf("SKIP on windows (NOT a pass): the test builds a macOS sandbox plan; %s", macOSPlanWhy)
+	}
+}
+
+// macOSPartChecked is needMacOSPlan for the macOS part of a test that also
+// checks other backends: on Windows it logs NOT CHECKED and reports false, and
+// the test goes on with the others.
+func macOSPartChecked(t *testing.T) bool {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Logf("%s: the macOS plan (%s)", wintest.NotChecked, macOSPlanWhy)
+		return false
+	}
+	return true
+}
 
 // macPlan prepares a macOS plan with the agent "installed" at agentPath (a real
 // throwaway file — the backend reads its shebang, never runs it).
@@ -54,6 +84,7 @@ func TestMacOSAbsentFailsClosed(t *testing.T) {
 }
 
 func TestMacOSProfileShape(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	plan, err := macPlan(t, l, agent, nil)
@@ -120,6 +151,7 @@ homeOK:
 }
 
 func TestMacOSNetworkOffAndRules(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	agent := installAgent(t, filepath.Join(l.root, "opt", "bin"))
 	ro := filepath.Join(l.ws, "vendor")
@@ -143,6 +175,7 @@ func TestMacOSNetworkOffAndRules(t *testing.T) {
 }
 
 func TestMacOSAgentInsideHomeIsAllowedNarrowly(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	versions := filepath.Join(l.home, ".local", "share", "claude", "versions")
 	real := installAgent(t, versions)
@@ -166,6 +199,7 @@ func TestMacOSAgentInsideHomeIsAllowedNarrowly(t *testing.T) {
 }
 
 func TestMacOSScriptAgentAllowsItsInterpreterPrefix(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	prefix := filepath.Join(l.home, ".nvm", "versions", "node", "v20")
 	node := filepath.Join(prefix, "bin", "node")
@@ -199,6 +233,7 @@ func TestMacOSScriptAgentAllowsItsInterpreterPrefix(t *testing.T) {
 }
 
 func TestMacOSRefusals(t *testing.T) {
+	needMacOSPlan(t)
 	l := newLayout(t)
 	cases := map[string]string{
 		"agent at home root": installAgent(t, l.home),

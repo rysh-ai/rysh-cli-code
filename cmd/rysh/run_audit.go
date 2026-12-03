@@ -33,10 +33,10 @@ package main
 //     zeros — never estimates.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -45,6 +45,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/eval"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 )
 
 // runAuditSchemaVersion identifies the artifact schema.
@@ -411,12 +412,12 @@ func captureAuditDiff(dir string, changed []string, after map[string]string, inR
 	}
 	statArgs := append(append([]string{}, base...), "--stat", "--")
 	statArgs = append(statArgs, tracked...)
-	if out, err := exec.Command("git", statArgs...).Output(); err == nil {
+	if out, err := safegit.Command(context.Background(), statArgs...).Output(); err == nil {
 		d.Stat = string(out)
 	}
 	patchArgs := append(append([]string{}, base...), "--")
 	patchArgs = append(patchArgs, tracked...)
-	if out, err := exec.Command("git", patchArgs...).Output(); err == nil {
+	if out, err := safegit.Command(context.Background(), patchArgs...).Output(); err == nil {
 		if len(out) > auditPatchCap {
 			out = out[:auditPatchCap]
 			d.PatchTruncated = true
@@ -428,7 +429,7 @@ func captureAuditDiff(dir string, changed []string, after map[string]string, inR
 
 // gitHasHead reports whether the repo has any commit to diff against.
 func gitHasHead(dir string) bool {
-	return exec.Command("git", "-C", dir, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
+	return safegit.Command(context.Background(), "-C", dir, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
 }
 
 // writeRunAudit writes the audit artifact as indented JSON.

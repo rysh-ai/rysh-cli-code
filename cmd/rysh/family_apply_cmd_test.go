@@ -10,19 +10,19 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 )
 
-// `rysh heymates apply` takes no flag but --session: the tool allow-list and
+// `rysh mates apply` takes no flag but --session: the tool allow-list and
 // everything else come from the manifest and the command itself.
 func TestFamilyApply_RefusesUnknownFlags(t *testing.T) {
 	for _, args := range [][]string{{"--tools", "bash"}, {"--prompt-file", "x"}, {"extra"}, {"--session"}} {
 		err := runFamilyApply(config.Config{}, args)
-		if err == nil || !strings.Contains(err.Error(), "usage: rysh heymates apply") {
+		if err == nil || !strings.Contains(err.Error(), "usage: rysh mates apply") {
 			t.Errorf("%v: err = %v", args, err)
 		}
 	}
 }
 
 func TestFamilyUsageNamesApply(t *testing.T) {
-	if !strings.Contains(familyUsage, "rysh heymates apply") {
+	if !strings.Contains(familyUsage, "rysh mates apply") {
 		t.Error("family usage does not list apply")
 	}
 }

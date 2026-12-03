@@ -286,3 +286,57 @@ func TestRyshCommandRecallableInTypedMode(t *testing.T) {
 		})
 	}
 }
+
+// CL1-R1 (security-lead ledger 543): a web-login password typed in rysh mode
+// (implicit ## prefix, so the line has no "##") never reaches the pane in clear:
+// the rysh history record carries it masked and no pane message holds it.
+func TestRyshModeWebLoginPasswordIsMaskedInHistory(t *testing.T) {
+	nc := startInProcessNATS(t)
+	codecs := msg.DefaultCodecRegistry()
+	pub := msg.NewNATSPublisher(nc, codecs)
+
+	const paneID = "test-pane-cl1"
+	sub, err := nc.SubscribeSync(msg.T("pane", paneID, ">"))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("flush subscription: %v", err)
+	}
+	w := &WorkspaceActor{
+		pub:          pub,
+		activePaneID: paneID,
+		tabs:         []*tabInfo{{id: "tab-1", title: "tab"}},
+		activeTabIdx: 0,
+	}
+
+	w.handleSubmitInput(nil, &msg.MsgSubmitInput{Text: "rysh web auth username=me password=hunter2", Mode: "rysh"})
+	if err := nc.Flush(); err != nil {
+		t.Fatalf("flush after submit: %v", err)
+	}
+
+	var history []string
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m, err := sub.NextMsg(150 * time.Millisecond)
+		if err != nil {
+			break
+		}
+		if strings.Contains(string(m.Data), "hunter2") {
+			t.Errorf("pane message on %s carries the password in clear: %s", m.Subject, m.Data)
+		}
+		var env msg.NATSEnvelope
+		if json.Unmarshal(m.Data, &env) != nil {
+			continue
+		}
+		if decoded, err := codecs.Decode(env.TypeTag, env.Payload); err == nil {
+			if in, ok := decoded.(*msg.MsgPaneSubmitInput); ok && in.Mode == "rysh" {
+				history = append(history, in.Text)
+			}
+		}
+	}
+	want := "rysh web auth username=me password=****"
+	if len(history) != 1 || history[0] != want {
+		t.Fatalf("rysh history record = %q, want exactly [%q]", history, want)
+	}
+}

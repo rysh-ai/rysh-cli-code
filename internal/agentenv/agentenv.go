@@ -26,6 +26,7 @@
 package agentenv
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -36,6 +37,19 @@ type Kind string
 const (
 	Claude Kind = "claude"
 	Codex  Kind = "codex"
+	// SC-E1: OpenCode and Cursor's agent.
+	OpenCode Kind = "opencode"
+	Cursor   Kind = "cursor"
+	// T3-1: Grok Build, Kiro CLI, the Antigravity CLI, and rysh's own ACP
+	// client running an agent rysh does not otherwise know.
+	Grok        Kind = "grok"
+	Kiro        Kind = "kiro"
+	Antigravity Kind = "antigravity"
+	ACP         Kind = "acp"
+	// T3-1b (c): Pi, Meta's Muse Code and fx (fx.sh).
+	Pi   Kind = "pi"
+	Muse Kind = "muse"
+	Fx   Kind = "fx"
 )
 
 // ParseKind maps a CLI/meta spelling to a Kind; ok is false for anything else.
@@ -45,6 +59,24 @@ func ParseKind(s string) (Kind, bool) {
 		return Claude, true
 	case string(Codex):
 		return Codex, true
+	case string(OpenCode):
+		return OpenCode, true
+	case string(Cursor):
+		return Cursor, true
+	case string(Grok):
+		return Grok, true
+	case string(Kiro):
+		return Kiro, true
+	case string(Antigravity):
+		return Antigravity, true
+	case string(ACP):
+		return ACP, true
+	case string(Pi):
+		return Pi, true
+	case string(Muse):
+		return Muse, true
+	case string(Fx):
+		return Fx, true
 	}
 	return "", false
 }
@@ -58,10 +90,17 @@ var denyExact = []string{
 	// root-0349 widened (rr-msg-193)
 	"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "AWS_SESSION_TOKEN", "S3_ENDPOINT_URL",
 	"GEMINI_API_KEY", "GIT_USERNAME",
+	// x.ai/cli/install.sh: "Auth: GROK_DEPLOYMENT_KEY (takes precedence) or
+	// ~/.grok/auth.json". A grok credential ending in _KEY, which no pattern
+	// covers; no agent keeps it, grok included (runtime use undocumented).
+	"GROK_DEPLOYMENT_KEY",
 	"TANGOLIFE_BLOG_AUTOMATION_TOKEN", "TANGOLIFE_INSTAGRAM_PASSWORD", "TANGOLIFE_INSTAGRAM_USERNAME",
 	// release / publish credentials (rr-msg-193's token unsets)
 	"GH_TOKEN", "GITHUB_TOKEN", "RYSH_CLI_PAT", "NPM_TOKEN", "NODE_AUTH_TOKEN",
 	"HOMEBREW_TAP_TOKEN", "GORELEASER_GITHUB_TOKEN", "GPG_KEY_FILE", "GPG_FINGERPRINT",
+	// the review daemon's GitHub token (G3-1, security-lead ledger 438): by
+	// exact name, so the static env -u path drops it too
+	"RYSH_GITHUB_TOKEN",
 	// the release names in the session store (root-order-105 R2 section, root-order-104 §3);
 	// exact, so the static paths drop them too: R2_ACCESS_KEY_ID matches no pattern at all
 	"R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_TOKEN", "NFPM_PASSPHRASE",
@@ -71,6 +110,11 @@ var denyExact = []string{
 	"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
 	"CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
 	"CLAUDE_PID", "CLAUDE_EFFORT",
+	// T3-1b (c): env switches that loosen an agent's approvals. A parent shell
+	// must not turn them on behind the user's back; the user opts in with the
+	// agent's own flag in the pane. dev.meta.ai/docs/muse-code/permissions,
+	// fx.sh/docs/configure-fx/configuration.
+	"MUSE_PERMISSION_PROFILE_FAIL_OPEN", "FX_PERMISSION_MODE",
 }
 
 // denyPrefixes / denySuffixes / denyContains are the credential-shaped patterns:
@@ -115,6 +159,43 @@ var (
 // still use the static StaticPrefix — see the package report (ORDER-64).
 var keepCodex = []string{"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"}
 
+// keepCursor is the key Cursor's agent reads (cursor.com/docs/cli: "can also
+// use CURSOR_API_KEY env var"); a browser login needs no env name at all.
+var keepCursor = []string{"CURSOR_API_KEY"}
+
+// keepOpenCode are the provider keys opencode reads by env name
+// (opencode.ai/docs/providers). Names only; a /connect login lives in
+// opencode's own store, which rysh never reads.
+var keepOpenCode = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"}
+
+// keepGrok is the key grok reads for API-key auth (docs.x.ai/build/settings/
+// reference: XAI_API_KEY "when not using browser/session login"); a grok login
+// needs no env name. GROK_HOME matches no DENY pattern and passes anyway.
+var keepGrok = []string{"XAI_API_KEY"}
+
+// keepKiro is kiro-cli's headless key (kiro.dev/docs/getting-started/
+// authentication: KIRO_API_KEY); a browser login needs no env name.
+var keepKiro = []string{"KIRO_API_KEY"}
+
+// Antigravity keeps nothing: its one key name, GEMINI_API_KEY, is an exact
+// DENY (root-0349), and a pane that runs agy on a key gets it by ##pane
+// secret-env. ACP keeps nothing either: rysh does not know what the agent is.
+
+// T3-1b (c). Pi keeps nothing: it reads some 35 providers' key names
+// (pi-mono coding-agent docs/providers.md) and signs in with /login, so
+// keeping them would hand every provider key in the shell to it; a pane that
+// runs pi on a key gets it by ##pane secret-env. PI_CODING_AGENT_DIR matches
+// no DENY pattern and passes.
+
+// keepMuse is Muse Code's key (dev.meta.ai/docs/muse-code/auth: META_API_KEY,
+// then a stored key, then the browser login).
+var keepMuse = []string{"META_API_KEY"}
+
+// keepFx is fx's AI Gateway key (fx.sh/docs/configure-fx/configuration).
+// VERCEL_OIDC_TOKEN, which fx also reads, is a wider Vercel credential and
+// passes only by ##pane secret-env. FX_HOME passes anyway.
+var keepFx = []string{"AI_GATEWAY_API_KEY"}
+
 // keepFor returns the exact KEEP set for kind, given the environment (only the
 // provider switches are looked at, for being non-empty).
 func keepFor(kind Kind, env []string) map[string]bool {
@@ -135,6 +216,18 @@ func keepFor(kind Kind, env []string) map[string]bool {
 		}
 	case Codex:
 		add(keepCodex)
+	case OpenCode:
+		add(keepOpenCode)
+	case Cursor:
+		add(keepCursor)
+	case Grok:
+		add(keepGrok)
+	case Kiro:
+		add(keepKiro)
+	case Muse:
+		add(keepMuse)
+	case Fx:
+		add(keepFx)
 	}
 	return keep
 }
@@ -178,6 +271,10 @@ func Denied(name string) bool {
 // Filter returns env without the variables kind must not inherit. env is the
 // KEY=VALUE form of os.Environ; order is preserved.
 func Filter(env []string, kind Kind) []string {
+	return currentManaged().apply(filter(env, kind))
+}
+
+func filter(env []string, kind Kind) []string {
 	keep := keepFor(kind, env)
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
@@ -193,10 +290,11 @@ func Filter(env []string, kind Kind) []string {
 // never values).
 func Dropped(env []string, kind Kind) []string {
 	keep := keepFor(kind, env)
+	m := currentManaged()
 	var names []string
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		if !keep[name] && Denied(name) {
+		if (!keep[name] && Denied(name)) || m.denied(name) {
 			names = append(names, name)
 		}
 	}
@@ -223,6 +321,14 @@ func StaticPrefix() string {
 		b.WriteString(" -u ")
 		b.WriteString(n)
 	}
+	// SC-E8: the workspace policy's managed.env.deny names (names only; the
+	// managed values are not set on this fallback path).
+	for _, n := range currentManaged().Deny {
+		if envNameOK.MatchString(n) {
+			b.WriteString(" -u ")
+			b.WriteString(n)
+		}
+	}
 	return b.String()
 }
 
@@ -241,7 +347,7 @@ func FilterStatic(env []string) []string {
 			out = append(out, kv)
 		}
 	}
-	return out
+	return currentManaged().apply(out)
 }
 
 // ForRunner is the env for a daemon-side exec of runner ("claude" → Filter;
@@ -252,3 +358,6 @@ func ForRunner(env []string, runner string) []string {
 	}
 	return FilterStatic(env)
 }
+
+// envNameOK is a plain environment name: what may follow `env -u` in a typed line.
+var envNameOK = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)

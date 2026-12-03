@@ -16,6 +16,7 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	sharedagentic "github.com/rysh-ai/rysh-cli-shared/agentic"
+	"github.com/rysh-ai/rysh-cli-shared/knowledge"
 	"github.com/rysh-ai/rysh-cli-shared/provider"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/board"
@@ -119,6 +120,9 @@ type world struct {
 	asks  map[string]*tools.FamilyAsk
 	sys   *actor.ActorSystem
 	extra []tools.ToolExecutor
+	// kinds: a profiled pane's heymates agent kind; its knowledge tools are
+	// opted in and allowed (as rysh family apply sets them).
+	kinds map[string]string
 
 	mu       sync.Mutex
 	execs    []*msg.MsgPaneExecPrompt // every MsgPaneExecPrompt a shim received
@@ -132,6 +136,12 @@ func newWorld(t *testing.T) *world { t.Helper(); return newWorldWith(t, nil) }
 
 // newWorldWith adds extra tools (offered and allowed) to every agent.
 func newWorldWith(t *testing.T, extra []tools.ToolExecutor) *world {
+	t.Helper()
+	return newWorldKinds(t, extra, nil)
+}
+
+// newWorldKinds also gives each pane in kinds its kind's knowledge tools.
+func newWorldKinds(t *testing.T, extra []tools.ToolExecutor, kinds map[string]string) *world {
 	t.Helper()
 	ns, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	if err != nil {
@@ -159,6 +169,10 @@ func newWorldWith(t *testing.T, extra []tools.ToolExecutor) *world {
 		asks:  map[string]*tools.FamilyAsk{},
 		sys:   actor.NewActorSystem(),
 		extra: extra,
+		kinds: kinds,
+	}
+	for id, kind := range kinds {
+		w.meta[id][domain.PaneMetaAgentTools] = strings.Join(append(strings.Split(familyTools, ","), knowledge.ToolNames(kind)...), ",")
 	}
 	w.serveWorkspace()
 	if _, err := board.ServeQueries(nc, func(string) *board.Store { return w.store }, nil); err != nil {
@@ -320,6 +334,12 @@ func (w *world) startAgent(id string) {
 		w.asks[id] = e.(*tools.FamilyAsk)
 	}
 	allow := strings.Split(familyTools, ",")
+	if kind := w.kinds[id]; kind != "" {
+		for _, e := range tools.NewKnowledgeTools(w.nc, id) {
+			fam.Register(e.Spec().Name, e)
+		}
+		allow = append(allow, knowledge.ToolNames(kind)...)
+	}
 	for _, e := range w.extra {
 		fam.Register(e.Spec().Name, e)
 		allow = append(allow, e.Spec().Name)

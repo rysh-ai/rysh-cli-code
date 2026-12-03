@@ -19,12 +19,15 @@ package hooks
 // claude adds it to the conversation.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -56,8 +59,17 @@ type claudeMatcher struct {
 // exports, else from claude's session id (rysh launches claude with
 // --session-id <pane id>).
 func ClaudeSettings(ryshBin, ryshDir, session string) ([]byte, error) {
+	return ClaudeSettingsFor(ryshBin, ryshDir, session, false)
+}
+
+// ClaudeSettingsFor is ClaudeSettings for a plan-first pane when planFirst.
+func ClaudeSettingsFor(ryshBin, ryshDir, session string, planFirst bool) ([]byte, error) {
 	if ryshBin == "" || ryshDir == "" {
 		return nil, errors.New("hooks: claude bridge needs the rysh binary and the .rysh directory")
+	}
+	if planFirst && !filepath.IsAbs(ryshBin) {
+		// security-lead ledger 491 PL-1: the gate never resolves rysh from PATH.
+		return nil, errors.New("hooks: the plan-first gate needs rysh by its absolute path")
 	}
 	base := shellQuote(ryshBin) + " hook emit --rysh-dir " + shellQuote(ryshDir)
 	if session != "" {
@@ -69,16 +81,25 @@ func ClaudeSettings(ryshBin, ryshDir, session string) ([]byte, error) {
 		cmd := base + " --event " + event + suffix
 		return []claudeHook{{Type: "command", Command: cmd, Timeout: claudeHookTimeout}}
 	}
+	gate := " || exit 2"
+	if planFirst {
+		gate = " --plan-first" + gate
+	}
 	settings := map[string]any{
 		"hooks": map[string][]claudeMatcher{
 			// Anything but a clean 0 from rysh — not found, crashed, killed —
 			// becomes 2: the gate fails closed even when rysh itself fails.
-			"PreToolUse":       {{Matcher: "*", Hooks: one("PreToolUse", " || exit 2")}},
+			"PreToolUse":       {{Matcher: "*", Hooks: one("PreToolUse", gate)}},
 			"PostToolUse":      {{Matcher: "*", Hooks: one("PostToolUse", "")}},
 			"Notification":     {{Hooks: one("Notification", "")}},
 			"Stop":             {{Hooks: one("Stop", "")}},
 			"UserPromptSubmit": {{Hooks: one("UserPromptSubmit", "")}},
 		},
+	}
+	if planFirst {
+		// --settings outranks the user, project and local settings files, so
+		// this false wins over a disableAllHooks: true in any of them.
+		settings["disableAllHooks"] = false
 	}
 	return json.MarshalIndent(settings, "", "  ")
 }
@@ -105,6 +126,8 @@ type EmitOptions struct {
 	Session string
 	// Event is the claude hook event the settings line was written for.
 	Event string
+	// PlanFirst: the pane's plan is not approved yet (E7-CORE).
+	PlanFirst bool
 }
 
 // claudeGateEvent is the one claude event whose exit 2 refuses something.
@@ -157,6 +180,13 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 
 	switch in.HookEventName {
 	case "PreToolUse":
+		if o.PlanFirst {
+			tool, err := planFirstToolOf(data)
+			if err != nil || !planFirstAllowed[tool] {
+				fmt.Fprintln(stderr, planFirstRefusal(tool))
+				return 2
+			}
+		}
 		ctx, cancel := context.WithTimeout(ctx, MaxTimeout)
 		defer cancel()
 		if blocked, why := cfg.Gate(ctx, PreTool, p, env); blocked {
@@ -183,6 +213,68 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 		fmt.Fprintf(stderr, "rysh hook: %v\n", cfg.Err)
 	}
 	return 0
+}
+
+// planFirstAllowed is what a plan-first pane may call before its plan is
+// approved (E7-CORE, out/e7-core-plan-first-design.md §2.2): reading, the
+// task list, questions and the plan itself. Exact claude tool names
+// (code.claude.com/docs/en/tools-reference). Anything else — Bash, Write,
+// Edit, NotebookEdit, Agent, every mcp__ tool, a name claude adds later — is
+// refused.
+var planFirstAllowed = map[string]bool{
+	"Read": true, "Glob": true, "Grep": true,
+	"TodoWrite": true, "TaskCreate": true, "TaskGet": true, "TaskList": true, "TaskUpdate": true,
+	"EnterPlanMode": true, "ExitPlanMode": true, "AskUserQuestion": true, "ToolSearch": true,
+}
+
+// planFirstToolOf reads tool_name strictly (ledger 491 PL-2): the input must be
+// one JSON object with exactly one string tool_name. A duplicate key, which
+// encoding/json would settle by taking the last, is refused.
+func planFirstToolOf(data []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return "", errors.New("hook input is not one JSON object")
+	}
+	tool, seen := "", false
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		key, _ := t.(string)
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return "", err
+		}
+		if key != "tool_name" {
+			continue
+		}
+		if seen {
+			return "", errors.New("hook input names tool_name twice")
+		}
+		seen = true
+		if err := json.Unmarshal(v, &tool); err != nil || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return "", errors.New("tool_name is not a string")
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return "", err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", errors.New("data after the hook input")
+	}
+	return tool, nil
+}
+
+var planFirstToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
+// planFirstRefusal is the reason claude hands the model. The tool name is
+// claude's, so an odd one is not echoed; the tool input never is.
+func planFirstRefusal(tool string) string {
+	if !planFirstToolName.MatchString(tool) {
+		tool = "this tool"
+	}
+	return "rysh plan-first: " + tool + " waits for plan approval; present the plan with ExitPlanMode and stop"
 }
 
 func report(w io.Writer, results []Result) {

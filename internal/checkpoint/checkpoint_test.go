@@ -473,3 +473,31 @@ func TestRemoveInRepoRefusesSymlinkedParents(t *testing.T) {
 		t.Fatalf("an escaping path: %v", err)
 	}
 }
+
+// G10 (Windows): Git for Windows ships core.autocrlf=true, and a restore then
+// wrote "a1\r\n" back for a file the checkpoint saw as "a1\n". A checkpoint
+// restores the bytes it saved, whatever the user's line-ending setting.
+func TestRestoreKeepsTheBytesUnderAutocrlf(t *testing.T) {
+	dir := newRepo(t)
+	gitT(t, dir, "config", "core.autocrlf", "true")
+	s := open(t, dir, "p")
+	ctx := context.Background()
+	if _, _, err := s.Save(ctx, "before turn"); err != nil {
+		t.Fatal(err)
+	}
+	writeT(t, dir, "a.txt", "agent edit\n")
+	writeT(t, dir, "new.txt", "n1\n")
+	if _, _, err := s.Save(ctx, "after turn"); err != nil {
+		t.Fatal(err)
+	}
+	writeT(t, dir, "new.txt", "n2\n")
+	if _, _, err := s.Restore(ctx, 1); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got := readT(t, dir, "a.txt"); got != "agent edit\n" {
+		t.Errorf("a.txt = %q, want the saved bytes %q", got, "agent edit\n")
+	}
+	if got := readT(t, dir, "new.txt"); got != "n1\n" {
+		t.Errorf("new.txt = %q, want the saved bytes %q", got, "n1\n")
+	}
+}

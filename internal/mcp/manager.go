@@ -279,8 +279,20 @@ func (m *Manager) AddServerScoped(ctx context.Context, def ServerDef, target Sco
 	if err := def.Validate(); err != nil {
 		return 0, err
 	}
+	// Adding a server is the user choosing to start it (##mcp add), so it is
+	// recorded as approved in the user's state (MC-4). An import never comes
+	// this way — it only writes the store.
+	if def.Source == "" {
+		def.Source = SourceManual
+	}
+	def.Approved = false
 	if target.Registry != nil && target.Key != "" && target.Key != "global" {
 		def.Scope = target.Key
+	}
+	if err := recordApproval(m.workDir, def); err != nil {
+		return 0, fmt.Errorf("record approval: %w", err)
+	}
+	if def.Scope != "" {
 		m.mu.Lock()
 		m.scopeTargets[def.Name] = target.Registry
 		m.mu.Unlock()
@@ -334,6 +346,39 @@ func (m *Manager) ReplayScope(ctx context.Context, scopeKey string, target Scope
 	}
 }
 
+// Approve records the user's approval of the named server, as it is now, in
+// the user's state (MC-4) and starts it. It returns the definition it starts, so the caller can show the exact
+// command and arguments (or URL), and the number of tools registered.
+func (m *Manager) Approve(ctx context.Context, name string) (ServerDef, int, error) {
+	defs, err := LoadStore(m.workDir)
+	if err != nil {
+		return ServerDef{}, 0, err
+	}
+	var def ServerDef
+	found := false
+	for _, d := range defs {
+		if d.Name == name {
+			def, found = d, true
+			break
+		}
+	}
+	if !found {
+		return ServerDef{}, 0, fmt.Errorf("no MCP server named %q in %s", name, StorePath(m.workDir))
+	}
+	if err := recordApproval(m.workDir, def); err != nil {
+		return def, 0, fmt.Errorf("record approval: %w", err)
+	}
+	n, err := m.connect(ctx, def)
+	if err != nil {
+		m.mu.Lock()
+		m.servers[def.Name] = &serverState{def: def, connected: false, lastErr: err.Error()}
+		m.mu.Unlock()
+		m.emit(StatusEvent{Server: def.Name, Phase: PhaseDisconnected, Detail: err.Error()})
+		return def, 0, err
+	}
+	return def, n, nil
+}
+
 // Reconnect re-establishes a configured server using its stored definition.
 func (m *Manager) Reconnect(ctx context.Context, name string) (int, error) {
 	m.mu.Lock()
@@ -383,6 +428,9 @@ func (m *Manager) RemoveServer(name string) error {
 	}
 	if err := m.persistRemove(name); err != nil {
 		slog.Warn("mcp: persist remove failed", "server", name, "err", err)
+	}
+	if err := forgetApproval(m.workDir, name); err != nil {
+		slog.Warn("mcp: forget approval failed", "server", name, "err", err)
 	}
 	if st == nil {
 		return fmt.Errorf("no MCP server named %q", name)
@@ -570,6 +618,13 @@ func (m *Manager) heartbeatTick() {
 func (m *Manager) connect(ctx context.Context, def ServerDef) (int, error) {
 	if err := def.Validate(); err != nil {
 		return 0, err
+	}
+	// MC-1/MC-4: every start path (Bootstrap, scope replay, reconnect, the
+	// auto-restart loop, ##mcp add) comes through here, so this is the one
+	// place a not-approved server is refused — before anything is spawned.
+	// Trust is the user's record, never a field of the project file.
+	if ok, why := trusted(m.workDir, def); !ok {
+		return 0, fmt.Errorf("not started: %s", why)
 	}
 
 	var tr transport

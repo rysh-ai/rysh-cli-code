@@ -5,10 +5,12 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/webauto"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // tempDir is t.TempDir() with symlinks resolved, and it is what every fixture
@@ -35,6 +37,10 @@ func writeConfig(t *testing.T, content string) string {
 	path := filepath.Join(dir, "rysh.config.yaml")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
+	}
+	// The user's own config, trusted on this machine (WT-3).
+	if err := TrustWorkspace(filepath.Join(dir, ".rysh"), path); err != nil {
+		t.Fatalf("trust: %v", err)
 	}
 	t.Chdir(dir)
 	return dir
@@ -135,7 +141,7 @@ func TestLoadWorkingDirectoryExpandsTilde(t *testing.T) {
 	// Without this it passed solely on machines that happened to have
 	// ~/root/github/rysh-ai — green locally for the author, red everywhere else.
 	home := tempDir(t)
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home)
 	want := filepath.Join(home, "root", "github", "rysh-ai")
 	if err := os.MkdirAll(want, 0o755); err != nil {
 		t.Fatalf("mkdir target: %v", err)
@@ -295,8 +301,8 @@ func TestResolveWorkingDirectory(t *testing.T) {
 		{
 			name:       "explicit absolute path wins",
 			configFile: plainCfg,
-			explicit:   "/var/data/work",
-			want:       "/var/data/work",
+			explicit:   wintest.AbsPath("/var/data/work"),
+			want:       wintest.AbsPath("/var/data/work"),
 		},
 		{
 			name:       "explicit relative path resolves against config dir",
@@ -803,7 +809,9 @@ func TestSetWorkspaceWorkingDir(t *testing.T) {
 		}
 
 		got := func() string { raw, _ := os.ReadFile(path); return string(raw) }()
-		if !strings.Contains(got, target) {
+		// A Windows path is written double-quoted with its backslashes escaped
+		// (G10); the loadFrom below checks the value itself.
+		if !strings.Contains(got, target) && !strings.Contains(got, strconv.Quote(target)) {
 			t.Errorf("config missing new working_directory %q:\n%s", target, got)
 		}
 		if !strings.Contains(got, "# my config") {

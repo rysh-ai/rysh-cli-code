@@ -6,9 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func newTestStore(t *testing.T) (*Store, string) {
@@ -40,8 +44,13 @@ func TestAddWritesOneFilePerEntryAndAGitignore(t *testing.T) {
 	if !strings.Contains(string(data), "kind: preference") || !strings.Contains(string(data), "prefer table-driven tests") {
 		t.Fatalf("entry file content is not the expected form")
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(path); wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Fatalf("entry file mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(path); err != nil {
+			t.Errorf("entry file not owner-only: %v", err)
+		}
 	}
 	gi, err := os.ReadFile(filepath.Join(ryshDir, "memory", ".gitignore"))
 	if err != nil || strings.TrimSpace(string(gi)) != "*" {

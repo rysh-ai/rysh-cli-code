@@ -17,7 +17,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -36,8 +38,23 @@ type Server struct {
 	KnownHosts string
 	HostKeyPub string // the server's real host key line
 	pid        int
-	cmd        *exec.Cmd
+	cmd        *exec.Cmd // the sshd wrapper, leader of its own process group
+	owner      *os.File  // the wrapper's stdin; closing it stops sshd
+	stopOnce   sync.Once
+	stopFn     func()
 }
+
+// stopGrace is how long cleanup waits for the wrapper to stop sshd before it
+// kills the wrapper's whole process group (sshd included).
+var stopGrace = 5 * time.Second
+
+// sshdWrapper runs sshd ($1 -D -f $2) in the background and stops it when
+// stdin reaches EOF. cat blocks on the pipe: no polling. A var for tests.
+var sshdWrapper = `"$1" -D -e -f "$2" &
+p=$!
+cat >/dev/null
+kill "$p" 2>/dev/null
+wait "$p"`
 
 // Gate skips t unless the gated tests are on and the tools exist.
 func Gate(t *testing.T) (sshd, keygen string) {
@@ -122,28 +139,40 @@ AllowUsers %s
 		}
 	})
 
-	cmd := exec.Command(sshd, "-D", "-e", "-f", filepath.Join(dir, "sshd_config"))
+	// sshd runs under a wrapper that stops it when its stdin reaches EOF. Only
+	// this process holds the pipe's write end, so the listener ends with this
+	// process however it ends — cleanup, a -timeout panic or SIGKILL. Without
+	// it a listener once outlived its test by days (0.2.19 TL).
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", sshdWrapper, "sshd-wrapper", sshd, filepath.Join(dir, "sshd_config"))
 	logf, err := os.Create(filepath.Join(dir, "sshd.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = r, logf, logf
+	ownGroup(cmd) // so a fallback kill reaches sshd too, not only /bin/sh (qa TL F2)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sshd: %v", err)
 	}
-	s.cmd, s.pid = cmd, cmd.Process.Pid
-	t.Cleanup(func() {
-		_ = s.cmd.Process.Signal(os.Interrupt) // the recorded pid only
+	_ = r.Close() // the wrapper has its own copy
+	s.cmd, s.owner = cmd, w
+	s.stopFn = func() {
+		_ = s.owner.Close() // the wrapper stops sshd and exits
 		done := make(chan struct{})
 		go func() { _ = s.cmd.Wait(); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(stopGrace):
+			killGroup(s.cmd.Process.Pid) // the wrapper's own group: sshd with it
 			_ = s.cmd.Process.Kill()
 			<-done
 		}
 		_ = logf.Close()
-	})
+	}
+	t.Cleanup(s.stop)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
@@ -156,10 +185,16 @@ AllowUsers %s
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if data, err := os.ReadFile(filepath.Join(dir, "sshd.pid")); err == nil {
+		s.pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+	}
 	return s
 }
 
-// PID is the recorded sshd pid.
+// stop ends sshd and its wrapper; once, from cleanup or a test.
+func (s *Server) stop() { s.stopOnce.Do(s.stopFn) }
+
+// PID is the recorded sshd pid (from its PidFile).
 func (s *Server) PID() int { return s.pid }
 
 // TrustRealHostKey writes known_hosts with the server's real key.

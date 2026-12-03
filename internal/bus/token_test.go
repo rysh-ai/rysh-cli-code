@@ -95,8 +95,11 @@ func TestTokenlessGuestFailsLoudly(t *testing.T) {
 		t.Fatalf("owner: %v", err)
 	}
 	defer owner.Close()
-	// The guest's HOME has no token (an older rysh, or another user).
+	// The guest's home has no token (an older rysh, or another user). Both names:
+	// Windows reads the home from USERPROFILE (G10 WIN-P P5: with HOME alone the guest
+	// still found the owner's token there and rightly joined).
 	t.Setenv("HOME", filepath.Join(home, "other"))
+	t.Setenv("USERPROFILE", filepath.Join(home, "other"))
 	_, err = New(Config{Mode: "embedded", Port: port, SessionName: "gst", DataDir: t.TempDir()})
 	if err == nil || !strings.Contains(err.Error(), "requires a token") {
 		t.Fatalf("guest without the token: want a loud refusal, got %v", err)

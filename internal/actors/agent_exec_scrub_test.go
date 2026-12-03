@@ -17,19 +17,39 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/activation"
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
+	"github.com/rysh-ai/rysh-cli-code/internal/approvals"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // TestMain lets this test binary stand in for `rysh exec-clean`, so the typed
 // lines are exercised end to end without building cmd/rysh.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "exec-clean" {
+		// LT-TO3: first statement, so a stand-in the host stalled before it
+		// ran is told apart from one that ran (the stall gate's marker).
+		if p := os.Getenv(execCleanStartedEnv); p != "" {
+			_ = os.WriteFile(p, nil, 0o600)
+		}
 		os.Exit(agentenv.Main(os.Args[2:], os.Environ(), os.Stdout, os.Stderr, agentenv.SysExec))
 	}
 	// No test reads or writes the real $HOME/.rysh/claude-account; the account
 	// tests point claudeAccountHome at a temp dir.
 	claudeAccountHome = func() string { return "" }
-	os.Exit(m.Run())
+	// Nor the real $HOME/.rysh/approvals.json (MC-4): approvals go to a temp dir.
+	approvalsDir, err := os.MkdirTemp("", "actors-approvals-")
+	if err != nil {
+		panic(err)
+	}
+	approvals.File = func() string { return filepath.Join(approvalsDir, "approvals.json") }
+	// Nor send an A1 activation report, or write its marker: the A1 tests
+	// bring their own reporter.
+	_ = os.Setenv(activation.OptOutEnv, "1")
+	code := m.Run()
+	_ = os.RemoveAll(approvalsDir)
+	removeKeptFixtures()
+	os.Exit(code)
 }
 
 var agentWord = regexp.MustCompile(`(^|[\s;&|])(claude|codex)(\s)`)
@@ -50,10 +70,11 @@ func runTyped(t *testing.T, line string, env []string) map[string]bool {
 	line = agentWord.ReplaceAllString(line, "${1}"+stub+"${3}")
 	line = strings.ReplaceAll(line, "\x00CLAUDE", "claude")
 	line = strings.ReplaceAll(line, "\x00CODEX", "codex")
-	cmd := exec.Command("/bin/bash", "-c", line)
+	cmd := exec.Command(wintest.Program(t, "/bin/bash", "bash"), "-c", line)
 	cmd.Env = env
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	// LT-TO5 (cli-core): bounded and stall-gated, not an open-ended wait.
+	out, err := execBoundedCmd(t, slowHostWait, true, cmd)
 	if err != nil {
 		t.Fatalf("typed line failed: %v\n%s", err, out)
 	}
@@ -79,18 +100,18 @@ func scrubFakeEnv(extra ...string) []string {
 }
 
 func TestTypedAgentLinesScrubCredentials(t *testing.T) {
-	agentenv.SetBinaryForTest(os.Args[0])
+	withAgentBinary(t, os.Args[0])
 	claudeLines := map[string]string{
-		"##claude launch (workspace_pane_claude.go)":   claudeLaunchCommand("sid-1", "", ""),
-		"native claude resume (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "sid-1", Resume: true}),
-		"native claude launch (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "sid-1"}),
+		"##claude launch (workspace_pane_claude.go)":   claudeLaunchCommand(goodSID, "", ""),
+		"native claude resume (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID, Resume: true}),
+		"native claude launch (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID}),
 		"native claude continue (native_agent.go)":     nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, Resume: true}),
-		"kill/respawn claude (workspace_ansa_kill.go)": ansaResumeCommand(nativeAgentClaude, "sid-1", ""),
+		"kill/respawn claude (workspace_ansa_kill.go)": ansaResumeCommand(nativeAgentClaude, goodSID, ""),
 	}
 	codexLines := map[string]string{
-		"native codex resume (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentCodex, SessionID: "sid-2", Resume: true}),
+		"native codex resume (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentCodex, SessionID: goodSID, Resume: true}),
 		"native codex launch (native_agent.go)":       nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentCodex}),
-		"kill/respawn codex (workspace_ansa_kill.go)": ansaResumeCommand(nativeAgentCodex, "sid-2", ""),
+		"kill/respawn codex (workspace_ansa_kill.go)": ansaResumeCommand(nativeAgentCodex, goodSID, ""),
 	}
 	for site, line := range claudeLines {
 		if strings.Contains(line, "FAKE-") {

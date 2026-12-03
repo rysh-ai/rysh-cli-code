@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
@@ -186,6 +187,9 @@ func runConnect(cfg config.Config, logger *slog.Logger, args []string) error {
 // claimCompany exchanges the code for the key. Every code failure comes back
 // as the server's single message, so this only relays it.
 func claimCompany(server, code, vehicle, device string) (*connectClaim, error) {
+	if err := localonly.Check("company"); err != nil {
+		return nil, err
+	}
 	server = strings.TrimRight(server, "/")
 	if !strings.HasPrefix(server, "http://") && !strings.HasPrefix(server, "https://") {
 		return nil, fmt.Errorf("server must be a URL such as https://letchat.ai, got %q", server)
@@ -337,7 +341,14 @@ func writeCompanyWorkspace(dir string, claim *connectClaim) (string, string, err
 			"# upstream.api_key names a READ-ONLY key for this company's workspace, stored in .rysh/secrets;\n" +
 			"# revoke it from the dashboard.\n" +
 			"rysh:\n  session_name: " + claim.Company.Slug + "\n"
-		if err := os.WriteFile(cfgPath, []byte(header), 0o600); err != nil {
+		// A brand-new workspace rysh creates for the user starts trusted
+		// (WT-3: rysh's own first write); its upstream block is gated since
+		// ledger 368, so an untrusted one would come up with the connection
+		// off. An EXISTING directory keeps whatever trust it had.
+		keep := config.KeepTrustAcrossOwnWrite(config.RyshDirForConfigFile(cfgPath), cfgPath)
+		err := os.WriteFile(cfgPath, []byte(header), 0o600)
+		keep()
+		if err != nil {
 			return "", "", fmt.Errorf("could not write %s: %w", cfgPath, err)
 		}
 	}

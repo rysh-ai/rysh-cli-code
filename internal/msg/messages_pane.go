@@ -94,6 +94,33 @@ type MsgPaneSetMeta struct {
 	Value string `json:"value,omitempty"`
 }
 
+// MsgTaskSetupInPane is the workspace's note to itself to type a task workspace's setup line into the pane
+// `##task start` just created (SC-E2), once that pane exists. Retries counts down like MsgLaunchClaudeInPane's.
+type MsgTaskSetupInPane struct {
+	PaneID  string `json:"pane_id"`
+	Command string `json:"command"`
+	Retries int    `json:"retries"`
+}
+
+// MsgTaskWorkspaceCommand is the app window's New workspace or `##task start|archive|restore` (SC-E2), asked of
+// the workspace by the web server for a client on the desktop app's private door. It names no actor: it always
+// runs as the window (cli-core review F1).
+type MsgTaskWorkspaceCommand struct {
+	Verb     string `json:"verb"`
+	ID       string `json:"id,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Sandbox  string `json:"sandbox,omitempty"`
+	Setup    bool   `json:"setup,omitempty"`
+	NoScript bool   `json:"no_script,omitempty"`
+	NoPane   bool   `json:"no_pane,omitempty"`
+}
+
+// MsgTaskWorkspaceReply is the command's output lines, or why it failed.
+type MsgTaskWorkspaceReply struct {
+	Lines []string `json:"lines,omitempty"`
+	Error string   `json:"error,omitempty"`
+}
+
 // MsgLaunchClaudeInPane is the workspace's note to itself to finish a
 // `##pane new --claude`: the pane is created by a message that travels down the
 // actor hierarchy, so its id does not exist yet when the command returns — only
@@ -132,6 +159,12 @@ type MsgLaunchClaudeInPane struct {
 	// `##pane new --claude` leaves it off — that pane's claude stays the
 	// human's to bring back.
 	Native bool `json:"native,omitempty"`
+
+	// Resume and Cwd are `##pane new --claude --resume / --cwd` (BP part B):
+	// `claude --resume <SessionID>` instead of a fresh session, and the pane's
+	// shell cds to Cwd first.
+	Resume bool   `json:"resume,omitempty"`
+	Cwd    string `json:"cwd,omitempty"`
 }
 
 // MsgDiscoverCodexSession is the workspace's note to itself to find out which
@@ -467,6 +500,15 @@ type MsgAttentionEnable struct {
 type MsgAttentionDisable struct {
 	PaneID       string `json:"pane_id,omitempty"`
 	HumanoidName string `json:"humanoid_name,omitempty"`
+}
+
+// MsgPaneWithdrawApproval asks a pane to withdraw the approval its rysh agent
+// holds (C6: an interrupt of a native turn). The pane answers the held request
+// with a refusal under its own id, so the waiting tool never runs and the pane
+// stops saying "needs you". Nothing held: nothing happens.
+type MsgPaneWithdrawApproval struct {
+	PaneID string `json:"pane_id"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // MsgReloadPromptsRequest asks the active WorkspaceActor to re-read the

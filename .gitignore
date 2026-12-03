@@ -57,3 +57,6 @@ internal/web/frontend/dist/
 
 # make artifacts (coverage reports, wire-test evidence)
 .build/
+
+# scripts/release/build-sdks.sh output (row SDK)
+/dist/sdk/

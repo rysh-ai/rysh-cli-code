@@ -8,6 +8,7 @@ package actors
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -15,9 +16,10 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/checkpoint"
+	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
-const checkpointUsage = "usage: ##checkpoint [list] | save [label] | diff [n] | restore <n> | undo\n"
+const checkpointUsage = "usage: ##checkpoint [list [--json]] | save [label] | diff [n] | restore <n> [--json] [--no-tell] | undo [--json] [--no-tell]\n"
 
 // checkpointTimeout bounds one command; a snapshot of a huge tree is the slow
 // case, and the actor goroutine must not wait on it forever.
@@ -32,7 +34,82 @@ func (w *WorkspaceActor) handleCheckpointCommand(out *strings.Builder, paneID st
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkpointTimeout)
 	defer cancel()
-	return runCheckpointCommand(ctx, out, w.checkpointDir(paneID), paneID, args)
+	res, err := runCheckpointCommandResult(ctx, out, w.checkpointDir(paneID), paneID, args)
+	if err != nil || !res.Done {
+		return err
+	}
+	// SC-E4: keep the agent's chat consistent — tell it what was undone.
+	told, why := false, ""
+	snap := w.paneSnapshotByID(paneID)
+	var meta map[string]string
+	if snap != nil {
+		meta = snap.Meta
+	}
+	prog, _ := w.ansaRouterFor().tr.Probe(paneID)
+	if ok, reason := shouldTellAgent(meta, prog, res.NoTell); ok {
+		r := w.routeThroughAnsa("", paneID, msg.AnsaModePrompt, restoreNote(res))
+		told, why = r.OK, "told the agent in this pane what was undone"
+		if !r.OK {
+			why = "could not tell the agent: " + ansaRefusalLine(r)
+		}
+	} else {
+		why = reason
+	}
+	if res.JSON {
+		b, _ := json.Marshal(map[string]any{
+			"restored_to": res.Restored.Label, "restored_commit": res.Restored.Commit,
+			"safety_checkpoint": res.Safety.N, "files": res.Files, "agent_told": told, "agent_note": why,
+		})
+		out.Write(b)
+		return nil
+	}
+	fmt.Fprintf(out, "%s\n", why)
+	return nil
+}
+
+// restoreResult is what a restore or undo did (SC-E4).
+type restoreResult struct {
+	Done     bool
+	Restored checkpoint.Checkpoint
+	Safety   checkpoint.Checkpoint
+	Files    []string
+	NoTell   bool
+	JSON     bool
+}
+
+// checkpointJSON is one checkpoint as the web and desktop buttons read it.
+type checkpointJSON struct {
+	N      int    `json:"n"`
+	Seq    int    `json:"seq"`
+	Label  string `json:"label"`
+	Time   string `json:"time"`
+	Commit string `json:"commit"`
+}
+
+// restoreNote is what the pane's agent is told after a restore: rysh cannot
+// rewind its conversation, so it says what moved.
+func restoreNote(r restoreResult) string {
+	files := strings.Join(r.Files, ", ")
+	if files == "" {
+		files = "(no file differed)"
+	}
+	return fmt.Sprintf("[rysh] Your files were put back to the checkpoint %q from %s. Edits made after it are undone in: %s. "+
+		"Re-read those files before you continue; do not rely on edits you made after that point.",
+		r.Restored.Label, r.Restored.Time.UTC().Format("2006-01-02 15:04 UTC"), files)
+}
+
+// shouldTellAgent: only an agent rysh started, running in the foreground, and
+// not with --no-tell.
+func shouldTellAgent(meta map[string]string, foreground string, noTell bool) (bool, string) {
+	switch {
+	case noTell:
+		return false, "agent not told (--no-tell)"
+	case strings.TrimSpace(meta[metaAgentNative]) == "":
+		return false, "no agent rysh started in this pane: nothing told"
+	case strings.TrimSpace(foreground) == "":
+		return false, "the pane's agent is not running: nothing told (tell it when you restart it)"
+	}
+	return true, ""
 }
 
 // checkpointDir is the directory a pane's checkpoints are taken in: where its
@@ -51,9 +128,29 @@ func (w *WorkspaceActor) checkpointDir(paneID string) string {
 // runCheckpointCommand is the handler body, free of the actor so it is tested
 // against real repositories.
 func runCheckpointCommand(ctx context.Context, out *strings.Builder, dir, paneID string, args []string) error {
-	fail := func(err error) error {
+	_, err := runCheckpointCommandResult(ctx, out, dir, paneID, args)
+	return err
+}
+
+// runCheckpointCommandResult is runCheckpointCommand that also returns what a
+// restore or undo did, and takes --json / --no-tell.
+func runCheckpointCommandResult(ctx context.Context, out *strings.Builder, dir, paneID string, args []string) (restoreResult, error) {
+	var res restoreResult
+	var rest []string
+	for _, a := range args {
+		switch a {
+		case "--json":
+			res.JSON = true
+		case "--no-tell":
+			res.NoTell = true
+		default:
+			rest = append(rest, a)
+		}
+	}
+	args = rest
+	fail := func(err error) (restoreResult, error) {
 		fmt.Fprintf(out, "checkpoint: %v\n", err)
-		return err
+		return restoreResult{}, err
 	}
 	store, err := checkpoint.Open(dir, paneID)
 	if err != nil {
@@ -82,9 +179,18 @@ func runCheckpointCommand(ctx context.Context, out *strings.Builder, dir, paneID
 		if err != nil {
 			return fail(err)
 		}
+		if res.JSON {
+			rows := make([]checkpointJSON, 0, len(list))
+			for _, cp := range list {
+				rows = append(rows, checkpointJSON{N: cp.N, Seq: cp.Seq, Label: cp.Label, Time: cp.Time.UTC().Format(time.RFC3339), Commit: cp.Commit})
+			}
+			b, _ := json.Marshal(rows)
+			out.Write(b)
+			return res, nil
+		}
 		if len(list) == 0 {
 			fmt.Fprintf(out, "no checkpoints for this pane in %s\n", store.Root())
-			return nil
+			return res, nil
 		}
 		fmt.Fprintf(out, "checkpoints in %s (1 = newest):\n", store.Root())
 		for _, cp := range list {
@@ -119,22 +225,30 @@ func runCheckpointCommand(ctx context.Context, out *strings.Builder, dir, paneID
 		if err != nil {
 			return fail(err)
 		}
-		restored, _, err := store.Restore(ctx, n)
+		restored, safety, err := store.Restore(ctx, n)
 		if err != nil {
 			return fail(err)
 		}
-		printRestored(out, restored)
+		res.Done, res.Restored, res.Safety = true, restored, safety
+		res.Files, _ = store.ChangedBetween(ctx, safety.Tree, restored.Tree)
+		if !res.JSON {
+			printRestored(out, restored)
+		}
 	case "undo":
-		restored, _, err := store.Undo(ctx)
+		restored, safety, err := store.Undo(ctx)
 		if err != nil {
 			return fail(err)
 		}
-		printRestored(out, restored)
+		res.Done, res.Restored, res.Safety = true, restored, safety
+		res.Files, _ = store.ChangedBetween(ctx, safety.Tree, restored.Tree)
+		if !res.JSON {
+			printRestored(out, restored)
+		}
 	default:
 		fmt.Fprint(out, checkpointUsage)
-		return fmt.Errorf("unknown ##checkpoint subcommand: %q", sub)
+		return restoreResult{}, fmt.Errorf("unknown ##checkpoint subcommand: %q", sub)
 	}
-	return nil
+	return res, nil
 }
 
 func printRestored(out *strings.Builder, cp checkpoint.Checkpoint) {

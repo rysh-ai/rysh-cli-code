@@ -14,8 +14,16 @@
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:* wss://*.rysh.ai https://*.rysh.ai; img-src 'self' data:;"
     />
     <title>Rysh</title>
-    <script type="module" crossorigin src="/assets/index-BZKKbHTj.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-BUmZpz2b.css">
+    <!-- G1b: installable on a phone (Add to Home Screen); /manifest.webmanifest and /icons/* are served by the
+         daemon as app shell (rysh-cli internal/web). -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#0f1117" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Rysh" />
+    <script type="module" crossorigin src="/assets/index-XX4bbIe0.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-Bf6u5d38.css">
   </head>
   <body>
     <div id="root"></div>

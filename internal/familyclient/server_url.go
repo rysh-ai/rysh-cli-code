@@ -18,14 +18,14 @@ import (
 func ValidateServer(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return errors.New("no family server URL")
+		return errors.New("no heymates server URL")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" {
-		return errors.New("the family server must be an absolute URL such as https://host[:port]")
+		return errors.New("the heymates server must be an absolute URL such as https://host[:port]")
 	}
 	if u.User != nil {
-		return fmt.Errorf("the family server URL for %s must not carry user info", u.Hostname())
+		return fmt.Errorf("the heymates server URL for %s must not carry user info", u.Hostname())
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https", "wss":
@@ -34,9 +34,9 @@ func ValidateServer(raw string) error {
 		if isLoopbackHost(u.Hostname()) {
 			return nil
 		}
-		return fmt.Errorf("the family server %s must use https: plain http would send your password and tokens unencrypted (it is allowed only on a loopback host)", u.Hostname())
+		return fmt.Errorf("the heymates server %s must use https: plain http would send your password and tokens unencrypted (it is allowed only on a loopback host)", u.Hostname())
 	default:
-		return fmt.Errorf("the family server %s must use https (or http on a loopback host)", u.Hostname())
+		return fmt.Errorf("the heymates server %s must use https (or http on a loopback host)", u.Hostname())
 	}
 }
 

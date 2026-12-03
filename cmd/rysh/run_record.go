@@ -27,6 +27,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
@@ -34,7 +35,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -45,6 +45,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-shared/secretnat"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
+	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
 
@@ -374,7 +375,7 @@ func captureRunRecordRepo(dir string, before map[string]string, inRepo bool) run
 		return runRecordRepo{BaseNote: "the run directory is not a git repository"}
 	}
 	r := runRecordRepo{DirtyBefore: len(before) > 0}
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "-q", "HEAD").Output()
+	out, err := safegit.Command(context.Background(), "-C", dir, "rev-parse", "--verify", "-q", "HEAD").Output()
 	if err != nil {
 		r.BaseNote = "the repository has no commits (unborn HEAD)"
 		return r

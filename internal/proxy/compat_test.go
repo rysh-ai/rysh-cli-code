@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestProfileFor_TolerantLookup(t *testing.T) {
@@ -235,7 +237,7 @@ func TestNoteGoverned_FlowsFromServeHTTP(t *testing.T) {
 func identityHome(t *testing.T, files map[string]string) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home) // USERPROFILE too: os.UserHomeDir reads it on Windows
 	for rel, target := range files {
 		path := filepath.Join(home, rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

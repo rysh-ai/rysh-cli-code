@@ -17,6 +17,7 @@ package actors
 
 import (
 	"log/slog"
+	pkgregistry "github.com/rysh-ai/rysh-cli-code/internal/registry"
 	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
@@ -34,7 +35,12 @@ func (w *WorkspaceActor) autoStartWebServer() {
 	}
 	w.webServer = web.NewServer(port, w.sessionName, w.pub, w.nc, w.pub.Codecs())
 	w.wireWebGuestOf()
+	w.armWebRouteProbe() // SS-5 LAN probe, if the session is shared by relay
 	w.webServer.SetFSBrowser(w.webFSBrowser())
+	w.webServer.SetPortRoots(w.webPortRoots()) // design 120 S2
+	w.webServer.SetArtifactReader(w.webArtifactReader()) // E7-ART
+	w.wireWebPackages()
+	w.wireWebReview()
 	if settings.Host != "" {
 		w.webServer.SetHost(settings.Host)
 	}
@@ -44,6 +50,7 @@ func (w *WorkspaceActor) autoStartWebServer() {
 	// can see that this is the desktop app's own sidecar and leave it ungated: a
 	// stored login must never lock the app out of the daemon it just spawned.
 	w.applyWebCredentials(w.webServer, nil)
+	w.syncWebRemoteRules()
 	// A credentials file holds a bcrypt hash — enough to check a password,
 	// useless for re-establishing one. The secret store holds the literal
 	// login, so it is what makes a session serve the SAME credentials after a
@@ -182,4 +189,14 @@ func sameBindHost(a, b string) bool {
 		return s
 	}
 	return norm(a) == norm(b)
+}
+
+// wireWebPackages points the web skills catalog (/api/packages) at this
+// workspace's rysh dir and registry index (SKL). Without a rysh dir it stays
+// unwired and answers 503.
+func (w *WorkspaceActor) wireWebPackages() {
+	if w.webServer == nil || w.cfg.RyshDir == "" {
+		return
+	}
+	w.webServer.SetPackages(w.cfg.RyshDir, pkgregistry.IndexURL(w.cfg.Registry.URL))
 }

@@ -84,7 +84,7 @@ func resolve(what, query string, n int, id, name func(int) string) (int, error) 
 
 // ResolveFamily finds one family by id, case-insensitive name or id prefix.
 func ResolveFamily(fams []Family, query string) (Family, error) {
-	i, err := resolve("family", query, len(fams),
+	i, err := resolve("mates group", query, len(fams),
 		func(i int) string { return fams[i].ID },
 		func(i int) string { return fams[i].Name })
 	if err != nil {

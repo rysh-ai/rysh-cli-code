@@ -32,3 +32,16 @@ func TestSpendStatus(t *testing.T) {
 		t.Fatal("spendStatus with a ceiling warning should not be empty")
 	}
 }
+
+// SS-2 (design 119 S3): the relay control notice leads the status bar.
+func TestRelayStatusShowsWhileARelayControllerHoldsTheSession(t *testing.T) {
+	m := Model{snapshot: domain.WorkspaceSnapshot{}}
+	if got := m.relayStatus(); got != "" {
+		t.Fatalf("relayStatus with nobody in control = %q, want empty", got)
+	}
+	notice := "RELAY CONTROL: you, from web, since 15:02Z (##share session stop ends it)"
+	m = Model{snapshot: domain.WorkspaceSnapshot{RelayControl: notice}}
+	if got := m.relayStatus(); !strings.Contains(got, notice) {
+		t.Fatalf("relayStatus = %q, want the notice %q", got, notice)
+	}
+}

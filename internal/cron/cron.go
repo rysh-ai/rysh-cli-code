@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	_ "time/tzdata" // G10 WIN-P P3: Windows has no zoneinfo; embed it so named zones load everywhere (~450 KB)
 
 	robfig "github.com/robfig/cron/v3"
 )

@@ -167,11 +167,7 @@ func (p *PaneActor) startShell() {
 		if srv := proxy.Current(); srv != nil {
 			srv.NotePane(p.id)
 		}
-		extras = append(extras,
-			"ANTHROPIC_BASE_URL="+base+"/anthropic/"+p.id,
-			"OPENAI_BASE_URL="+base+"/openai/"+p.id,
-			"GEMINI_BASE_URL="+base+"/gemini/"+p.id,
-		)
+		extras = append(extras, proxy.PaneBaseURLEnv(base, p.id)...)
 		if p.cfg.Proxy.InjectKey {
 			// Dummy pane-side key; the real key is injected proxy-side.
 			//

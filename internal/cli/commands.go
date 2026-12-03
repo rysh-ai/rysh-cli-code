@@ -32,6 +32,12 @@ import (
 // turn, have their own much longer budgets and do not use this.
 const defaultTimeout = 30 * time.Second
 
+// SessionNotFoundError is a session name with no record. Its text is fixed:
+// rysh-server matches it (C6c), and rysh exec --json names it by code too.
+type SessionNotFoundError struct{ Name string }
+
+func (e *SessionNotFoundError) Error() string { return fmt.Sprintf("session %q not found", e.Name) }
+
 // resolveSession finds a running or detached session by name (or default) and
 // returns its record. The session's NATS server must be reachable.
 func resolveSession(store *session.Store, name string) (session.Record, error) {
@@ -41,7 +47,7 @@ func resolveSession(store *session.Store, name string) (session.Record, error) {
 	rec, err := store.Get(name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return session.Record{}, fmt.Errorf("session %q not found", name)
+			return session.Record{}, &SessionNotFoundError{Name: name}
 		}
 		return session.Record{}, err
 	}
@@ -598,8 +604,15 @@ func RyshCommand(store *session.Store, sessionName, tabID, paneID, command strin
 // `rysh exec` needs this to render --json, and to keep "the command failed"
 // (resp.OK == false) distinct from "we could not ask" (a transport error) —
 // the two mean different things to a script and want different exit codes.
-func RyshCommandResult(store *session.Store, sessionName, tabID, paneID, command string) (*msg.MsgCLIResponse, error) {
-	return ryshCommandResult(store, sessionName, &msg.MsgCLIRyshCommand{TabID: tabID, PaneID: paneID, Command: command})
+func RyshCommandResult(store *session.Store, sessionName, tabID, paneID, command string, from ...string) (*msg.MsgCLIResponse, error) {
+	return ryshCommandResult(store, sessionName, &msg.MsgCLIRyshCommand{TabID: tabID, PaneID: paneID, Command: command, From: firstOf(from)})
+}
+
+func firstOf(s []string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	return s[0]
 }
 
 // RyshCommandQuiet is RyshCommandResult for a PROGRAM's ## command: the daemon
@@ -609,8 +622,8 @@ func RyshCommandResult(store *session.Store, sessionName, tabID, paneID, command
 // is the human's active pane, and with dozens of agents the echoes and the
 // layout refresh each history append forces are what made a busy session's
 // claude pane flip to its shell view.
-func RyshCommandQuiet(store *session.Store, sessionName, tabID, paneID, command string) (*msg.MsgCLIResponse, error) {
-	return ryshCommandResult(store, sessionName, &msg.MsgCLIRyshCommand{TabID: tabID, PaneID: paneID, Command: command, Quiet: true})
+func RyshCommandQuiet(store *session.Store, sessionName, tabID, paneID, command string, from ...string) (*msg.MsgCLIResponse, error) {
+	return ryshCommandResult(store, sessionName, &msg.MsgCLIRyshCommand{TabID: tabID, PaneID: paneID, Command: command, Quiet: true, From: firstOf(from)})
 }
 
 func ryshCommandResult(store *session.Store, sessionName string, req *msg.MsgCLIRyshCommand) (*msg.MsgCLIResponse, error) {

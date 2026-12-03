@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // sandboxFixture is a throwaway host for `exec-clean --sandbox`: a home, a
@@ -293,7 +294,7 @@ func TestMainSandboxProxyStartsTheBridge(t *testing.T) {
 	defer func() { sandboxDeps = old }()
 	sandboxDeps.StartBridge = func(dir, upstream string, bus []int) (*sandbox.Bridge, error) {
 		started = append(started, upstream)
-		return &sandbox.Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: "/opt/rysh/bin/rysh", Port: 7777}, nil
+		return &sandbox.Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: wintest.AbsPath("/opt/rysh/bin/rysh"), Port: 7777}, nil
 	}
 	writeSessionRecord(t, rysh, "s2", `{"proxy_port":7777}`)
 	env := []string{"PATH=/usr/bin:/bin", "RYSH_SESSION=s2", "ANTHROPIC_BASE_URL=http://127.0.0.1:7777", "ANTHROPIC_API_KEY=synthetic"}
@@ -345,7 +346,7 @@ func TestMainSandboxProxyUpstreamIsTheSessionRecord(t *testing.T) {
 	defer func() { sandboxDeps = old }()
 	sandboxDeps.StartBridge = func(dir, upstream string, bus []int) (*sandbox.Bridge, error) {
 		started = append(started, upstream)
-		return &sandbox.Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: "/opt/rysh/bin/rysh", Port: 7777}, nil
+		return &sandbox.Bridge{Dir: dir, Socket: filepath.Join(dir, "bridge.sock"), Binary: wintest.AbsPath("/opt/rysh/bin/rysh"), Port: 7777}, nil
 	}
 	run := func(url string) (int, string) {
 		var c capturedExec

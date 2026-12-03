@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 	"sort"
 	"strings"
 	"time"
@@ -147,7 +148,7 @@ func (s *Store) Add(kind Kind, text, source string, known []string) (Entry, erro
 // ensureDirs creates the folders (0700) and the .gitignore that keeps the
 // memory folder out of git.
 func (s *Store) ensureDirs() error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(s.dir); err != nil {
 		return err
 	}
 	gi := filepath.Join(s.root, ".gitignore")

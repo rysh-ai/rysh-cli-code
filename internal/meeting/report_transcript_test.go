@@ -6,9 +6,12 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // H-61 (045 D5): the reporter keeps no raw transcript unless the owner turns
@@ -59,6 +62,12 @@ func TestReporterKeepsTheTranscriptOnlyWithItsOwnConsent(t *testing.T) {
 		t.Fatalf("transcript:\n%s", b)
 	}
 	for path, want := range map[string]os.FileMode{dir: 0o700, transcript: 0o600, ev.Path: 0o600} {
+		if runtime.GOOS == "windows" {
+			if err := privfile.Check(path); err != nil {
+				t.Fatalf("%s: not owner-only: %v", path, err)
+			}
+			continue
+		}
 		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
 			t.Fatalf("%s: %v %v, want %v", path, info.Mode().Perm(), err, want)
 		}

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
@@ -50,6 +51,8 @@ var sandboxDeps = sandboxEnv{
 
 type sandboxRequest struct {
 	Profile, RyshDir, Workspace string
+	// BusDataDirs are the daemon's own bus stores, from --bus-data-dir.
+	BusDataDirs []string
 }
 
 // runSandboxed prepares the sandbox and execs it. env is already Filter()ed.
@@ -66,8 +69,19 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 		cfgDir = ".claude"
 	case Codex:
 		cfgDir = ".codex"
+	case ACP:
+		// T3 (b1): rysh does not know what the agent is, so it gets a home of
+		// its own (acpAgentName) with nothing copied into it.
+		cfgDir = ".rysh-acp"
 	default:
 		return fail(fmt.Errorf("sandbox: --sandbox does not support %s", kind))
+	}
+	agent := ""
+	if kind == ACP {
+		var ok bool
+		if agent, ok = acpAgentName(argv); !ok {
+			return fail(fmt.Errorf("sandbox: the ACP agent's name must be a plain file name to get a sandbox home"))
+		}
 	}
 	prof, err := sandbox.Resolve(req.RyshDir, req.Profile)
 	if err != nil {
@@ -110,11 +124,16 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 		Env:          env,
 		Rules:        rules,
 		BusPorts:     sandbox.BusPorts(ryshDir, env),
+		BusDataDirs:  sandboxStores(ryshDir, req.BusDataDirs),
 		ProxyPort:    sandbox.SessionProxyPort(ryshDir, env),
 		ID:           newSandboxID(),
 	}
 	copyConfig := prof.CopyConfig
-	if kind == Codex {
+	switch kind {
+	case ACP:
+		spec.Home = sandbox.ACPHomeDir(ryshDir, prof.Name, agent)
+		copyConfig = nil
+	case Codex:
 		// copy_config names claude's entries; codex gets its own fixed set.
 		copyConfig = sandbox.DefaultCopyConfigFor(string(Codex))
 		spec.SetEnv = []string{"CODEX_HOME=" + filepath.Join(spec.Home, cfgDir)}
@@ -149,6 +168,66 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 	return 0 // only reached by a test double
 }
 
+// acpAgentName is the ACP agent's binary name, which names its sandbox home:
+// one home per agent, so a login one agent keeps there is not another's. A
+// name that is not a plain file name (a path element, a hidden name, a space
+// or a control character) is refused rather than cleaned up.
+func acpAgentName(argv []string) (string, bool) {
+	if len(argv) == 0 {
+		return "", false
+	}
+	name := filepath.Base(argv[0])
+	if name == "" || name[0] == '.' || name[0] == '-' {
+		return "", false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return "", false
+		}
+	}
+	return name, true
+}
+
+func busDataDirFlags(dirs []string) string {
+	var b strings.Builder
+	for _, d := range dirs {
+		if d != "" {
+			b.WriteString(" --bus-data-dir " + quoteAnyShell(ShellSlashes(d)))
+		}
+	}
+	return b.String()
+}
+
+// sandboxStores is the bus stores a sandbox hides (design 101 PM-3b): the
+// daemon's own (--bus-data-dir) and every one in the session records under
+// ryshDir, each as given AND symlink-resolved, so a deny written for one
+// spelling still matches the path the sandbox sees (macOS /var vs
+// /private/var). It only ever adds paths.
+func sandboxStores(ryshDir string, flags []string) []string {
+	var out []string
+	add := func(p string) {
+		for _, o := range out {
+			if o == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+	for _, d := range append(append([]string(nil), flags...), sandbox.BusDataDirs(ryshDir)...) {
+		if !filepath.IsAbs(d) {
+			continue
+		}
+		c := filepath.Clean(d)
+		add(c)
+		if r, err := filepath.EvalSymlinks(c); err == nil {
+			add(r)
+		}
+	}
+	return out
+}
+
 func absClean(p string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("sandbox: empty path")
@@ -179,17 +258,22 @@ func newSandboxID() string {
 // host without the rysh binary it prints why and starts nothing. The plain
 // TypedLine's static `env -u … CMD` fallback would run the agent unsandboxed,
 // which is exactly what a sandboxed pane must never do.
-func SandboxedTypedLine(kind Kind, profile, ryshDir, workspace, cmd string) string {
+//
+// busDataDirs are the daemon's own bus stores (design 101 PM-3b), passed as
+// --bus-data-dir so the sandbox hides them even when the session records are
+// not under ryshDir (session.dir / RYSH_SESSION_DIR).
+func SandboxedTypedLine(kind Kind, profile, ryshDir, workspace, cmd string, busDataDirs ...string) string {
 	bin := Binary()
 	msg := "rysh: cannot start the sandboxed agent: the rysh binary is missing on this host (the agent was not started)"
 	if bin == "" {
 		return "printf '%s\\n' " + quoteAnyShell(msg) + " >&2"
 	}
-	q := quoteAnyShell(bin)
+	q := quoteAnyShell(ShellSlashes(bin))
 	return "test -x " + q + " && " + q + " exec-clean --agent " + string(kind) +
 		" --sandbox " + quoteAnyShell(profile) +
-		" --rysh-dir " + quoteAnyShell(ryshDir) +
-		" --workspace " + quoteAnyShell(workspace) +
+		" --rysh-dir " + quoteAnyShell(ShellSlashes(ryshDir)) +
+		" --workspace " + quoteAnyShell(ShellSlashes(workspace)) +
+		busDataDirFlags(busDataDirs) +
 		" -- " + cmd +
 		" || test -x " + q + " || printf '%s\\n' " + quoteAnyShell(msg) + " >&2"
 }

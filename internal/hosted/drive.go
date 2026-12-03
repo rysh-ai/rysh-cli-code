@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Public drive API (boat gaps #5/#6): read a run's panes, prompt one,
@@ -109,6 +111,9 @@ func (c *Client) Events(ctx context.Context, runID string, fn func(Event) error)
 
 // streamEvents follows one server-sent event stream at path.
 func (c *Client) streamEvents(ctx context.Context, p string, fn func(Event) error) error {
+	if err := localonly.Check("sandboxes"); err != nil {
+		return err
+	}
 	if err := c.Conn.Validate(); err != nil {
 		return err
 	}
@@ -130,11 +135,7 @@ func (c *Client) streamEvents(ctx context.Context, p string, fn func(Event) erro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		var e struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &e)
-		return friendly(resp.StatusCode, scrub(e.Error, []string{c.APIKey}))
+		return c.refused(resp.StatusCode, raw, nil)
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)

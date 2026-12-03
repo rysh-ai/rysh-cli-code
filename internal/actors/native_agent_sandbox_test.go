@@ -11,6 +11,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 066 S3: `##claude --sandbox <profile>`.
@@ -42,13 +43,15 @@ func TestStripSandboxFlag(t *testing.T) {
 }
 
 func TestSandboxedCommandGoesThroughExecCleanSandboxOnly(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
+	w := wintest.AbsPath("/w") // absolute on this host (WIN-T)
 	line := nativeAgentCommand(nativeAgentSpec{
-		Kind: nativeAgentClaude, SessionID: "s1",
-		Sandbox: "box", SandboxRyshDir: "/w/.rysh", Workspace: "/w",
+		Kind: nativeAgentClaude, SessionID: goodSID,
+		Sandbox: "box", SandboxRyshDir: filepath.Join(w, ".rysh"), Workspace: w,
 	})
 	for _, want := range []string{
-		"exec-clean --agent claude --sandbox 'box' --rysh-dir '/w/.rysh' --workspace '/w' -- claude --session-id s1",
+		// The line names both with '/' (agentenv.ShellSlashes, WIN-P); unchanged on unix.
+		"exec-clean --agent claude --sandbox 'box' --rysh-dir " + shellQuoteAnyShell(agentenv.ShellSlashes(filepath.Join(w, ".rysh"))) + " --workspace " + shellQuoteAnyShell(agentenv.ShellSlashes(w)) + " -- claude --session-id " + goodSID,
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("line missing %q:\n%s", want, line)
@@ -60,10 +63,10 @@ func TestSandboxedCommandGoesThroughExecCleanSandboxOnly(t *testing.T) {
 }
 
 func TestSandboxedCommandWithoutWorkspaceStartsNothing(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
 	for _, s := range []nativeAgentSpec{
-		{Kind: nativeAgentClaude, SessionID: "s1", Sandbox: "box", SandboxRyshDir: "/w/.rysh"},
-		{Kind: nativeAgentClaude, SessionID: "s1", Sandbox: "box", Workspace: "/w"},
+		{Kind: nativeAgentClaude, SessionID: goodSID, Sandbox: "box", SandboxRyshDir: "/w/.rysh"},
+		{Kind: nativeAgentClaude, SessionID: goodSID, Sandbox: "box", Workspace: "/w"},
 		// gap01 E3: codex is supported; an incomplete codex spec still refuses.
 		{Kind: nativeAgentCodex, Sandbox: "box", SandboxRyshDir: "/w/.rysh"},
 	} {
@@ -78,11 +81,12 @@ func TestSandboxedCommandWithoutWorkspaceStartsNothing(t *testing.T) {
 }
 
 func TestSandboxMetaRoundTripsIntoAResume(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
 	rysh := t.TempDir()
 	sid := "6f1c9e2a-0000-4000-8000-00000000abcd"
 	meta := map[string]string{}
-	for _, kv := range nativeAgentMeta(nativeAgentClaude, "/work/p", "", sid, false, "") {
+	work := wintest.AbsPath("/work/p") // a sandboxed workspace must be absolute on this host
+	for _, kv := range nativeAgentMeta(nativeAgentClaude, work, "", sid, false, "") {
 		meta[kv[0]] = kv[1]
 	}
 	for _, kv := range nativeAgentSandboxMeta("box", rysh) {
@@ -99,7 +103,7 @@ func TestSandboxMetaRoundTripsIntoAResume(t *testing.T) {
 		t.Fatalf("deliveries = %+v", deliveries)
 	}
 	cmd := deliveries[0].Command
-	for _, want := range []string{"--sandbox 'box'", "--workspace '/work/p'", "cd '/work/p'", "claude --session-id " + sid} {
+	for _, want := range []string{"--sandbox 'box'", "--workspace '" + posixShellPath(work) + "'", "cd -- '" + posixShellPath(work) + "'", "claude --session-id " + sid} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("resume missing %q:\n%s", want, cmd)
 		}
@@ -123,10 +127,11 @@ func TestSandboxMetaRoundTripsIntoAResume(t *testing.T) {
 }
 
 func TestSandboxedPaneWithLostRyshDirResumesNothingUnsandboxed(t *testing.T) {
-	agentenv.SetBinaryForTest("/opt/rysh/bin/rysh")
+	withAgentBinary(t, "/opt/rysh/bin/rysh")
 	meta := map[string]string{
 		metaAgentNative: "1", metaAgentKind: "claude", metaAgentCwd: "/work/p",
-		metaAgentSandbox: "box", // agent.sandbox_rysh_dir lost
+		metaAgentSandbox:    "box", // agent.sandbox_rysh_dir lost
+		metaClaudeSessionID: goodSID,
 	}
 	deliveries, _, _ := nativeResumePlan([]ansaPane{agentPane("p1", meta)}, idleProbe, sessionAlwaysExists, nil)
 	if len(deliveries) != 1 {

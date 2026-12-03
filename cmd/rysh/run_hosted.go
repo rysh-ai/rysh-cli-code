@@ -100,7 +100,7 @@ func runHostedRun(cfg config.Config, opts runOptions) (int, error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	res := hosted.RunCI(ctx, &hosted.Client{Conn: conn}, hosted.RunOptions{
+	res := hosted.RunCI(ctx, &hosted.Client{Conn: conn, Retry: hosted.Retry503{Notify: capacityNotice(os.Stderr)}}, hosted.RunOptions{
 		Prompt: opts.Prompt, Timeout: opts.Timeout, Provider: opts.Provider, Model: opts.Model,
 		LLMKey: key, Keep: opts.Keep, JSON: opts.JSON,
 	}, os.Stdout, os.Stderr)

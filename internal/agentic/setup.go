@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"github.com/rysh-ai/rysh-cli-code/internal/memory"
 	"github.com/rysh-ai/rysh-cli-code/internal/memory/recall"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"strings"
@@ -18,12 +19,14 @@ import (
 	sharedagentic "github.com/rysh-ai/rysh-cli-shared/agentic"
 	"github.com/rysh-ai/rysh-cli-shared/secretnat"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/forge"
 	"github.com/rysh-ai/rysh-cli-code/internal/mcp"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
+	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 )
 
@@ -304,7 +307,7 @@ func NewSetup(cfg config.Config, plKV nats.KeyValue) *Setup {
 	registry.Register("grounding_report", tools.NewGroundingReportTool())
 	// Git: only git_commit is a gated tool; read-only git (status/diff/log/show)
 	// is done via bash (use `git diff --color=always` for coloured output).
-	registry.Register("git_commit", tools.NewGitCommitTool(workDir))
+	registry.Register("git_commit", tools.NewGitCommitTool(workDir).WithWorkspaceTrust(workspaceTrusted(cfg)))
 	// Code intelligence (directory listing via bash: ls/tree/find)
 	registry.Register("symbol_search", tools.NewSymbolSearchTool(workDir))
 	// Environment (secret-redacting; process/port inspection via bash: ps/lsof)
@@ -395,7 +398,7 @@ func NewSetupAlwaysOn(cfg config.Config, plKV nats.KeyValue) *Setup {
 	registry.Register("grounding_report", tools.NewGroundingReportTool())
 	// Git: only git_commit is a gated tool; read-only git (status/diff/log/show)
 	// is done via bash (use `git diff --color=always` for coloured output).
-	registry.Register("git_commit", tools.NewGitCommitTool(workDir))
+	registry.Register("git_commit", tools.NewGitCommitTool(workDir).WithWorkspaceTrust(workspaceTrusted(cfg)))
 	// Code intelligence (directory listing via bash: ls/tree/find)
 	registry.Register("symbol_search", tools.NewSymbolSearchTool(workDir))
 	// Environment (secret-redacting; process/port inspection via bash: ps/lsof)
@@ -660,7 +663,14 @@ func (s *Setup) CreateLLMPromptExecutionActor(
 	// family_status, bound to THIS pane's identity. Opt-in: offered only to a
 	// pane whose agent profile (`##pane profile set --tools …`) names them, so
 	// a pane without a profile keeps exactly its previous tool set.
-	llm.SetOptInTools(tools.NewFamilyToolRegistry(nc, pub, paneID))
+	// The heymates knowledge tools (rysh-shared knowledge) join the same
+	// opt-in registry: `rysh family apply` names a hosted avatar's kind's
+	// tools in its profile, and no other pane is offered them.
+	optIn := tools.NewFamilyToolRegistry(nc, pub, paneID)
+	for _, e := range tools.NewKnowledgeTools(nc, paneID) {
+		optIn.Register(e.Spec().Name, e)
+	}
+	llm.SetOptInTools(optIn)
 	return llm
 }
 
@@ -710,7 +720,8 @@ func (s *Setup) CreateAgentLLMPromptExecutionActor(
 	// rysh_command (design 008 RA3): the only tool that reaches the "##" handler
 	// in WorkspaceActor. pane_send publishes straight to the pane inbox and so
 	// cannot run system commands — without this, tabs/panes/agents/share are
-	// unreachable for a headless agent or a humanoid driven from a chat app.
+	// unreachable for a headless agent. A humanoid gets its own contact-scoped
+	// rysh_command (ForContact, in CreateHumanoidLLMWithChannelTools), not this one.
 	perAgentRegistry.Register("rysh_command", tools.NewRyshCommandTool(nc, cfg.SessionName, chatOutputPaneID))
 	if js, err := nc.JetStream(); err == nil {
 		perAgentRegistry.Register("context", s.newContextTool(js))
@@ -771,6 +782,13 @@ func (s *Setup) agentScopeResolver() func(string) *tools.ToolRegistry {
 	}
 }
 
+// contactScopeResolver is agentScopeResolver for an agent driven by an outside
+// contact: every per-prompt chain reaches it filtered to its contact-safe tools
+// (HF-2a, ledger 500).
+func (s *Setup) contactScopeResolver() func(string) *tools.ToolRegistry {
+	return tools.ContactScope(s.agentScopeResolver())
+}
+
 // The former per-channel constructors (CreateHumanoidLLMWithEmailTools /
 // WhatsAppTools / SlackTools) are gone: they were dead code, and the email/
 // whatsapp variants built UNGATED send tools — exactly the regression the
@@ -789,6 +807,13 @@ type HumanoidChannelTools struct {
 	Email    *channels.EmailAdapter
 	Slack    *channels.SlackAdapter
 	Drafts   *channels.DraftStore
+	// RoleMemory and Handoff are set for a role agent (G15a): its own memory
+	// store and the hand-off tool.
+	RoleMemory *memory.Store
+	Handoff    tools.ToolExecutor
+	// CompanyRead is the read-only company tool of a role agent on a company
+	// workspace (G15b).
+	CompanyRead tools.ToolExecutor
 
 	// SlackHumanGoverned / EmailHumanGoverned / WhatsAppHumanGoverned gate
 	// slack_send, email_send and whatsapp_send (and whatsapp_send_template):
@@ -810,6 +835,11 @@ type HumanoidChannelTools struct {
 	SessionTools bool
 	RyshCommand  bool
 	PinnedPane   func() string
+	// PaneTail, when set together with SessionTools, adds pane_tail (N3a):
+	// it returns the pane the running turn may read ("" = none) and
+	// PaneTailAudit records each relay. Unset = no pane_tail.
+	PaneTail      func() string
+	PaneTailAudit func(tools.PaneTailAudit) error
 }
 
 // CreateHumanoidLLMWithChannelTools builds a humanoid's LLM actor with every
@@ -823,7 +853,16 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 	chatOutputPaneID string,
 	ct HumanoidChannelTools,
 ) *LLMPromptExecutionActor {
-	perRegistry := tools.NewChildRegistry(s.ToolRegistry)
+	// HF-2 (security-lead ledgers 494, 500): driven by an outside contact, so
+	// no command, file write or host read in the daemon's own context. The
+	// parent is the shared chain filtered to its contact-safe tools (default
+	// deny; the scope resolver below filters every per-prompt chain the same
+	// way); bash runs in the contact sandbox; the known risky tools refuse.
+	perRegistry := tools.NewChildRegistry(tools.ContactParent(s.ToolRegistry))
+	ws, _ := filepath.Abs(s.workDir)
+	tools.ConfineForContact(perRegistry, s.ToolRegistry, tools.ContactSandbox{
+		Bin: agentenv.Binary(), Profile: sandbox.ContactProfile, RyshDir: cfg.RyshDir, Workspace: ws,
+	})
 	// No pane_inspect: a humanoid's input comes from outside the session
 	// (channel contacts), and the tool would let one read any pane's screen
 	// into a reply (security-lead ledger 113). Panes and agents keep it.
@@ -839,7 +878,19 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 		perRegistry.Register("agents_list", tools.NewAgentsListTool(nc, cfg.SessionName, codecs))
 		perRegistry.Register("session_history", tools.NewSessionHistoryTool(nc, cfg.SessionName))
 		if ct.RyshCommand {
-			perRegistry.Register("rysh_command", tools.NewRyshCommandTool(nc, cfg.SessionName, chatOutputPaneID))
+			// ForContact: its ##search is a contact's, own pane at most (E7-SRCH SR-2b)
+			perRegistry.Register("rysh_command", tools.NewRyshCommandTool(nc, cfg.SessionName, chatOutputPaneID).ForContact())
+		}
+		// N3a: the pinned pane's redacted tail, only where the humanoid turned
+		// it on; the grant (ct.PaneTail) decides per turn.
+		if ct.PaneTail != nil {
+			known := func() []string { // installed by the workspace; read per relay
+				if s.KnownSecrets == nil {
+					return nil
+				}
+				return s.KnownSecrets()
+			}
+			perRegistry.Register("pane_tail", tools.NewPaneTailTool(nc, ct.PaneTail, known, ct.PaneTailAudit))
 		}
 	}
 	if js, err := nc.JetStream(); err == nil {
@@ -849,6 +900,22 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 	sp := systemPrompt
 	if sp == "" {
 		sp = s.SystemPrompt
+	}
+	// A role agent (G15a) remembers in its own store, not the workspace's: its
+	// memory tool is rebound there and its entries join its prompt.
+	if ct.RoleMemory != nil {
+		roleMem := tools.NewMemoryTool()
+		roleMem.Bind(ct.RoleMemory, s.memoryGate, s.knownSecrets)
+		perRegistry.Register("memory", roleMem)
+		if ok, _ := s.memoryGate(); ok {
+			sp = AppendRoleMemory(sp, ct.RoleMemory, s.knownSecrets())
+		}
+	}
+	if ct.Handoff != nil {
+		perRegistry.Register("handoff", ct.Handoff)
+	}
+	if ct.CompanyRead != nil {
+		perRegistry.Register("company_read", ct.CompanyRead)
 	}
 
 	if ct.WhatsApp != nil {
@@ -864,7 +931,7 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 		perRegistry.Register("email_read", tools.NewEmailReadTool(ct.Email))
 		perRegistry.Register("email_draft", tools.NewEmailDraftTool(ct.Drafts))
 		perRegistry.Register("email_send", tools.NewEmailSendTool(ct.Email, ct.Drafts, ct.EmailHumanGoverned))
-		perRegistry.Register("email_attach", tools.NewEmailAttachTool(ct.Drafts))
+		perRegistry.Register("email_attach", tools.NewEmailAttachTool(ct.Drafts, ws))
 		sp += "\n\n" + s.Prompts.emailGovernance()
 	}
 	if ct.Slack != nil {
@@ -897,7 +964,7 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 	if s.Metrics != nil {
 		llm.SetMetricsSink(s.Metrics)
 	}
-	llm.SetScopeResolver(s.agentScopeResolver())
+	llm.SetScopeResolver(s.contactScopeResolver())
 	llm.SetGroundingMode(s.agentGroundingMode())
 	return llm
 }
@@ -968,4 +1035,18 @@ func (f *failingAgenticProvider) CompleteWithTools(
 	_ string,
 ) (*provider.AgenticResponse, error) {
 	return nil, f.err
+}
+
+// workspaceTrusted is the git_commit tool's trust check (GT-1a): false for a
+// workspace untrusted at start or a hand-built config, else the current trust
+// of its config files (re-checked at each commit, as WT-6 does).
+func workspaceTrusted(cfg config.Config) func() bool {
+	if cfg.WorkspaceUntrusted || !cfg.WorkspaceTrustEnforced {
+		return func() bool { return false }
+	}
+	ryshDir, cfgFile := cfg.RyshDir, cfg.ConfigFile
+	return func() bool {
+		ok, _ := config.WorkspaceTrust(ryshDir, cfgFile)
+		return ok
+	}
 }

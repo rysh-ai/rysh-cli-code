@@ -85,8 +85,9 @@ func TestBwrapArgvShape(t *testing.T) {
 			t.Errorf("argv missing %q", want)
 		}
 	}
-	// The agent runs as the last words, by absolute path.
-	if !strings.HasSuffix(strings.Join(a, " "), "/opt/bin/claude --session-id abc") {
+	// The agent runs as the last words, by absolute path (a host path: the
+	// host's separator).
+	if !strings.HasSuffix(strings.Join(a, " "), filepath.FromSlash("/opt/bin/claude")+" --session-id abc") {
 		t.Errorf("agent tail = %q", a[len(a)-4:])
 	}
 	// The rysh dir tmpfs comes before the sandbox-home bind beneath it.

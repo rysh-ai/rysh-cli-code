@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 const testEmbedderID = "fake-bow-64"
@@ -57,12 +61,20 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("file mode %v, want 0600", fi.Mode().Perm())
 	}
 	di, _ := os.Stat(filepath.Dir(path))
-	if di.Mode().Perm() != 0o700 {
+	if wintest.PermDiffers(t, di.Mode(), 0o700) {
 		t.Errorf("dir mode %v, want 0700", di.Mode().Perm())
+	}
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(path); err != nil {
+			t.Errorf("index file/dir not owner-only: %v", err)
+		}
+		if err := privfile.Check(filepath.Dir(path)); err != nil {
+			t.Errorf("index file/dir not owner-only: %v", err)
+		}
 	}
 }
 

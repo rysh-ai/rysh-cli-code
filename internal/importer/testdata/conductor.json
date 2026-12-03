@@ -1,0 +1,9 @@
+{
+  "scripts": {
+    "setup": "npm ci",
+    "run": "npm run dev -- --port $CONDUCTOR_PORT",
+    "archive": "rm -rf node_modules"
+  },
+  "runScriptMode": "nonconcurrent",
+  "enterpriseDataPrivacy": true
+}

@@ -172,6 +172,11 @@ type wsClient struct {
 	// it, so two app windows on one pane must be told apart. Assigned at
 	// connect; immutable thereafter.
 	sizeClientID string
+	// watchedPanes / controlPanes: web panes this connection watches (unwatch
+	// funcs) and may hold the control lock on (design 120 S1), released when
+	// it closes. Touched only on the read goroutine.
+	watchedPanes map[string]func()
+	controlPanes map[string]bool
 	// sizedPanes records which panes this connection has claimed a size on, so
 	// the claims can be withdrawn when the socket closes. A pane cannot test a
 	// web client's liveness the way it tests a TUI's pid, so this release is
@@ -188,6 +193,26 @@ type wsClient struct {
 	sendClosed bool
 	// vt is which panes' live VT frames this client wants (see visible_panes.go).
 	vt vtFilter
+	// ownerDoor is true when the client connected through the owner's own app
+	// door (privateDoorOpen: private listener on loopback, control mode, not
+	// forwarded, the per-launch secret): the desktop app on this machine. Only
+	// such a client may run the pane-acting task verbs (SC-E2) or merge a PR
+	// (SC-C2 G3-2). Set at connect; immutable thereafter.
+	ownerDoor bool
+	// login is the verified login JWT the client connected with (zero when it
+	// came through the owner door or presented none). C5-REMOTE task verbs from
+	// the logged-in door check who it was issued to and when. Set at connect;
+	// immutable thereafter.
+	login jwtClaims
+	// device is the registry row of the device this client logged in as
+	// (design 119 S1; zero on the owner door). watchDeviceConns refreshes it
+	// and closes the socket when the row stops being usable; tokens are what
+	// it presented, re-verified each check, so a new signing key closes it
+	// too. route and source are for the audit lines.
+	devMu         sync.Mutex
+	device        Device
+	tokens        []string
+	route, source string
 }
 
 // trySend hands one frame to this connection without blocking. It reports
@@ -257,6 +282,8 @@ func (c *wsClient) readPump(server *Server) {
 		// without this a closed app window would clamp every pane it had sized
 		// for the life of the daemon.
 		server.releasePaneSizes(c)
+		server.releaseWebPanes(c)
+		server.dropDeviceConn(c)
 		c.hub.unregister <- c
 		c.conn.Close()
 	}()
@@ -292,6 +319,11 @@ func (c *wsClient) readPump(server *Server) {
 				Params json.RawMessage `json:"params,omitempty"`
 			}
 			if json.Unmarshal(wsMsg.Data, &cmd) == nil {
+				// Design 119 S1: the device's scope decides first.
+				if need := wsCommandScope(cmd.Action); !c.may(need) {
+					server.refuseCommand(c, cmd.Action, need)
+					continue
+				}
 				// Routed through the client-aware dispatcher so request/reply
 				// exchanges (completion, W7) can answer THIS client only;
 				// everything else falls through to the broadcast handler.

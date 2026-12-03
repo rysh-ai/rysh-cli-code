@@ -20,6 +20,7 @@ package actors
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/checkpoint"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/hooks"
@@ -50,14 +52,23 @@ func (w *WorkspaceActor) loadHooks() {
 	// would quietly turn a failing-closed gate into no gate at all.
 	bridge := cfg.ClaudeBridge || (cfg.Err != nil && prevBridge)
 	path := ""
+	var body []byte
 	if bridge {
 		var err error
-		if path, err = writeClaudeBridgeSettings(w.cfg.RyshDir, w.sessionName); err != nil {
+		if path, body, err = writeClaudeBridgeSettings(w.cfg.RyshDir, w.sessionName); err != nil {
 			slog.Warn("hooks: cannot write the claude bridge settings", "err", err)
-			path = ""
+			path, body = "", nil
 		}
 	}
 	setClaudeBridgeSettings(path)
+	setClaudeBridgeBody(body)
+	// E7-CORE: a gated claude gets the gate whatever claude_bridge says.
+	pf, err := buildClaudePlanFirstSettings(w.cfg.RyshDir, w.sessionName)
+	if err != nil {
+		slog.Warn("hooks: cannot build the plan-first settings — plan-first claude panes will not start", "err", err)
+		pf = ""
+	}
+	setClaudePlanFirstSettings(pf)
 	setHooksBroken(cfg.Err)
 	if cfg.Err != nil {
 		slog.Error("hooks: hooks.yaml did not load — pre-tool calls are blocked until it does", "err", cfg.Err)
@@ -83,7 +94,7 @@ func (w *WorkspaceActor) hookEnv(paneID string) hooks.Env {
 	return hooks.Env{Dir: dir, Vars: vars}
 }
 
-const hooksUsage = "usage: ##hooks [list] | reload\n"
+const hooksUsage = "usage: ##hooks [list] | reload | approve\n"
 
 // handleHooksCommand implements ##hooks.
 func (w *WorkspaceActor) handleHooksCommand(out *strings.Builder, args []string) error {
@@ -93,6 +104,26 @@ func (w *WorkspaceActor) handleHooksCommand(out *strings.Builder, args []string)
 	}
 	switch sub {
 	case "list", "ls", "status":
+	case "approve":
+		// WT-2: show every run: line, then approve exactly those bytes on this
+		// machine (~/.rysh), and load them.
+		pending, data, err := hooks.Pending(w.cfg.RyshDir)
+		if err != nil {
+			fmt.Fprintf(out, "hooks: %v\n", err)
+			return err
+		}
+		fmt.Fprintf(out, "hooks: approving %s — these lines will run (bash, in the workspace):\n", pending.Path)
+		writeHookLines(out, pending)
+		if err := hooks.Approve(w.cfg.RyshDir, data); err != nil {
+			fmt.Fprintf(out, "hooks: not approved: %v\n", err)
+			return err
+		}
+		w.loadHooks()
+		if w.hooks.Err != nil {
+			fmt.Fprintf(out, "hooks: %v\n", w.hooks.Err)
+			return w.hooks.Err
+		}
+		fmt.Fprint(out, "hooks approved on this machine; an edit to the file needs a new ##hooks approve\n")
 	case "reload":
 		w.loadHooks()
 		if w.hooks.Err != nil {
@@ -114,6 +145,13 @@ func (w *WorkspaceActor) printHooks(out *strings.Builder) {
 		cfg = hooks.Empty()
 	}
 	switch {
+	case cfg.Unapproved:
+		fmt.Fprintf(out, "hooks: NOT APPROVED — %v (pre-tool calls are blocked; nothing runs)\n", cfg.Err)
+		if pending, _, err := hooks.Pending(w.cfg.RyshDir); err == nil {
+			fmt.Fprint(out, "  the file asks to run:\n")
+			writeHookLines(out, pending)
+		}
+		cfg = hooks.Empty()
 	case cfg.Err != nil:
 		fmt.Fprintf(out, "hooks: BROKEN — %v (pre-tool calls are blocked)\n", cfg.Err)
 	case !cfg.Loaded:
@@ -121,18 +159,7 @@ func (w *WorkspaceActor) printHooks(out *strings.Builder) {
 	default:
 		fmt.Fprintf(out, "hooks: %s\n", cfg.Path)
 	}
-	for _, ev := range hooks.Events {
-		for _, h := range cfg.For(ev) {
-			line := fmt.Sprintf("  %-13s %s  (timeout %s", ev, h.Run, h.TimeoutOrDefault())
-			if h.Match != "" {
-				line += ", match " + h.Match
-			}
-			if ev.Gates() {
-				line += ", gates"
-			}
-			fmt.Fprintln(out, line+")")
-		}
-	}
+	writeHookLines(out, cfg)
 	onOff := map[bool]string{true: "on", false: "off"}
 	auto := "auto"
 	if !cfg.AutoCheckpoints {
@@ -181,31 +208,52 @@ func claudeBridgeSettings() string {
 	return s
 }
 
+// claudeBridgeJSON is the bridge document as rysh generated it, kept in
+// memory so a launch that needs an inline --settings (fast mode) merges into
+// rysh's own copy, never into the file an agent could have edited.
+var claudeBridgeJSON atomic.Pointer[[]byte]
+
+func setClaudeBridgeBody(b []byte) {
+	if b == nil {
+		claudeBridgeJSON.Store(nil)
+		return
+	}
+	c := append([]byte(nil), b...)
+	claudeBridgeJSON.Store(&c)
+}
+
+func claudeBridgeBody() []byte {
+	if p := claudeBridgeJSON.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // claudeBridgeFile is the generated settings file inside the .rysh dir.
 const claudeBridgeFile = "generated/claude-hooks.json"
 
-func writeClaudeBridgeSettings(ryshDir, session string) (string, error) {
+func writeClaudeBridgeSettings(ryshDir, session string) (string, []byte, error) {
 	dir, err := filepath.Abs(ryshDir)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	self, err := os.Executable()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	b, err := hooks.ClaudeSettings(self, dir, session)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	path := filepath.Join(dir, claudeBridgeFile)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return path, os.Rename(tmp, path)
+	return path, b, os.Rename(tmp, path)
 }
 
 var hooksBrokenErr atomic.Pointer[error]
@@ -242,9 +290,24 @@ func claudeRefusalLine(why string) string {
 // Never to a sandboxed claude (the sandbox cannot reach the rysh binary or the
 // file; later), and never next to a --settings of the caller's own (a fleet
 // pane's): claude takes one, and the caller's is the one it asked for.
+//
+// A fast-mode pane (E7-CORE) gets the bridge document inline with fastMode
+// added, since claude takes one --settings; with no bridge (or a sandboxed
+// claude, which is never bridged) the inline document is fastMode alone. If
+// the bridge is on but rysh holds no copy of its document, the bridge file
+// wins and fast is left off: fast never costs the gate. A plan-first pane
+// keeps its gate's inline document, with fastMode added the same way.
 func claudeBridgeArgs(s nativeAgentSpec) string {
-	path := claudeBridgeSettings()
-	if path == "" || nativeAgentKind(s.Kind) != nativeAgentClaude || strings.TrimSpace(s.Sandbox) != "" {
+	if s.Mode.PlanFirst && nativeAgentKind(s.Kind) == nativeAgentClaude {
+		// planFirstLine already refused what cannot carry it.
+		if s.Mode.Fast {
+			if doc, ok := withFastMode([]byte(claudePlanFirstSettings())); ok {
+				return " --settings " + shellQuoteAnyShell(doc)
+			}
+		}
+		return planFirstBridgeArgs()
+	}
+	if nativeAgentKind(s.Kind) != nativeAgentClaude {
 		return ""
 	}
 	for _, f := range strings.Fields(s.Args) {
@@ -252,7 +315,44 @@ func claudeBridgeArgs(s nativeAgentSpec) string {
 			return ""
 		}
 	}
-	return " --settings " + shellQuoteAnyShell(path)
+	path := claudeBridgeSettings()
+	sandboxed := strings.TrimSpace(s.Sandbox) != ""
+	if s.Mode.Fast {
+		body := []byte(`{}`)
+		if path != "" && !sandboxed {
+			body = claudeBridgeBody()
+		}
+		doc, ok := withFastMode(body)
+		if !ok {
+			if path != "" && !sandboxed {
+				return " --settings " + shellQuoteAnyShell(agentenv.ShellSlashes(path))
+			}
+			return ""
+		}
+		return " --settings " + shellQuoteAnyShell(doc)
+	}
+	if path == "" || sandboxed {
+		return ""
+	}
+	return " --settings " + shellQuoteAnyShell(agentenv.ShellSlashes(path)) // C:/... on Windows (WIN-P, posixShellPath)
+}
+
+// withFastMode is the settings document body with fastMode set, compact and
+// with no HTML escaping (hook commands keep their && and >), or false when
+// body is not a JSON object.
+func withFastMode(body []byte) (string, bool) {
+	doc := map[string]any{}
+	if body == nil || json.Unmarshal(body, &doc) != nil || doc == nil {
+		return "", false
+	}
+	doc["fastMode"] = true
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(doc) != nil {
+		return "", false
+	}
+	return strings.TrimSpace(b.String()), true
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +462,22 @@ func logHookResults(ev hooks.Event, results []hooks.Result) {
 	for _, r := range results {
 		if r.Err != nil {
 			slog.Warn("hooks: hook failed", "event", string(ev), "run", r.Run, "err", r.Err)
+		}
+	}
+}
+
+// writeHookLines prints each configured hook: event, run line, timeout, match.
+func writeHookLines(out *strings.Builder, cfg *hooks.Config) {
+	for _, ev := range hooks.Events {
+		for _, h := range cfg.For(ev) {
+			line := fmt.Sprintf("  %-13s %s  (timeout %s", ev, h.Run, h.TimeoutOrDefault())
+			if h.Match != "" {
+				line += ", match " + h.Match
+			}
+			if ev.Gates() {
+				line += ", gates"
+			}
+			fmt.Fprintln(out, line+")")
 		}
 	}
 }

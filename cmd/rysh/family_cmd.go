@@ -6,7 +6,7 @@ package main
 //
 // rysh-family shows a fleet of AI agents as a family of avatars (partner,
 // parent, colleague, work, research, gigs). In the MVP every avatar is a
-// server-side LLM pane inside rysh-server, reached through /api/family
+// server-side LLM pane inside rysh-server, reached through /api/mates
 // (rysh-family docs/API.md). This command is a client of that API: it lists
 // and shows families, chats with one avatar (streaming the reply from the
 // family socket), and watches a family's event stream.
@@ -45,21 +45,22 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
-const familyUsage = "usage: rysh heymates ls [--json]                       families, avatars, live status\n" +
-	"       rysh heymates show <family> [--json]             avatars with status/pct/note, open tasks\n" +
-	"       rysh heymates chat <family> <avatar> [--timeout 120s] [-- <message>]\n" +
+const familyUsage = "usage: rysh mates ls [--json]                          your mates, avatars, live status\n" +
+	"       rysh mates show <mates> [--json]                 avatars with status/pct/note, open tasks\n" +
+	"       rysh mates chat <mates> <avatar> [--timeout 120s] [-- <message>]\n" +
 	"                        with a message: send it, stream the reply, exit on reply_done;\n" +
 	"                        without one: a line-mode chat (Ctrl-D exits)\n" +
-	"       rysh heymates watch <family> [--json]            one line per event until Ctrl-C\n" +
-	"       rysh heymates login [--server <url>] [--email <e>]   sign in; the password is read without echo\n" +
-	"       rysh heymates logout [--server <url>]\n" +
-	"       rysh heymates serve [--session <name>]          inside a hosted family container: the\n" +
+	"       rysh mates watch <mates> [--json]                one line per event until Ctrl-C\n" +
+	"       rysh mates login [--server <url>] [--email <e>]  sign in; the password is read without echo\n" +
+	"       rysh mates logout [--server <url>]\n" +
+	"       rysh mates serve [--session <name>]              inside a hosted mates container: the\n" +
 	"                        server's bridge to the session (JSON lines on stdin/stdout)\n" +
-	"       rysh heymates apply [--session <name>]          inside a hosted family container: make the\n" +
+	"       rysh mates apply [--session <name>]              inside a hosted mates container: make the\n" +
 	"                        session match the manifest on stdin; prints one JSON result\n" +
 	"       every command takes --server <url> and --token-env <NAME> (the token is read\n" +
 	"       from that environment variable; a token is never accepted on the command line).\n" +
-	"       <family> and <avatar> are an id, an id prefix, or a case-insensitive name."
+	"       <mates> and <avatar> are an id, an id prefix, or a case-insensitive name.\n" +
+	"       rysh heymates and rysh family are older names for the same command."
 
 const defaultFamilyTimeout = 120 * time.Second
 
@@ -218,7 +219,7 @@ func (f *familyCLI) run(args []string) error {
 		fmt.Fprintln(f.stdout, progname.Rewrite(familyUsage))
 		return nil
 	}
-	return fmt.Errorf("unknown heymates command %q\n%s", sub, progname.Rewrite(familyUsage))
+	return fmt.Errorf("unknown mates command %q\n%s", sub, progname.Rewrite(familyUsage))
 }
 
 func (f *familyCLI) store() *familyclient.TokenStore {
@@ -254,7 +255,7 @@ func (f *familyCLI) pickServer(flag string) (string, error) {
 	if s := familyclient.NormalizeServer(f.cfg.Upstream.URL); s != "" {
 		return s, nil
 	}
-	return "", errors.New(progname.Rewrite("no rysh server: pass --server <url>, set RYSH_SERVER_URL, or run `rysh heymates login --server <url>`"))
+	return "", errors.New(progname.Rewrite("no rysh server: pass --server <url>, set RYSH_SERVER_URL, or run `rysh mates login --server <url>`"))
 }
 
 // client builds an authenticated client for the resolved server.
@@ -279,7 +280,7 @@ func (f *familyCLI) client(a familyArgs) (*familyclient.Client, error) {
 		return nil, err
 	}
 	if sess == nil || sess.AccessToken == "" {
-		return nil, fmt.Errorf(progname.Rewrite("not signed in to %s: run `rysh heymates login --server %s`, or pass --token-env <NAME>"), server, server)
+		return nil, fmt.Errorf(progname.Rewrite("not signed in to %s: run `rysh mates login --server %s`, or pass --token-env <NAME>"), server, server)
 	}
 	auth := familyclient.NewAuth(sess.AccessToken, sess.RefreshToken)
 	auth.OnRefresh = func(t familyclient.Tokens) error { return st.UpdateTokens(server, t) }
@@ -294,7 +295,7 @@ func (f *familyCLI) writeJSON(v any) error {
 
 func (f *familyCLI) cmdList(a familyArgs) error {
 	if len(a.pos) != 0 {
-		return errors.New(progname.Rewrite("usage: rysh heymates ls [--json]"))
+		return errors.New(progname.Rewrite("usage: rysh mates ls [--json]"))
 	}
 	c, err := f.client(a)
 	if err != nil {
@@ -327,7 +328,7 @@ func findFamily(ctx context.Context, c *familyclient.Client, query string) (fami
 
 func (f *familyCLI) cmdShow(a familyArgs) error {
 	if len(a.pos) != 1 {
-		return errors.New(progname.Rewrite("usage: rysh heymates show <family> [--json]"))
+		return errors.New(progname.Rewrite("usage: rysh mates show <mates> [--json]"))
 	}
 	c, err := f.client(a)
 	if err != nil {
@@ -356,7 +357,7 @@ func (f *familyCLI) cmdShow(a familyArgs) error {
 func (f *familyCLI) cmdChat(a familyArgs) error {
 	pos := a.pos
 	if len(pos) < 2 {
-		return errors.New(progname.Rewrite("usage: rysh heymates chat <family> <avatar> [--timeout 120s] [-- <message>]"))
+		return errors.New(progname.Rewrite("usage: rysh mates chat <mates> <avatar> [--timeout 120s] [-- <message>]"))
 	}
 	message := a.message
 	hasMsg := a.hasMsg
@@ -387,7 +388,7 @@ func (f *familyCLI) cmdChat(a familyArgs) error {
 func (f *familyCLI) chat(c *familyclient.Client, fam familyclient.Family, av familyclient.Avatar, message string, oneShot bool, timeout time.Duration) error {
 	opts := f.follow
 	opts.OnDisconnect = func(err error, retry time.Duration) {
-		fmt.Fprintf(f.stderr, "[family socket lost (%v); reconnecting in %s]\n", err, retry.Round(time.Millisecond))
+		fmt.Fprintf(f.stderr, "[mates socket lost (%v); reconnecting in %s]\n", err, retry.Round(time.Millisecond))
 	}
 	cctx, ccancel := context.WithTimeout(context.Background(), minDuration(timeout, 30*time.Second))
 	ch, err := c.OpenChat(cctx, fam, opts)
@@ -434,7 +435,7 @@ func (f *familyCLI) chat(c *familyclient.Client, fam familyclient.Family, av fam
 		}
 		if err := ask(line); err != nil {
 			// One failed turn does not end the conversation; a dead socket does.
-			fmt.Fprintf(f.stderr, "rysh heymates: %v\n", err)
+			fmt.Fprintf(f.stderr, "rysh mates: %v\n", err)
 			if errors.Is(err, familyclient.ErrSocketGone) {
 				return err
 			}
@@ -451,7 +452,7 @@ func minDuration(a, b time.Duration) time.Duration {
 
 func (f *familyCLI) cmdWatch(a familyArgs) error {
 	if len(a.pos) != 1 {
-		return errors.New(progname.Rewrite("usage: rysh heymates watch <family> [--json]"))
+		return errors.New(progname.Rewrite("usage: rysh mates watch <mates> [--json]"))
 	}
 	c, err := f.client(a)
 	if err != nil {
@@ -474,11 +475,11 @@ func (f *familyCLI) watch(ctx context.Context, c *familyclient.Client, a familyA
 	opts := f.follow
 	opts.OnConnect = func(n int) {
 		if n > 1 {
-			fmt.Fprintln(f.stderr, "[family socket reconnected]")
+			fmt.Fprintln(f.stderr, "[mates socket reconnected]")
 		}
 	}
 	opts.OnDisconnect = func(err error, retry time.Duration) {
-		fmt.Fprintf(f.stderr, "[family socket lost (%v); reconnecting in %s]\n", err, retry.Round(time.Millisecond))
+		fmt.Fprintf(f.stderr, "[mates socket lost (%v); reconnecting in %s]\n", err, retry.Round(time.Millisecond))
 	}
 	enc := json.NewEncoder(f.stdout)
 	err = c.Follow(ctx, fam.ID, opts, func(ev familyclient.Event) {
@@ -500,7 +501,7 @@ func (f *familyCLI) watch(ctx context.Context, c *familyclient.Client, a familyA
 
 func (f *familyCLI) cmdLogin(a familyArgs) error {
 	if len(a.pos) != 0 {
-		return errors.New(progname.Rewrite("usage: rysh heymates login [--server <url>] [--email <e>]"))
+		return errors.New(progname.Rewrite("usage: rysh mates login [--server <url>] [--email <e>]"))
 	}
 	if a.tokenEnv != "" {
 		return errors.New("--token-env needs no login; it is used as-is on each command")

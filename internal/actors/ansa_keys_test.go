@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Tests for `rysh ansa keys` / `##ansa keys`: named keys to ONE pane.
@@ -289,7 +290,7 @@ func TestAnsaKeysAuditFile(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &back); err != nil || back.Keys != "esc" || back.Target != "pane-aaaa" {
 		t.Errorf("line 0 = %s (%v)", lines[0], err)
 	}
-	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+	if st, err := os.Stat(path); err != nil || wintest.PermDiffers(t, st.Mode(), 0o600) {
 		t.Errorf("mode = %v, want 0600 (%v)", st.Mode().Perm(), err)
 	}
 	if err := appendAnsaKeysAudit("", e); err == nil {

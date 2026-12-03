@@ -27,6 +27,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/rysh-ai/rysh-cli-shared/knowledge"
 )
 
 // Protocol limits.
@@ -113,6 +115,11 @@ type doneEvent struct {
 	// Truncated is an extension (the protocol ignores unknown fields): set
 	// when Text was cut to keep the line within MaxLineBytes.
 	Truncated bool `json:"truncated,omitempty"`
+	// Parts is an extension too (absent = none): the photos show_image put
+	// under this turn's reply, at most knowledge.MaxPartsPerReply, each
+	// re-checked here (knowledge.CheckPart) and again by the server. Only on
+	// a done with status "done".
+	Parts []knowledge.Part `json:"parts,omitempty"`
 }
 
 type boardEvent struct {

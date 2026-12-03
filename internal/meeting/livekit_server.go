@@ -15,6 +15,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // Server mode of `rysh meeting host --server <rysh-server>` (design 042
@@ -71,16 +74,25 @@ type ryshServer struct {
 }
 
 // serverError maps rysh-server's documented statuses to operator text. The
-// body is read only for 402's upgrade_url; nothing else from it is echoed.
+// body is read only for 402's fields (limits.RefusalLine) and upgrade_url;
+// its text is never echoed.
 func serverError(op string, res *http.Response) error {
 	switch res.StatusCode {
 	case 401:
 		return fmt.Errorf("%s: rysh server rejected the API key (%s)", op, RyshAPIKeySecret)
 	case 402:
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+		base := ""
+		if res.Request != nil && res.Request.URL != nil {
+			base = res.Request.URL.Scheme + "://" + res.Request.URL.Host
+		}
+		if line, ok := limits.RefusalLine(base, raw); ok {
+			return errors.New(op + ": " + line)
+		}
 		var b struct {
 			UpgradeURL string `json:"upgrade_url"`
 		}
-		_ = json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&b)
+		_ = json.Unmarshal(raw, &b)
 		msg := op + ": this rysh account's plan does not include meetings"
 		if u, err := url.Parse(b.UpgradeURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && !strings.ContainsAny(b.UpgradeURL, " \r\n") {
 			msg += "; upgrade: " + b.UpgradeURL
@@ -110,6 +122,9 @@ func serverError(op string, res *http.Response) error {
 }
 
 func (r ryshServer) call(ctx context.Context, method, path, op string, in, out any) error {
+	if err := localonly.Check("meeting"); err != nil {
+		return err
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)

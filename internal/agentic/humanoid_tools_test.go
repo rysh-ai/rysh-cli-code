@@ -107,3 +107,48 @@ func TestHumanoidSessionToolsOnlyWhenGranted(t *testing.T) {
 		t.Error("the adapter-less owner assistant offers pane_inspect")
 	}
 }
+
+// N3a (sprint 0.2.18 row U1): pane_tail is on a humanoid only when the caller
+// passes PaneTail together with SessionTools; never without either, and
+// pane_inspect stays off in every case (ledger 113 C1).
+func TestHumanoidPaneTailOnlyWithPaneTailAndSessionTools(t *testing.T) {
+	os.Setenv("RYSH_AGENTIC_ENABLED", "true")
+	defer os.Unsetenv("RYSH_AGENTIC_ENABLED")
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats not ready")
+	}
+	defer srv.Shutdown()
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	cfg := config.Config{ProviderName: "claude"}
+	s := NewSetupAlwaysOn(cfg, nil)
+	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
+	grant := func() string { return "" }
+
+	for _, tc := range []struct {
+		name string
+		ct   HumanoidChannelTools
+		want bool
+	}{
+		{"neither", HumanoidChannelTools{}, false},
+		{"session tools only", HumanoidChannelTools{SessionTools: true}, false},
+		{"pane_tail without session tools", HumanoidChannelTools{PaneTail: grant}, false},
+		{"both", HumanoidChannelTools{SessionTools: true, PaneTail: grant}, true},
+	} {
+		h := s.CreateHumanoidLLMWithChannelTools("h", cfg, pub, nc, "", "", tc.ct)
+		if _, ok := h.TurnTools().Get("pane_tail"); ok != tc.want {
+			t.Errorf("%s: pane_tail registered = %v, want %v", tc.name, ok, tc.want)
+		}
+		if _, ok := h.TurnTools().Get("pane_inspect"); ok {
+			t.Errorf("%s: pane_inspect is on a humanoid", tc.name)
+		}
+	}
+}

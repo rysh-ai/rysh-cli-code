@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -41,8 +42,8 @@ func TestClaudeLaunchAndResumeAgreeOnTheSessionId(t *testing.T) {
 // from coming up as a child of the conversation that launched it. The daemon
 // inherits those markers, and so does every pane shell under it.
 func TestClaudeLaunchScrubsTheNestingMarkers(t *testing.T) {
-	cmd := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "x"})
-	if !strings.Contains(cmd, " exec-clean --agent claude -- claude --session-id x") {
+	cmd := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID})
+	if !strings.Contains(cmd, " exec-clean --agent claude -- claude --session-id "+goodSID) {
 		t.Errorf("the launch must run through exec-clean: %q", cmd)
 	}
 	for _, v := range []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
@@ -79,9 +80,9 @@ func TestCodexLaunchIsBareAndResumeNamesTheSession(t *testing.T) {
 // sitting in the PROMPT slot, which starts the agent with a stray instruction.
 func TestCodexResumeFlagsPrecedeTheSessionId(t *testing.T) {
 	cmd := nativeAgentCommand(nativeAgentSpec{
-		Kind: nativeAgentCodex, SessionID: "sid-1", Args: "--search", Resume: true,
+		Kind: nativeAgentCodex, SessionID: goodSID, Args: "--search", Resume: true,
 	})
-	if cmd != agentenv.StaticPrefix()+" codex resume "+codexAutonomyFlag+" --search sid-1" {
+	if cmd != agentenv.StaticPrefix()+" codex resume "+codexAutonomyFlag+" --search "+goodSID {
 		t.Errorf("flags must precede the id: %q", cmd)
 	}
 }
@@ -109,7 +110,7 @@ func TestResumeWithoutAnIdFallsBackToTheMostRecentInThisDirectory(t *testing.T) 
 // is indistinguishable from one that is working, which is the whole reason this
 // is a default rather than something to remember to type.
 func TestNativeAgentsLaunchWithApprovalsOff(t *testing.T) {
-	claude := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s"})
+	claude := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID})
 	if !strings.Contains(claude, claudeAutonomyFlag) {
 		t.Errorf("claude must skip permissions: %q", claude)
 	}
@@ -123,11 +124,11 @@ func TestNativeAgentsLaunchWithApprovalsOff(t *testing.T) {
 // be lost: the flag is merged at command-build time rather than read back from
 // agent.args, so a pane stamped by an older binary still comes back autonomous.
 func TestResumeIsAutonomousEvenWithNoStampedArgs(t *testing.T) {
-	claude := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s", Resume: true})
+	claude := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID, Resume: true})
 	if !strings.Contains(claude, claudeAutonomyFlag) {
 		t.Errorf("a resumed claude must not start asking: %q", claude)
 	}
-	codex := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentCodex, SessionID: "s", Resume: true})
+	codex := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentCodex, SessionID: goodSID, Resume: true})
 	if !strings.Contains(codex, codexAutonomyFlag) {
 		t.Errorf("a resumed codex must not start asking: %q", codex)
 	}
@@ -177,13 +178,13 @@ func TestOnlyResumeCarriesTheWorkingDirectory(t *testing.T) {
 	dir := "/Users/x/my project"
 
 	resume := nativeAgentCommand(nativeAgentSpec{
-		Kind: nativeAgentClaude, SessionID: "s", Cwd: dir, Resume: true,
+		Kind: nativeAgentClaude, SessionID: goodSID, Cwd: dir, Resume: true,
 	})
 	if want := nativeAgentInDir(dir, nativeAgentClaude, ""); !strings.HasPrefix(resume, want) {
 		t.Errorf("resume must cd into the agent's directory first: %q", resume)
 	}
 
-	launch := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: "s"})
+	launch := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID})
 	if strings.Contains(launch, "cd ") {
 		t.Errorf("launch must not move the user's shell: %q", launch)
 	}
@@ -193,9 +194,9 @@ func TestOnlyResumeCarriesTheWorkingDirectory(t *testing.T) {
 // runs in the wrong place — or, worse, half of it runs as a second command.
 func TestTheWorkingDirectoryIsQuotedForTheShell(t *testing.T) {
 	cmd := nativeAgentCommand(nativeAgentSpec{
-		Kind: nativeAgentClaude, SessionID: "s", Cwd: "/tmp/it's here", Resume: true,
+		Kind: nativeAgentClaude, SessionID: goodSID, Cwd: "/tmp/it's here", Resume: true,
 	})
-	if !strings.Contains(cmd, `cd '/tmp/it'\''s here' && `) {
+	if !strings.Contains(cmd, `cd -- '/tmp/it'\''s here' && `) {
 		t.Errorf("a quote in the path must be escaped: %q", cmd)
 	}
 }
@@ -224,13 +225,19 @@ func TestAResumeIntoAMissingDirectorySaysWhatToDoNext(t *testing.T) {
 			run := func(dir, agent string) (string, error) {
 				t.Helper()
 				with := nativeAgentCommand(nativeAgentSpec{
-					Kind: nativeAgentClaude, SessionID: "s", Cwd: dir, Resume: true})
-				bare := nativeAgentCommand(nativeAgentSpec{
-					Kind: nativeAgentClaude, SessionID: "s", Resume: true})
-				if !strings.Contains(with, bare) {
-					t.Fatalf("the cwd wrapper must contain the agent command verbatim:\n%q\n%q", with, bare)
+					Kind: nativeAgentClaude, SessionID: goodSID, Cwd: dir, Resume: true})
+				// What follows the cd is the typed agent line, its fallback
+				// stopped when the cd did not land (security-lead ledger 450).
+				cdp := "cd -- " + shellQuoteAnyShell(posixShellPath(dir)) + " && "
+				i := strings.Index(with, cdp)
+				if i < 0 {
+					t.Fatalf("the cwd wrapper must cd into %s:\n%q", dir, with)
 				}
-				out, err := exec.Command(bin, "-c", strings.Replace(with, bare, agent, 1)).CombinedOutput()
+				inner := with[i+len(cdp):]
+				if !strings.Contains(inner, " || "+nativeAgentDirStop(dir)+" || ") {
+					t.Fatalf("the typed line's fallback is not stopped by the dir:\n%q", inner)
+				}
+				out, err := exec.Command(bin, "-c", strings.Replace(with, inner, agent, 1)).CombinedOutput()
 				return string(out), err
 			}
 
@@ -247,7 +254,9 @@ func TestAResumeIntoAMissingDirectorySaysWhatToDoNext(t *testing.T) {
 			if lines := strings.Split(strings.TrimRight(out, "\n"), "\n"); len(lines) != 1 {
 				t.Errorf("want exactly one line, got %d: %q", len(lines), out)
 			}
-			for _, want := range []string{gone, "re-create", "##claude new"} {
+			// The hint names the directory as the line does: forward slashes on
+			// Windows (WIN-P), the path itself on unix.
+			for _, want := range []string{filepath.ToSlash(gone), "re-create", "##claude new"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("the line must name %q: %q", want, out)
 				}
@@ -260,14 +269,20 @@ func TestAResumeIntoAMissingDirectorySaysWhatToDoNext(t *testing.T) {
 			if err == nil {
 				t.Errorf("the agent's non-zero exit must survive the wrapper")
 			}
-			if strings.Contains(out, "re-create") || strings.Contains(out, here) {
+			if strings.Contains(out, "re-create") || strings.Contains(out, filepath.ToSlash(here)) {
 				t.Errorf("an agent that exits non-zero is not a missing directory: %q", out)
 			}
 
 			// Present and fine — including a name with a quote and a backslash,
 			// the two characters whose quoting differs between the grammars —
 			// the agent runs, and runs in the directory.
-			odd := filepath.Join(t.TempDir(), `it's a\dir`)
+			// On Windows '\' is a separator, so no name can hold one: there the
+			// name carries the quote only (the backslash half is unix's).
+			name := `it's a\dir`
+			if runtime.GOOS == "windows" {
+				name = "it's a dir"
+			}
+			odd := filepath.Join(t.TempDir(), name)
 			if err := os.Mkdir(odd, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -294,7 +309,7 @@ func TestTheResumeLineUsesOnlyGrammarEveryPaneShellShares(t *testing.T) {
 	forbidden := regexp.MustCompile(`(^|[\s;])(then|fi|do|done|esac)([\s;]|$)|\$\(|[{}()]`)
 	for _, dir := range []string{"/w", "/tmp/it's here", `C:\odd\dir`, `/ends/with\`} {
 		for _, kind := range []string{nativeAgentClaude, nativeAgentCodex} {
-			line := nativeAgentCommand(nativeAgentSpec{Kind: kind, SessionID: "s", Cwd: dir, Resume: true})
+			line := nativeAgentCommand(nativeAgentSpec{Kind: kind, SessionID: goodSID, Cwd: dir, Resume: true})
 			if m := forbidden.FindString(line); m != "" {
 				t.Errorf("%s/%q: %q is not fish grammar: %s", kind, dir, m, line)
 			}

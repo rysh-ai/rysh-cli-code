@@ -32,7 +32,7 @@ import (
 // location under a fresh fake home, and returns the home and the binary.
 func installedClaude(t *testing.T, version string) (home, real string) {
 	t.Helper()
-	home = t.TempDir()
+	home = keptFixtureDir(t) // outlives the test: syspolicyd may still scan it (keptFixtures)
 	versions := filepath.Join(home, ".local", "share", "claude", "versions")
 	if err := os.MkdirAll(versions, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

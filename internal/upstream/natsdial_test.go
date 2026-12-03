@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestNATSAPIKeyHeaderSetsTheUpgradeHeader(t *testing.T) {
@@ -28,6 +30,7 @@ func TestNATSAPIKeyHeaderSetsTheUpgradeHeader(t *testing.T) {
 // Guard (F-86): no upstream NATS dial in this repository builds a URL that
 // carries the API key. The eight that did now use NATSAPIKeyHeader.
 func TestNoNATSDialPutsTheAPIKeyInTheURL(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	root := filepath.Join("..", "..")
 	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {

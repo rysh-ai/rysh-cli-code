@@ -5,6 +5,7 @@ package actors
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -53,8 +54,12 @@ type PaneGroupActor struct {
 	br      *bridge.NATSBridge
 
 	// Unguarded state.
-	paneRefs     []*paneRefInGroup
-	activePane   int
+	paneRefs   []*paneRefInGroup
+	activePane int
+	// prevPaneID is the pane that was active in this stack before the current
+	// one (stack mode 's', TUI-PREV). Kept by id so a reorder does not change
+	// which pane it means; a pane that left the group or is hidden is skipped.
+	prevPaneID   string
 	paneSubjects map[string]string // paneID -> inbox subject
 	panePIDs     map[string]*actor.PID
 	paneActors   map[string]*PaneActor
@@ -197,12 +202,7 @@ func (g *PaneGroupActor) Receive(ctx actor.Context) {
 		g.createStackedPane(ctx, m)
 
 	case *msg.MsgPaneGroupStackedPane:
-		switch m.Direction {
-		case msg.DirNext:
-			g.stackedPaneNext()
-		case msg.DirPrev:
-			g.stackedPanePrev()
-		}
+		g.applyStackDirection(m.Direction)
 
 	case *msg.MsgPaneGroupStackedPaneSelect:
 		g.stackedPaneSelect(m.Index)
@@ -225,12 +225,7 @@ func (g *PaneGroupActor) Receive(ctx actor.Context) {
 		// title bar, focus restore): expand it — the active stack index must
 		// follow focus or the group displays one pane while input goes to
 		// another. Stable order is preserved (select, not rotate).
-		for i, pr := range g.paneRefs {
-			if pr.id == m.PaneID {
-				g.activePane = i
-				break
-			}
-		}
+		g.focusPaneByID(m.PaneID)
 
 	case *msg.MsgPaneGroupStackedPaneMove:
 		switch m.Direction {
@@ -326,6 +321,12 @@ func applyBirthMeta(pa *PaneActor, meta map[string]string) {
 	}
 	pa.meta = make(map[string]string, len(meta))
 	for k, v := range meta {
+		// PM-1: birth meta comes over the bus too; no daemon path is born
+		// with a reserved key, so they are dropped here.
+		if why := metaKeyReserved(k); why != "" {
+			slog.Warn("pane meta: a pane was born with a reserved key; dropped", "pane", pa.id, "key", k, "why", why)
+			continue
+		}
 		pa.meta[k] = v
 	}
 	pa.noteMetaChanged()
@@ -335,23 +336,50 @@ func applyBirthMeta(pa *PaneActor, meta map[string]string) {
 // spawnRestoredPane spawns a PaneActor for a restored pane (KV restore path).
 // paneType keeps the pane variant across restarts — a restored "replay" pane
 // must stay shell-less rather than silently growing a PTY.
-func (g *PaneGroupActor) spawnRestoredPane(ctx actor.Context, paneID, paneTitle, paneType string, snap *domain.PaneSnapshot) {
-	pa := NewPaneActor(paneID, paneTitle, g.tabID, g.laneID, g.id, g.cfg, g.pub, g.nc, g.agSetup, g.kvStore, g.secrets)
-	pa.paneType = paneType
-	if snap != nil {
-		pa.RestoreState(*snap)
-	}
-	// The durable-meta sidecar overlays LAST, and runs even when the big
-	// snapshot was missing or unreadable — that unreadable-snapshot case is
-	// exactly the one F-54 documented: layout survived the restart while every
-	// fleet key and given-name silently vanished with the snapshot.
-	pa.restoreDurableMeta()
+func (g *PaneGroupActor) spawnRestoredPane(ctx actor.Context, paneID, paneTitle, paneType string) {
+	pa := g.newRestoredPane(paneID, paneTitle, paneType)
 	paneProps := actor.PropsFromProducer(func() actor.Actor { return pa })
 	pid := spawnDetached(ctx, paneProps)
 
 	g.panePIDs[paneID] = pid
 	g.paneActors[paneID] = pa
 	g.paneSubjects[paneID] = msg.T("pane", paneID, "inbox")
+}
+
+// newRestoredPane builds the PaneActor for a restored pane from what KV holds:
+// the big snapshot, then the durable-meta sidecar over it. Split from
+// spawnRestoredPane so the restore can be tested without an actor system.
+func (g *PaneGroupActor) newRestoredPane(paneID, paneTitle, paneType string) *PaneActor {
+	pa := NewPaneActor(paneID, paneTitle, g.tabID, g.laneID, g.id, g.cfg, g.pub, g.nc, g.agSetup, g.kvStore, g.secrets)
+	pa.paneType = paneType
+	if g.kvStore != nil {
+		entry, err := restoreRead(g.kvStore, paneID)
+		switch {
+		case err == nil:
+			var s domain.PaneSnapshot
+			if json.Unmarshal(entry.Value(), &s) == nil {
+				pa.RestoreState(s)
+			}
+		case !kvAbsent(err):
+			// Not "nothing stored": the store did not answer. Keep the record
+			// out of reach of this blank pane until a reload reads it.
+			pa.snapUnread.Store(true)
+		}
+	}
+	// The durable-meta sidecar overlays LAST, and runs even when the big
+	// snapshot was missing or unreadable — that unreadable-snapshot case is
+	// exactly the one F-54 documented: layout survived the restart while every
+	// fleet key and given-name silently vanished with the snapshot.
+	if err := pa.restoreDurableMeta(); err != nil {
+		pa.metaUnread.Store(true)
+	}
+	// Whatever KV left empty, the session manifest may still hold.
+	pa.healFromManifest()
+	if pa.snapUnread.Load() || pa.metaUnread.Load() {
+		slog.Warn("pane: stored state could not be read at restore — not overwriting it; retrying in the background",
+			"pane", paneID, "snapshot_unread", pa.snapUnread.Load(), "meta_unread", pa.metaUnread.Load())
+	}
+	return pa
 }
 
 // deletePaneByID deletes a specific pane by ID from this group.
@@ -474,8 +502,65 @@ func (g *PaneGroupActor) createStackedPane(ctx actor.Context, m *msg.MsgPaneGrou
 		title = petname.Generate(2, "-")
 	}
 
+	prev := g.ActivePaneID()
 	g.createPane(ctx, paneID, title)
 	// createPane already appends and sets activePane to len-1.
+	if prev != "" && prev != paneID {
+		g.prevPaneID = prev
+	}
+}
+
+// applyStackDirection moves the active pane: next/prev step through the stack,
+// last jumps to the previously active pane.
+func (g *PaneGroupActor) applyStackDirection(dir msg.Direction) {
+	switch dir {
+	case msg.DirNext:
+		g.stackedPaneNext()
+	case msg.DirPrev:
+		g.stackedPanePrev()
+	case msg.DirLast:
+		g.stackedPaneLast()
+	}
+}
+
+// setActivePane makes index i active and remembers the pane it replaces, so
+// stack mode 's' can return to it. Re-activating the same pane changes nothing.
+func (g *PaneGroupActor) setActivePane(i int) {
+	if i == g.activePane {
+		return
+	}
+	if g.activePane >= 0 && g.activePane < len(g.paneRefs) {
+		g.prevPaneID = g.paneRefs[g.activePane].id
+	}
+	g.activePane = i
+}
+
+// focusPaneByID activates the pane with this id (mouse click on a stacked
+// title bar, focus restore). Unknown ids are ignored.
+func (g *PaneGroupActor) focusPaneByID(paneID string) {
+	for i, pr := range g.paneRefs {
+		if pr.id == paneID {
+			g.setActivePane(i)
+			return
+		}
+	}
+}
+
+// stackedPaneLast jumps to the previously active pane of this stack (stack
+// mode 's'); pressed again it toggles back. When that pane was closed, moved
+// to another stack or hidden, nothing happens.
+func (g *PaneGroupActor) stackedPaneLast() {
+	if g.prevPaneID == "" {
+		return
+	}
+	for i, pr := range g.paneRefs {
+		if pr.id == g.prevPaneID {
+			if !pr.hidden {
+				g.setActivePane(i)
+			}
+			return
+		}
+	}
 }
 
 // stackedPaneNext advances the active pane index to the next pane in the stack
@@ -506,7 +591,7 @@ func (g *PaneGroupActor) stepActivePane(step int) {
 	for i := 1; i <= n; i++ {
 		cand := ((g.activePane+step*i)%n + n) % n
 		if !g.paneRefs[cand].hidden {
-			g.activePane = cand
+			g.setActivePane(cand)
 			return
 		}
 	}
@@ -530,7 +615,7 @@ func (g *PaneGroupActor) stackedPaneSelect(idx int) {
 			continue
 		}
 		if idx == 0 {
-			g.activePane = i
+			g.setActivePane(i)
 			return
 		}
 		idx--
@@ -965,16 +1050,6 @@ func (g *PaneGroupActor) doRestoreFromKV(ctx actor.Context, kv paneGroupKV) {
 			paneType: pk.PaneType,
 		}
 		g.paneRefs = append(g.paneRefs, ref)
-
-		var snap *domain.PaneSnapshot
-		if g.kvStore != nil {
-			if entry, err := g.kvStore.Get(pk.ID); err == nil {
-				var s domain.PaneSnapshot
-				if json.Unmarshal(entry.Value(), &s) == nil {
-					snap = &s
-				}
-			}
-		}
-		g.spawnRestoredPane(ctx, pk.ID, pk.Title, pk.PaneType, snap)
+		g.spawnRestoredPane(ctx, pk.ID, pk.Title, pk.PaneType)
 	}
 }

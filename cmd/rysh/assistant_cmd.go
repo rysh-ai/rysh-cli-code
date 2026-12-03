@@ -162,8 +162,12 @@ func printAssistantUsage() {
 	fmt.Println("because you reach the assistant from a chat app with nobody at the keyboard:")
 	fmt.Println("governance: ai (replies post straight back), reply_mode: mentions, and")
 	fmt.Println("auto_approve: true (tool calls run without an approval dialog — set it to false")
-	fmt.Println("in the profile to be asked first). Hard stops belong in policy: always_gate and")
-	fmt.Println("bash.deny (design 013) gate regardless of auto_approve.")
+	fmt.Println("in the profile to be asked first). Host tools (bash, edit, file_write,")
+	fmt.Println("pane_send, rysh_command, …) always wait for your yes. With")
+	fmt.Println("contacts_run_commands: true in the profile, ANYONE WHO CAN MESSAGE IT runs")
+	fmt.Println("commands unattended: bash in the contact sandbox, pane_send and rysh_command")
+	fmt.Println("as granted; file tools stay refused. Hard stops belong in policy: always_gate")
+	fmt.Println("and bash.deny (design 013) gate regardless of auto_approve.")
 }
 
 // ---------------------------------------------------------------------------
@@ -670,7 +674,7 @@ func ensureAssistantDaemon(cfg config.Config, args []string, in *bufio.Reader, t
 			return "", err
 		}
 		defer h.cleanup()
-		if _, err := waitForSession(store, sessionName, 10*time.Second, h); err != nil {
+		if _, err := waitForSession(store, sessionName, daemonStartTimeout(), h); err != nil {
 			return "", daemonStartError(sessionName, err)
 		}
 	}
@@ -784,7 +788,7 @@ func printAssistantSummary(s assistantSummary, deps doctorDeps) (lines []summary
 	}
 	line(pc.Status, "provider", pc.Detail, pc.Fixes...)
 	autoApprove := assistantAutoApprove(s.ProfilePath)
-	toolNote := "tool calls run without an approval dialog (auto_approve: true)"
+	toolNote := "tool calls run without an approval dialog (auto_approve: true), except host tools (commands, file writes, pane_send, rysh_command), which wait for your yes unless contacts_run_commands: true, which lets contacts run sandboxed commands unattended"
 	if !autoApprove {
 		toolNote = "every consequential tool call is gated on your approval (auto_approve: false)"
 	}

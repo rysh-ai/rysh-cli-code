@@ -14,6 +14,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // newBoardNATS starts an in-process NATS server for the producer tests. Real
@@ -114,6 +115,7 @@ func TestRegisterOnBoardPublishes(t *testing.T) {
 		pub:       msg.NewNATSPublisher(nc, codecs),
 	}
 	p.registerOnBoard()
+	rec.waitFor(t, 1)
 	settle(t, nc)
 
 	subjects, payloads := rec.seen()
@@ -164,6 +166,7 @@ func TestApprovalPaneNeverRegisters(t *testing.T) {
 // actor with a PTY to observe a fire-and-forget publish. If this test ever
 // feels obstructive, the fix is a real actor-level test, not deleting it.
 func TestPaneStartupAndRenameCallRegisterOnBoard(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	src, err := os.ReadFile("pane.go")
 	if err != nil {
 		t.Fatalf("read pane.go: %v", err)

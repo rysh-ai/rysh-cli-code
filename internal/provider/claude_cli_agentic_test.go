@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // interface conformance: the adapter must slot into the executor seam.
@@ -104,6 +105,7 @@ func TestClaudeCLICapsAreHonest(t *testing.T) {
 }
 
 func TestClaudeCLICompleteWithToolsDegradesToText(t *testing.T) {
+	wintest.NeedScriptExec(t) // the stub claude is a #!/bin/sh script
 	cfg := stubCLI(t)
 	ag := NewClaudeCLIAgenticProvider(cfg)
 

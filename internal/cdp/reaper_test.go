@@ -105,12 +105,17 @@ func TestIntegration_SweepReapsRealOrphan(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short mode")
 	}
-	root := t.TempDir()
+	root := settledTempDir(t)
 	userDataDir := filepath.Join(root, "e2e", "headless")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	b, err := Launch(ctx, LaunchOptions{UserDataDir: userDataDir, Headless: true})
+	if err != nil && strings.Contains(err.Error(), "i/o timeout") {
+		// A loaded machine can miss the DevTools dial once (release
+		// rehearsal 11-15, load1 ~20): try the launch one more time.
+		b, err = Launch(ctx, LaunchOptions{UserDataDir: userDataDir, Headless: true})
+	}
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -232,7 +237,7 @@ func TestIntegration_RelaunchOnHeldProfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short mode")
 	}
-	dir := filepath.Join(t.TempDir(), "prof", "headless")
+	dir := filepath.Join(settledTempDir(t), "prof", "headless")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -253,7 +258,7 @@ func TestIntegration_RelaunchOnHeldProfile(t *testing.T) {
 	if syscall.Kill(pidA, 0) == nil {
 		t.Fatalf("previous owner (pid %d) still alive after relaunch", pidA)
 	}
-	if _, _, err := b.Do("navigate", []byte(`{"url":"data:text/html,<title>relaunch-ok</title>"}`)); err != nil {
+	if _, _, err := b.Do("navigate", []byte(`{"url":`+jsStr(servePage(t, `<title>relaunch-ok</title>`))+`}`)); err != nil {
 		t.Fatalf("B not functional: %v", err)
 	}
 	res, _, err := b.Do("execute_js", []byte(`{"code":"document.title"}`))

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
+	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -61,8 +62,17 @@ func (w *WorkspaceActor) handlePaneNewClaude(ctx actor.Context, out *strings.Bui
 		w.failRysh("##pane new --claude: %s", why)
 		return
 	}
-	prompt := strings.TrimSpace(strings.Join(args, " "))
-	sessionID := uuid.NewString()
+	opts, err := parsePaneNewClaudeArgs(args)
+	if err != nil {
+		fmt.Fprintf(out, "\n[rysh] ##pane new --claude: %v\n  nothing was started and nothing was changed\n", err)
+		w.failRysh("##pane new --claude: %v", err)
+		return
+	}
+	prompt := opts.Prompt
+	sessionID := opts.SessionID // pinned by --session-id (BP part B)
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
 
 	promptFile := ""
 	if prompt != "" {
@@ -98,7 +108,7 @@ func (w *WorkspaceActor) handlePaneNewClaude(ctx actor.Context, out *strings.Bui
 	w.restoreFocusAfterCreate(paneID)
 	w.persistToKV()
 
-	w.scheduleClaudeLaunch(alias, sessionID, promptFile, claudeLaunchRetries)
+	w.scheduleClaudeLaunchMsg(paneNewClaudeLaunch(alias, sessionID, promptFile, opts))
 
 	if asJSON {
 		writeJSONLine(out, NewPaneResult{Alias: alias, TabID: tab.id, SessionID: sessionID})
@@ -128,35 +138,12 @@ func (w *WorkspaceActor) writeClaudePrompt(sessionID, prompt string) (string, er
 	return path, nil
 }
 
-// scheduleClaudeLaunch re-enters the workspace mailbox after a short delay to
-// finish the job once the pane exists.
+// The launch re-enters the workspace mailbox after a short delay to finish
+// the job once the pane exists: a timer plus a self-addressed message, rather
+// than polling here, because resolving an alias to a pane id reads workspace
+// state, which belongs to the mailbox goroutine. Sending is the only thing safe
+// to do from a timer.
 //
-// A timer plus a self-addressed message, rather than polling here: resolving an
-// alias to a pane id reads workspace state, which belongs to the mailbox
-// goroutine. Sending is the only thing safe to do from a timer.
-func (w *WorkspaceActor) scheduleClaudeLaunch(alias, sessionID, promptFile string, retries int) {
-	w.scheduleClaudeLaunchAs(alias, sessionID, promptFile, "", false, retries)
-}
-
-// scheduleClaudeLaunchAs is scheduleClaudeLaunch plus the identity the pane
-// should come up with. See MsgLaunchClaudeInPane for why they share one loop.
-func (w *WorkspaceActor) scheduleClaudeLaunchAs(alias, sessionID, promptFile, givenName string, hidden bool, retries int) {
-	w.scheduleClaudeLaunchWith(alias, sessionID, promptFile, givenName, "", hidden, retries)
-}
-
-// scheduleClaudeLaunchWith is scheduleClaudeLaunchAs plus extra claude flags.
-func (w *WorkspaceActor) scheduleClaudeLaunchWith(alias, sessionID, promptFile, givenName, extraArgs string, hidden bool, retries int) {
-	w.scheduleClaudeLaunchMsg(msg.MsgLaunchClaudeInPane{
-		Alias:      alias,
-		SessionID:  sessionID,
-		PromptFile: promptFile,
-		GivenName:  givenName,
-		Hidden:     hidden,
-		ExtraArgs:  extraArgs,
-		Retries:    retries,
-	})
-}
-
 // scheduleClaudeLaunchMsg is the launcher's one timer. It takes the whole
 // message so a retry carries every field forward — a field added to the
 // message and dropped by a hand-copied retry is the bug this shape avoids.
@@ -188,12 +175,10 @@ func (w *WorkspaceActor) handleLaunchClaudeInPane(m *msg.MsgLaunchClaudeInPane) 
 	if m.Native {
 		// The full design-029 stamp, which includes claude.session_id: this is
 		// what lets the post-restore sweep bring the claude back.
-		cwd, _ := nativeAgentCwd(w.paneSnapshotByID(paneID))
+		cwd := launchStampCwd(m.Cwd, w.paneSnapshotByID(paneID))
 		w.stampNativeAgentMeta(paneID, nativeAgentClaude, cwd, m.ExtraArgs, m.SessionID, false, "")
 	} else {
-		_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetMeta{
-			Key: "claude.session_id", Value: m.SessionID,
-		})
+		_ = sendPaneMetaAsDaemon(w.pub, paneID, metaClaudeSessionID, m.SessionID) // reserved (PM-3d)
 	}
 	if m.PromptFile != "" {
 		_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneSetMeta{
@@ -213,7 +198,9 @@ func (w *WorkspaceActor) handleLaunchClaudeInPane(m *msg.MsgLaunchClaudeInPane) 
 		}
 	}
 	_ = w.pub.Send(msg.T("pane", paneID, "inbox"), &msg.MsgPaneExecShell{
-		Command: claudeLaunchCommand(m.SessionID, m.PromptFile, m.ExtraArgs),
+		Command: claudeLaunchLine(claudePaneLaunch{
+			SessionID: m.SessionID, PromptFile: m.PromptFile, ExtraArgs: m.ExtraArgs, Resume: m.Resume, Cwd: m.Cwd,
+		}),
 	})
 }
 
@@ -222,11 +209,28 @@ func (w *WorkspaceActor) handleLaunchClaudeInPane(m *msg.MsgLaunchClaudeInPane) 
 // have exported into the pane shell — is agentenv's one definition, applied by
 // `rysh exec-clean` (agentenv.TypedLine).
 func claudeLaunchCommand(sessionID, promptFile, extraArgs string) string {
+	return claudeLaunchLine(claudePaneLaunch{SessionID: sessionID, PromptFile: promptFile, ExtraArgs: extraArgs})
+}
+
+// claudeLaunchLine is claudeLaunchCommand plus `##pane new --claude`'s
+// --resume (claude --resume <id>) and --cwd (the shell cds there first, so
+// claude finds the session under that project).
+func claudeLaunchLine(l claudePaneLaunch) string {
+	sessionID, promptFile, extraArgs := l.SessionID, l.PromptFile, l.ExtraArgs
+	// SP-3: the id is typed into a shell, so only a canonical uuid gets there
+	// (every launch makes one with uuid.NewString; defence in depth).
+	if !validAgentSessionID(sessionID) {
+		return claudeRefusalLine("not starting claude: its session id is not a valid id")
+	}
 	if why := claudeHooksRefusal(nativeAgentClaude); why != "" {
 		return claudeRefusalLine(why)
 	}
 	var b strings.Builder
-	b.WriteString("claude --session-id ")
+	if l.Resume {
+		b.WriteString("claude --resume ")
+	} else {
+		b.WriteString("claude --session-id ")
+	}
 	b.WriteString(sessionID)
 	if extraArgs != "" {
 		b.WriteString(" ")
@@ -240,8 +244,35 @@ func claudeLaunchCommand(sessionID, promptFile, extraArgs string) string {
 		// through the ## tokeniser by the time it gets here, and the file is
 		// what preserved the prompt's shape across it.
 		b.WriteString(` "$(cat `)
-		b.WriteString(promptFile)
+		b.WriteString(agentenv.ShellSlashes(promptFile)) // '/' on Windows too (WIN-P, posixShellPath)
 		b.WriteString(`)"`)
 	}
-	return agentenv.TypedLine(agentenv.Claude, b.String())
+	line := agentenv.TypedLine(agentenv.Claude, b.String())
+	if l.Cwd != "" {
+		line = "cd " + shellQuoteAnyShell(agentenv.ShellSlashes(l.Cwd)) + " && " + line // C:/... on Windows (WIN-P)
+	}
+	return line
+}
+
+// paneNewClaudeLaunch is the launch `##pane new --claude` schedules. A pinned
+// --session-id is the Boat agent start (BP part B, FL-1): it gets the full
+// native-agent stamp, so after a sandbox stop -> resume the guest's restore
+// sweep resumes it on its current session (FL1-3). A plain launch stays the
+// human's to bring back.
+func paneNewClaudeLaunch(alias, sessionID, promptFile string, opts paneNewClaudeOptions) msg.MsgLaunchClaudeInPane {
+	return msg.MsgLaunchClaudeInPane{
+		Alias: alias, SessionID: sessionID, PromptFile: promptFile, Retries: claudeLaunchRetries,
+		Resume: opts.Resume, Cwd: opts.Cwd, Native: opts.SessionID != "",
+	}
+}
+
+// launchStampCwd is the directory a native launch stamps as agent.cwd: --cwd
+// when given (the shell only cds there in the typed line, so the pane's own
+// directory is still the old one), else the pane's directory.
+func launchStampCwd(cwd string, snap *domain.PaneSnapshot) string {
+	if cwd != "" {
+		return cwd
+	}
+	d, _ := nativeAgentCwd(snap)
+	return d
 }

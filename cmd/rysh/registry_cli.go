@@ -111,39 +111,19 @@ func runRegistryList(cfg config.Config) error {
 	return nil
 }
 
-// installFromRegistry resolves `@ns/name[@version]` through the index and
-// installs the artifact it points at.
-//
-// The consent summary is printed from the manifest INSIDE the verified archive,
-// not from the index: the index says where the bytes are, the package says what
-// it wants. Trusting the index for the latter would let a compromised catalogue
-// under-declare a package's tools and env access.
+// installFromRegistry installs `@ns/name[@version]` through the index
+// (registry.InstallSpec) and prints what it did.
 func installFromRegistry(cfg config.Config, spec, ryshDir string, opts registry.Options) error {
-	indexURL := registryIndexURL(cfg)
-
-	idx, err := registry.FetchIndex(indexURL, 0)
+	res, err := registry.InstallSpec(registryIndexURL(cfg), spec, ryshDir, opts)
 	if err != nil {
 		return err
 	}
-	name, version, art, err := idx.Resolve(spec)
-	if err != nil {
-		return err
-	}
-	artifactURL := registry.AbsoluteURL(indexURL, art.URL)
-	fmt.Printf("resolved %s -> %s@%s\n  %s\n", spec, name, version, artifactURL)
-
-	m, warnings, err := registry.InstallFromIndex(artifactURL, art.Checksum, ryshDir, opts)
-	if err != nil {
-		return err
-	}
-	for _, w := range warnings {
+	for _, w := range res.Warnings {
 		fmt.Printf("warning: %s\n", w)
 	}
-	td, _ := registry.TypeDir(m.Type)
-	fmt.Printf("installed %s@%s -> %s\n", m.Name, m.Version,
-		filepath.Join(ryshDir, td, registry.InstallName(m.Name)))
-	if m.Type == "agent" {
-		fmt.Printf("spawn it with:  ##agent spawn %s\n", registry.InstallName(m.Name))
+	fmt.Printf("installed %s@%s -> %s\n", res.Name, res.Version, filepath.Join(ryshDir, res.Path))
+	if res.Type == "agent" {
+		fmt.Printf("spawn it with:  ##agent spawn %s\n", registry.InstallName(res.Name))
 	}
 	return nil
 }
@@ -152,13 +132,7 @@ func installFromRegistry(cfg config.Config, spec, ryshDir string, opts registry.
 // config beats the first-party default. The env override is what makes an
 // air-gapped or company-internal registry a one-liner rather than a config edit.
 func registryIndexURL(cfg config.Config) string {
-	if v := strings.TrimSpace(os.Getenv("RYSH_REGISTRY_URL")); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(cfg.Registry.URL); v != "" {
-		return v
-	}
-	return registry.DefaultIndexURL
+	return registry.IndexURL(cfg.Registry.URL)
 }
 
 // runRegistrySearch implements `rysh search <query>`: a client-side scan of
@@ -256,5 +230,17 @@ func runRegistryUpdate(cfg config.Config, args []string) error {
 		}
 		fmt.Printf("updated %s -> %s\n", m.Name, m.Version)
 	}
+	return nil
+}
+
+// runRegistryUninstall implements `rysh uninstall <@ns/name>`.
+func runRegistryUninstall(cfg config.Config, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: rysh uninstall <@namespace/name>")
+	}
+	if err := registry.Uninstall(resolveRyshDir(cfg), args[0]); err != nil {
+		return err
+	}
+	fmt.Printf("uninstalled %s\n", args[0])
 	return nil
 }

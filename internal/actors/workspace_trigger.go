@@ -102,6 +102,12 @@ func (w *WorkspaceActor) triggerTick() {
 }
 
 func (w *WorkspaceActor) triggerRestoreListener() {
+	if w.cfg.WorkspaceUntrusted { // WT-3: stored triggers can come with the repository
+		if w.triggers.state.Listen != "" {
+			slog.Warn("trigger: listener not restored: the workspace is not trusted", "addr", w.triggers.state.Listen)
+		}
+		return
+	}
 	if addr := w.triggers.state.Listen; addr != "" {
 		if err := w.triggerStartListener(addr); err != nil {
 			slog.Warn("trigger: could not re-bind the listener", "addr", addr, "err", err)
@@ -176,6 +182,7 @@ func (w *WorkspaceActor) triggerStartListener(addr string) error {
 	dir := w.triggerDir()
 	h := &trigger.Handler{
 		Secret: func(name string) ([]byte, bool) { return trigger.ReadSecret(dir, name) },
+		Spec:   func(name string) (trigger.Spec, bool) { return trigger.ReadSpec(dir, name) },
 		Fire:   fire,
 		Now:    w.cronNow,
 	}
@@ -235,6 +242,12 @@ func (w *WorkspaceActor) handleTriggerFire(ctx actor.Context, req trigger.FireRe
 		return trigger.FireResult{Status: cron.StatusError, Note: "unknown trigger"}
 	}
 	from := fmt.Sprintf("delivery %s, %d bytes", orDash(req.DeliveryID), req.BodyBytes)
+	input := t.Input
+	if req.Ticket != nil {
+		// One sanitised line naming the ticket; the stored input is unchanged.
+		input += " " + req.Ticket.Line()
+		from += " · " + req.Ticket.Summary()
+	}
 	var res trigger.FireResult
 	switch {
 	case req.Skip != "":
@@ -247,8 +260,13 @@ func (w *WorkspaceActor) handleTriggerFire(ctx actor.Context, req trigger.FireRe
 			res = trigger.FireResult{Status: cron.StatusError, Note: "target pane not found: " + t.Target}
 			break
 		}
-		status, note := w.fireScheduledInput(ctx, paneID, "trigger", t.Name, trigger.EffectiveMode(t.Mode, t.Input), t.Input)
+		status, note := w.fireScheduledInput(ctx, paneID, "trigger", t.Name, trigger.EffectiveMode(t.Mode, t.Input), input)
 		res = trigger.FireResult{Status: status, Note: note}
+		if req.Ticket != nil && status == cron.StatusOK {
+			ref := req.Ticket.RefAt(w.cronClock())
+			t.RememberTicket(ref) // ##trigger done answers it
+			w.triggerAck(t, ref)
+		}
 	}
 	t.RecordRun(cron.Run{At: w.cronClock(), Status: res.Status, Note: truncateCron(from+" · "+res.Note, 200)})
 	w.triggerPersist()
@@ -306,9 +324,17 @@ func (w *WorkspaceActor) handleTriggerCommand(out *strings.Builder, rawCmd strin
 			w.triggerSetEnabled(out, name, sub == "enable")
 		}
 	case "rotate":
-		if name, ok := needName("##trigger rotate <name>"); ok {
-			w.triggerRotate(out, name)
+		if name, ok := needName("##trigger rotate <name> [--secret-from <NAME>]"); ok {
+			from := ""
+			if len(fields) > 3 && fields[2] == "--secret-from" {
+				from = fields[3]
+			}
+			w.triggerRotate(out, name, from)
 		}
+	case "done":
+		w.triggerDone(out, strings.TrimSpace(strings.TrimPrefix(rest, "done")))
+	case "progress":
+		w.triggerProgress(out, strings.TrimSpace(strings.TrimPrefix(rest, "progress")))
 	case "logs":
 		if name, ok := needName("##trigger logs <name> [N]"); ok {
 			n := 10
@@ -344,11 +370,20 @@ func (w *WorkspaceActor) handleTriggerCommand(out *strings.Builder, rawCmd strin
 func (w *WorkspaceActor) triggerUsage(out *strings.Builder) {
 	ryshWriter(out).Usage(
 		"##trigger add <name> [--pane <id|name|active>] <@agent prompt | prompt>",
+		"##trigger add <name> --source github-issues --label <l> [--on opened,reopened,labeled] [--repo <owner/repo>] <input>",
+		"##trigger add <name> --source linear --secret-from <NAME> [--label <l>] [--on create,update] [--team <KEY>] <input>",
+		"##trigger add <name> --source jira --site <host> --label <l> [--on created,updated] [--project <KEY>] <input>",
+		"##trigger add <name> --source gitlab-issues --label <l> [--on open,reopen,update] [--repo <group/project>] [--auth token|signed] <input>",
+		"      any source: [--reply-token <##secret NAME>] [--ack] (Linear/Jira: [--done-state <state>]); GitLab: [--site <host>]",
+		"##trigger done <name> [--ticket <ref>] [--pr <https url>] [--state] [-- <note>]   comment on a fired ticket",
+		"##trigger progress <name> [--ticket <ref>] [--pr <https url>] [-- <note>]   progress note on a fired ticket",
 		"##trigger list | show <name> | logs <name> [N]",
-		"##trigger enable <name> | disable <name> | rm <name> | rotate <name>",
+		"##trigger enable <name> | disable <name> | rm <name> | rotate <name> [--secret-from <NAME>]",
 		"##trigger listen [127.0.0.1:<port>] | stop | status   loopback listener (default port 23320)",
 		"fire: POST /t/<name> with X-Rysh-Signature-256: sha256=<HMAC-SHA256(secret, body)>",
 		"      (GitHub's X-Hub-Signature-256 works too); the body is never passed to the agent",
+		"ticket sources: a matching issue appends one line (ref, title, URL, labels) marked untrusted;",
+		"      never the issue body; other deliveries answer 200 ignored; Linear-Signature + 60 s window",
 		"triggers fire while the session daemon is alive (running or detached)",
 	)
 }
@@ -366,7 +401,7 @@ func (w *WorkspaceActor) triggerURL(name string) string {
 }
 
 func (w *WorkspaceActor) triggerAdd(out *strings.Builder, argstr string) {
-	const usage = "##trigger add <name> [--pane <id|name|active>] <@agent prompt | prompt>"
+	const usage = "##trigger add <name> [--pane <id|name|active>] [--source github-issues|linear --label <l> ...] <@agent prompt | prompt>"
 	name, rest := nextToken(argstr)
 	if name == "" {
 		ryshWriter(out).UsageLineIn("trigger", usage)
@@ -375,47 +410,151 @@ func (w *WorkspaceActor) triggerAdd(out *strings.Builder, argstr string) {
 	}
 	target := "active"
 	mode := ""
+	var spec trigger.Spec
+	ticketFlag, secretFrom := false, ""
+flags:
 	for {
 		rest = strings.TrimSpace(rest)
 		flag, after := nextToken(rest)
-		if flag == "--pane" || flag == "-p" {
+		var val string
+		switch flag {
+		case "--pane", "-p":
 			target, rest = nextToken(after)
-			continue
-		}
-		if flag == "--mode" || flag == "-m" {
+		case "--mode", "-m":
 			mode, rest = nextToken(after)
-			continue
+		case "--source":
+			spec.Source, rest = nextToken(after)
+		case "--label", "--on", "--repo", "--team", "--site", "--project", "--auth", "--reply-token", "--done-state":
+			if flag == "--done-state" {
+				val, rest = nextQuotedToken(after) // "In Review"
+			} else {
+				val, rest = nextToken(after)
+			}
+			ticketFlag = true
+			switch flag {
+			case "--reply-token":
+				spec.ReplyToken = val
+			case "--done-state":
+				spec.DoneState = val
+			case "--site":
+				spec.Site = val
+			case "--project":
+				spec.Project = val
+			case "--auth":
+				spec.Auth = val
+			case "--label":
+				spec.Label = val
+			case "--on":
+				spec.On = strings.Split(val, ",")
+			case "--repo":
+				spec.Repo = val
+			case "--team":
+				spec.Team = val
+			}
+		case "--ack":
+			spec.Ack, ticketFlag, rest = true, true, after
+		case "--secret-from":
+			secretFrom, rest = nextToken(after)
+			if secretFrom == "" {
+				secretFrom = "-"
+			}
+		default:
+			break flags
 		}
-		break
+	}
+	refuse := func(format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		fmt.Fprintf(out, "\n[trigger] %s\n", msg)
+		w.failRysh("%s", msg)
 	}
 	input := strings.TrimSpace(rest)
 	if err := trigger.Validate(name, mode, input); err != nil {
-		fmt.Fprintf(out, "\n[trigger] %v\n", err)
-		w.failRysh("%v", err)
+		refuse("%v", err)
 		return
 	}
+	var specp *trigger.Spec
+	if spec.Source != "" {
+		if err := spec.Validate(); err != nil {
+			refuse("%v", err)
+			return
+		}
+		specp = &spec
+	} else if ticketFlag || secretFrom != "" {
+		refuse("--label, --on, --repo, --team, --site, --project, --auth, --reply-token, --ack, --done-state and --secret-from need --source %s", strings.Join(trigger.Sources(), "|"))
+		return
+	}
+	if spec.Source == trigger.SourceLinear && secretFrom == "" {
+		refuse("linear makes its own signing secret: put it in a secret first (##secret set LINEAR_WEBHOOK_SECRET), then add --secret-from LINEAR_WEBHOOK_SECRET")
+		return
+	}
+	if spec.ReplyToken != "" {
+		// Presence only: the token is read again when a reply is sent.
+		if _, err := w.triggerSecretFrom(target, spec.ReplyToken); err != nil {
+			refuse("--reply-token: %v", err)
+			return
+		}
+	}
+	var imported []byte
+	if secretFrom != "" {
+		v, err := w.triggerSecretFrom(target, secretFrom)
+		if err != nil {
+			refuse("%v", err)
+			return
+		}
+		imported = v
+	}
 	if w.findTrigger(name) != nil {
-		fmt.Fprintf(out, "\n[trigger] a trigger named %q already exists — rm it first or pick another name\n", name)
-		w.failRysh("a trigger named %q already exists", name)
+		refuse("a trigger named %q already exists — rm it first or pick another name", name)
 		return
 	}
 	if len(w.triggers.state.Triggers) >= trigger.MaxTriggers {
-		fmt.Fprintf(out, "\n[trigger] trigger limit reached (%d)\n", trigger.MaxTriggers)
-		w.failRysh("trigger limit reached (%d)", trigger.MaxTriggers)
+		refuse("trigger limit reached (%d)", trigger.MaxTriggers)
 		return
 	}
-	if err := trigger.WriteSecret(w.triggerDir(), name); err != nil {
-		fmt.Fprintf(out, "\n[trigger] could not write the secret file: %v\n", err)
-		w.failRysh("could not write the secret file: %v", err)
+	dir := w.triggerDir()
+	var err error
+	if imported != nil {
+		err = trigger.WriteSecretValue(dir, name, imported)
+	} else {
+		err = trigger.WriteSecret(dir, name)
+	}
+	if err != nil {
+		refuse("could not write the secret file: %v", err)
 		return
+	}
+	if specp != nil {
+		if err := trigger.WriteSpec(dir, name, spec); err != nil {
+			_ = trigger.RemoveSecret(dir, name)
+			refuse("could not write the source file: %v", err)
+			return
+		}
+	} else {
+		_ = trigger.RemoveSpec(dir, name) // a stale file from an older trigger of this name
 	}
 	t := &trigger.Trigger{ID: uuid.New().String(), Name: name, Target: target, Mode: mode,
-		Input: input, Enabled: true, CreatedAt: w.cronClock()}
+		Input: input, Enabled: true, CreatedAt: w.cronClock(), Spec: specp, SecretFrom: secretFrom}
 	w.triggers.state.Triggers = append(w.triggers.state.Triggers, t)
 	w.triggerPersist()
 
 	fmt.Fprintf(out, "\n[trigger] added %q\n", name)
 	w.triggerDetails(out, t)
+}
+
+// triggerSecretFrom reads a ##secret by name for a trigger whose sender makes
+// its own signing secret. The value is returned to be written to the 0600
+// file and is never printed.
+func (w *WorkspaceActor) triggerSecretFrom(target, name string) ([]byte, error) {
+	if !validSecretName(name) {
+		return nil, fmt.Errorf("--secret-from %q is not a secret name", name)
+	}
+	if w.secrets == nil {
+		return nil, errors.New("the secret store is not available")
+	}
+	v, _, _, ok := w.secrets.GetLayered(w.secretScopeChain(w.cronResolveTarget(target)), name)
+	if !ok || strings.TrimSpace(v) == "" {
+		return nil, fmt.Errorf("no secret named %s — ##secret set %s first", name, name)
+	}
+	return []byte(v), nil
 }
 
 // triggerDetails prints a trigger's settings and how to call it. The secret is
@@ -425,13 +564,51 @@ func (w *WorkspaceActor) triggerDetails(out *strings.Builder, t *trigger.Trigger
 	fmt.Fprintf(out, "  input   : %s\n", t.Input)
 	fmt.Fprintf(out, "  target  : %s\n", t.Target)
 	fmt.Fprintf(out, "  enabled : %v\n", t.Enabled)
-	fmt.Fprintf(out, "  secret  : %s (0600; never shown here)\n", secret)
+	if t.SecretFrom != "" {
+		fmt.Fprintf(out, "  secret  : %s (0600; copied from ##secret %s; never shown here)\n", secret, t.SecretFrom)
+	} else {
+		fmt.Fprintf(out, "  secret  : %s (0600; never shown here)\n", secret)
+	}
+	if t.Spec != nil {
+		fmt.Fprintf(out, "  source  : %s · on %s%s\n", t.Spec.Source, strings.Join(t.Spec.Actions(), ","), specFilters(t.Spec))
+		if t.Spec.ReplyToken != "" {
+			state := ""
+			if t.Spec.DoneState != "" {
+				state = fmt.Sprintf(" · --state moves it to %q", t.Spec.DoneState)
+			}
+			fmt.Fprintf(out, "  reply   : token ##secret %s%s · when done: ##trigger done %s [--ticket <ref>] [--pr <https url>]%s [-- <note>]\n",
+				t.Spec.ReplyToken, state, t.Name, map[bool]string{true: " [--state]"}[t.Spec.DoneState != ""])
+			ack := ""
+			if t.Spec.Ack {
+				ack = " · --ack: posts \"an agent started\" when it fires"
+			}
+			fmt.Fprintf(out, "  progress: ##trigger progress %s [--ticket <ref>] [--pr <https url>] [-- <note>] (at most %d an hour per ticket, %s apart)%s\n",
+				t.Name, trigger.ReplyLimitPerHour, trigger.ReplyMinGap, ack)
+		}
+	}
 	url := w.triggerURL(t.Name)
 	if url == "" {
 		fmt.Fprintf(out, "  url     : listener off — ##trigger listen, then POST /t/%s\n", t.Name)
 		url = fmt.Sprintf("http://127.0.0.1:%d/t/%s", trigger.DefaultPort, t.Name)
 	} else {
 		fmt.Fprintf(out, "  url     : %s\n", url)
+	}
+	switch {
+	case t.Spec != nil && t.Spec.Source == trigger.SourceGitHubIssues:
+		fmt.Fprintf(out, "  setup   : GitHub repo Settings → Webhooks: payload URL = your tunnel to /t/%s, content type application/json, secret = the file's content, events: Issues only\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceJira:
+		fmt.Fprintf(out, "  setup   : Jira Settings → System → WebHooks: URL = your tunnel to /t/%s, secret = the file's content, events: Issue created + updated (a JQL filter on the project helps)\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceGitLabIssues && t.Spec.Auth == trigger.AuthSigned:
+		fmt.Fprintf(out, "  setup   : GitLab project Settings → Webhooks: URL = your tunnel to /t/%s, Signing token = the file's content (signed: X-Gitlab-Token is refused), trigger: Issues events\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceGitLabIssues:
+		fmt.Fprintf(out, "  setup   : GitLab project Settings → Webhooks: URL = your tunnel to /t/%s, Secret token = the file's content (sent as-is: a token, not a signature), trigger: Issues events\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceLinear:
+		fmt.Fprintf(out, "  setup   : Linear Settings → API → Webhooks: URL = your tunnel to /t/%s, data change events: Issues; its signing secret is the one in ##secret %s\n", t.Name, t.SecretFrom)
+		return
 	}
 	// The signing helper reads the secret from the file inside python, so the
 	// value never appears in any process's argv.
@@ -456,7 +633,7 @@ func (w *WorkspaceActor) triggerList(out *strings.Builder) {
 			state = "off"
 		}
 		fmt.Fprintf(out, "  %-16s [%s] runs:%d  last:%s  %s\n",
-			t.Name, state, t.RunCount, orDash(t.LastStatus), truncateCron(t.Input, 36))
+			t.Name, state, t.RunCount, orDash(t.LastStatus), truncateCron(triggerListInput(t), 36))
 	}
 	fmt.Fprintf(out, "%s\n", strings.Repeat("-", 72))
 }
@@ -476,6 +653,11 @@ func (w *WorkspaceActor) triggerShow(out *strings.Builder, name string) {
 func (w *WorkspaceActor) triggerRemove(out *strings.Builder, name string) {
 	for i, t := range w.triggers.state.Triggers {
 		if t.Name == name {
+			if err := trigger.RemoveSpec(w.triggerDir(), name); err != nil {
+				fmt.Fprintf(out, "\n[trigger] could not remove the source file: %v — trigger kept\n", err)
+				w.failRysh("could not remove the source file: %v", err)
+				return
+			}
 			if err := trigger.RemoveSecret(w.triggerDir(), name); err != nil {
 				fmt.Fprintf(out, "\n[trigger] could not remove the secret file: %v — trigger kept\n", err)
 				w.failRysh("could not remove the secret file: %v", err)
@@ -507,19 +689,72 @@ func (w *WorkspaceActor) triggerSetEnabled(out *strings.Builder, name string, en
 	}
 }
 
-func (w *WorkspaceActor) triggerRotate(out *strings.Builder, name string) {
-	if w.findTrigger(name) == nil {
+func (w *WorkspaceActor) triggerRotate(out *strings.Builder, name, secretFrom string) {
+	t := w.findTrigger(name)
+	if t == nil {
 		fmt.Fprintf(out, "\n[trigger] no trigger named %q\n", name)
 		w.failRysh("no trigger named %q", name)
 		return
 	}
-	if err := trigger.WriteSecret(w.triggerDir(), name); err != nil {
+	var err error
+	switch {
+	case secretFrom != "":
+		var v []byte
+		if v, err = w.triggerSecretFrom(t.Target, secretFrom); err == nil {
+			if err = trigger.WriteSecretValue(w.triggerDir(), name, v); err == nil {
+				t.SecretFrom = secretFrom
+				w.triggerPersist()
+			}
+		}
+	case t.SecretFrom != "":
+		err = fmt.Errorf("the sender of %q makes its own secret: rotate it there, store it with ##secret set, then ##trigger rotate %s --secret-from <NAME>", name, name)
+	default:
+		err = trigger.WriteSecret(w.triggerDir(), name)
+	}
+	if err != nil {
 		fmt.Fprintf(out, "\n[trigger] could not rotate the secret: %v\n", err)
 		w.failRysh("could not rotate the secret: %v", err)
 		return
 	}
 	fmt.Fprintf(out, "\n[trigger] rotated the secret of %q — %s; the old one no longer verifies\n",
 		name, trigger.SecretPath(w.triggerDir(), name))
+}
+
+// specFilters renders a spec's filters for show.
+func specFilters(s *trigger.Spec) string {
+	var b strings.Builder
+	if s.Label != "" {
+		fmt.Fprintf(&b, " · label %s", s.Label)
+	}
+	if s.Repo != "" {
+		fmt.Fprintf(&b, " · repo %s", s.Repo)
+	}
+	if s.Team != "" {
+		fmt.Fprintf(&b, " · team %s", s.Team)
+	}
+	if s.Site != "" {
+		fmt.Fprintf(&b, " · site %s", s.Site)
+	}
+	if s.Project != "" {
+		fmt.Fprintf(&b, " · project %s", s.Project)
+	}
+	if s.Source == trigger.SourceGitLabIssues {
+		auth := s.Auth
+		if auth == "" {
+			auth = trigger.AuthToken
+		}
+		fmt.Fprintf(&b, " · auth %s", auth)
+	}
+	return b.String()
+}
+
+// triggerListInput is the input column of ##trigger list, prefixed with the
+// ticket source when there is one.
+func triggerListInput(t *trigger.Trigger) string {
+	if t.Spec != nil {
+		return "[" + t.Spec.Source + "] " + t.Input
+	}
+	return t.Input
 }
 
 func (w *WorkspaceActor) triggerLogs(out *strings.Builder, name string, n int) {

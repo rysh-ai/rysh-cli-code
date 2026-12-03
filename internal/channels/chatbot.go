@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -156,6 +157,9 @@ func (c *ChatbotAdapter) pollLoop(ctx context.Context) {
 
 // refreshSessions fetches active sessions from the server and tracks new ones.
 func (c *ChatbotAdapter) refreshSessions() error {
+	if err := localonly.Check("chatbot"); err != nil {
+		return err
+	}
 	url := c.opBase() + "/sessions?status=active"
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -232,6 +236,9 @@ func (c *ChatbotAdapter) pollMessages(ctx context.Context) {
 // visitor ones. The cursor advances over EVERY message seen (not just visitor
 // turns) so assistant/system turns are not re-fetched forever.
 func (c *ChatbotAdapter) fetchSessionMessages(ctx context.Context, sessionID string) error {
+	if err := localonly.Check("chatbot"); err != nil {
+		return err
+	}
 	c.sessionsMu.RLock()
 	after, seen := c.lastSeq[sessionID]
 	visitor := c.visitors[sessionID]
@@ -341,6 +348,9 @@ func (c *ChatbotAdapter) Stop() error {
 // Send delivers a human operator message to a chatbot session on the server.
 // This triggers takeover if not already taken over.
 func (c *ChatbotAdapter) Send(_ context.Context, outbound OutboundMessage) error {
+	if err := localonly.Check("chatbot"); err != nil {
+		return err
+	}
 	c.mu.RLock()
 	connected := c.connected
 	c.mu.RUnlock()
@@ -387,6 +397,9 @@ func (c *ChatbotAdapter) Send(_ context.Context, outbound OutboundMessage) error
 
 // takeover sends a takeover request for a session.
 func (c *ChatbotAdapter) takeover(sessionID string) error {
+	if err := localonly.Check("chatbot"); err != nil {
+		return err
+	}
 	url := fmt.Sprintf("%s/sessions/%s/takeover", c.opBase(), sessionID)
 	req, err := http.NewRequest("POST", url, nil)
 	if err != nil {

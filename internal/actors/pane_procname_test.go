@@ -29,9 +29,12 @@ import (
 // TestProcessNameResolvesARealProcess asks the OS for the name of a process
 // whose name we chose, on a platform where rysh claims to support the feature.
 func TestProcessNameResolvesARealProcess(t *testing.T) {
-	// A copy of /bin/sleep under a name of our own, so a match cannot come from
-	// anything but this pid — and so the result is not confusable with the many
-	// other `sleep`s a loaded machine is running.
+	// A sleeper under a name of our own, so a match cannot come from anything
+	// but this pid — and so the result is not confusable with the many other
+	// `sleep`s a loaded machine is running. It is built (buildSleeper), never a
+	// copy of /bin/sleep: on macOS that copy is killed at exec by its launch
+	// constraint, and the kill crashes syspolicyd, which stalls every new exec
+	// on the Mac until it respawns (v0.2.24 cli-ci r3/r4).
 	//
 	// KEEP THIS AT 15 CHARACTERS OR FEWER. Linux exposes a process name through
 	// /proc/<pid>/comm, which is capped at TASK_COMM_LEN-1 = 15 bytes, so a
@@ -42,13 +45,7 @@ func TestProcessNameResolvesARealProcess(t *testing.T) {
 	const want = "ryshprocname"
 	dir := t.TempDir()
 	bin := filepath.Join(dir, want)
-	src, err := os.ReadFile("/bin/sleep")
-	if err != nil {
-		t.Skipf("cannot read /bin/sleep: %v", err)
-	}
-	if err := os.WriteFile(bin, src, 0o755); err != nil {
-		t.Fatalf("write %s: %v", bin, err)
-	}
+	buildSleeper(t, bin)
 
 	cmd := exec.Command(bin, "60")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -103,7 +100,7 @@ func TestProcessNameOnADeadPidIsEmpty(t *testing.T) {
 // own name for it is the version.
 func TestForegroundCLIResolvesAVersionNamedClaude(t *testing.T) {
 	const version = "9.9.999"
-	root := t.TempDir()
+	root := keptFixtureDir(t) // outlives the test: syspolicyd may still scan it (keptFixtures)
 	versions := filepath.Join(root, ".local", "share", "claude", "versions")
 	if err := os.MkdirAll(versions, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)

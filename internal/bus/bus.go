@@ -25,6 +25,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/fleet"
 	"github.com/rysh-ai/rysh-cli-code/internal/fleetboard"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/ownports"
 )
 
 // Config holds the settings needed to initialise a Bus.
@@ -82,6 +83,8 @@ type Bus struct {
 	codecs       *msg.CodecRegistry
 	pub          *msg.NATSPublisher
 	clientPort   int // TCP port for external CLI clients (0 if not listening)
+	// unOwn releases clientPort from ownports (design 120 B-4).
+	unOwn func()
 
 	// guest is true when this Bus connected to a NATS server started by some
 	// other process (another session's daemon, or the desktop app's sidecar)
@@ -126,6 +129,12 @@ func shownBusURL(raw string) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+// MaxPayload is the session bus's largest message. NATS defaults to 1 MB,
+// which a single browser-pane screenshot (base64 JPEG, esp. on a Retina
+// display) can exceed — the browser_action response was dropped silently and
+// the tool timed out — and a 5 MiB Books receipt (CC2-3) always would.
+const MaxPayload = 32 * 1024 * 1024
 
 // New creates and starts a Bus according to cfg.
 func New(cfg Config) (*Bus, error) {
@@ -253,11 +262,7 @@ func New(cfg Config) (*Bus, error) {
 				StoreDir:      dataDir,
 				NoLog:         true,
 				NoSigs:        true,
-				// Default NATS max payload is 1MB, which a single browser-pane
-				// screenshot (base64 JPEG, esp. on a Retina display) can exceed —
-				// causing the browser_action response to be dropped silently and
-				// the tool to time out. Raise it generously.
-				MaxPayload: 32 * 1024 * 1024,
+				MaxPayload:    MaxPayload,
 			}
 			ns, err := server.NewServer(opts)
 			if err != nil {
@@ -279,7 +284,7 @@ func New(cfg Config) (*Bus, error) {
 			}
 			b.token = tok
 
-			nc, err := nats.Connect(nats.DefaultURL, nats.InProcessServer(ns), nats.Token(tok))
+			nc, err := nats.Connect(nats.DefaultURL, embeddedConnectOptions(ns, tok)...)
 			if err != nil {
 				ns.Shutdown()
 				return nil, fmt.Errorf("connect to embedded NATS: %w", err)
@@ -293,10 +298,11 @@ func New(cfg Config) (*Bus, error) {
 	//
 	// An attaching client gets a longer API wait than the 5s default: the
 	// server is shared by every session on the machine, and waiting beats
-	// refusing to open a session whose daemon is healthy.
+	// refusing to open a session whose daemon is healthy. The daemon that owns
+	// the embedded server gets it too (jetStreamAPIWait).
 	var jsOpts []nats.JSOpt
-	if cfg.Attach {
-		jsOpts = append(jsOpts, nats.MaxWait(attachAPIWait))
+	if w := jetStreamAPIWait(cfg.Attach, b.ns != nil); w > 0 {
+		jsOpts = append(jsOpts, nats.MaxWait(w))
 	}
 	js, err := b.nc.JetStream(jsOpts...)
 	if err != nil {
@@ -460,6 +466,10 @@ func New(cfg Config) (*Bus, error) {
 		b.watchConnection()
 	}
 
+	// Only a bus that came up is an own listener; Close releases it.
+	if b.ns != nil && b.clientPort > 0 {
+		b.unOwn = ownports.Register(b.clientPort)
+	}
 	return b, nil
 }
 
@@ -611,4 +621,31 @@ func (b *Bus) Close() {
 		b.ns.WaitForShutdown()
 		bustoken.Remove(b.clientPort, b.token)
 	}
+	if b.unOwn != nil {
+		b.unOwn()
+		b.unOwn = nil
+	}
+}
+
+// embeddedConnectTimeout bounds the daemon's in-process connect to its own
+// NATS server. nats.go's default 2 s was overrun on a starved sandbox guest
+// (C6 run 4e: "read pipe: i/o timeout", the session died at boot); the server
+// is in this process, so a healthy host never comes near the bound.
+const embeddedConnectTimeout = 30 * time.Second
+
+// embeddedConnectOptions are the daemon's options for its own in-process
+// connection to the NATS server it just started.
+func embeddedConnectOptions(ns *server.Server, tok string) []nats.Option {
+	return []nats.Option{nats.InProcessServer(ns), nats.Token(tok), nats.Timeout(embeddedConnectTimeout)}
+}
+
+// jetStreamAPIWait is the JetStream API wait for a Bus (0 = nats.go's 5 s).
+// The daemon that owns the embedded server gets the attach wait too: on a
+// starved sandbox guest its first KV create overran 5 s and the session died
+// at boot (C6 B9, 11-12); a healthy host never comes near the bound.
+func jetStreamAPIWait(attach, embedded bool) time.Duration {
+	if attach || embedded {
+		return attachAPIWait
+	}
+	return 0
 }

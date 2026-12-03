@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 	"github.com/rysh-ai/rysh-cli-shared/secretnat"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
+	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/gateway"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
@@ -41,6 +44,13 @@ func (w *WorkspaceActor) startGovernance(ctx actor.Context) {
 	// (LLM prompts, agent/humanoid prompts) is refused until the files load —
 	// see policyBlocked. Shell and ## commands stay available so the operator
 	// can fix the file and run ##policy reload.
+	// WT-3: nothing a project file names runs while the workspace is
+	// untrusted (signal sidecar_cmd, channel plugin exec).
+	channels.SetWorkspaceUntrusted(w.cfg.WorkspaceUntrusted)
+	if w.cfg.WorkspaceTrustEnforced {
+		ryshDir, cfgFile := w.cfg.RyshDir, w.cfg.ConfigFile
+		channels.SetTrustCheck(func() (bool, string) { return config.WorkspaceTrust(ryshDir, cfgFile) })
+	}
 	w.policy = w.loadPolicy()
 
 	// Org-wide control plane (design 023). Inert unless BOTH upstream.enabled
@@ -72,6 +82,62 @@ func paneShellBlockedByProxy() string { return proxy.RequiredDown() }
 // test seam for a proxy that cannot start).
 var proxyListenAddr = ""
 
+// proxyStartAddr is where the proxy binds: the test seam, else proxy.listen,
+// else the address it last had in this daemon (a pane's ANTHROPIC_BASE_URL
+// outlives ##proxy off/on), else a free port. A last address that is taken
+// since falls back to a free port rather than failing.
+func (w *WorkspaceActor) proxyStartAddr() string {
+	if proxyListenAddr != "" {
+		return proxyListenAddr
+	}
+	if w.cfg.Proxy.Listen != "" {
+		return w.cfg.Proxy.Listen
+	}
+	if w.proxyLastAddr != "" {
+		if ln, err := net.Listen("tcp", w.proxyLastAddr); err == nil {
+			_ = ln.Close()
+			return w.proxyLastAddr
+		}
+	}
+	return ""
+}
+
+// renderProxySwitchAccounts is bare ##proxy switch: the account names it
+// takes, the active one marked, and how to add one. Names only, never a token.
+func (w *WorkspaceActor) renderProxySwitchAccounts(out *strings.Builder) {
+	active := claudeAccountActive()
+	accounts := w.claudeAccountList()
+	fmt.Fprintf(out, "claude accounts for ##proxy switch <account>:\n")
+	if len(accounts) == 0 {
+		fmt.Fprintf(out, "  (none yet)\n")
+	}
+	for _, a := range accounts {
+		mark := " "
+		if a == active {
+			mark = "*"
+		}
+		fmt.Fprintf(out, "  %s %s\n", mark, a)
+	}
+	if active == "" {
+		fmt.Fprintf(out, "active: none — each claude uses its own login\n")
+	} else {
+		fmt.Fprintf(out, "active: %s\n", active)
+	}
+	fmt.Fprintf(out, "add one: claude setup-token (as that account), then ##secret set CLAUDE_<NAME>_OAUTH_TOKEN <token>\n")
+}
+
+// claudeAccountProxySource reads the active claude account token per request.
+// An unreadable file (wrong mode, symlink) is treated as no account: the
+// caller's own token passes through, exactly as exec-clean refuses it.
+func claudeAccountProxySource() (string, bool) {
+	t, ok, err := agentenv.ReadClaudeAccountToken(claudeAccountHome())
+	if err != nil {
+		slog.Warn("proxy: active claude account unreadable; passing the caller's token through", "err", err)
+		return "", false
+	}
+	return t, ok
+}
+
 func (w *WorkspaceActor) startProxy() {
 	if w.proxyServer != nil {
 		return
@@ -101,6 +167,7 @@ func (w *WorkspaceActor) startProxy() {
 	// Strict mode (design 022 §8.2): config or policy may switch it on, and
 	// policy can only tighten — a project that omits it cannot turn off an org's.
 	srv.SetStrict(w.proxyStrict())
+	srv.SetBudgetFailClosed(w.cfg.Proxy.BudgetFailClosed)
 	// Model allowlist (design 001 §4.7). Empty ⇒ every model, as before.
 	srv.SetModelRules(w.cfg.Proxy.Models)
 	// Org-wide ceiling (design 023 §4.2). Installed only when governance is
@@ -120,7 +187,10 @@ func (w *WorkspaceActor) startProxy() {
 	if !w.knownSecretsSeeded {
 		srv.HoldUntilSecretsSeeded()
 	}
-	if _, err := srv.Start(proxyListenAddr); err != nil {
+	// Subscription claudes follow the active claude account, so `##claude
+	// account use` / `##proxy switch` needs no claude restart.
+	srv.SetClaudeAccountSource(claudeAccountProxySource)
+	if _, err := srv.Start(w.proxyStartAddr()); err != nil {
 		slog.Error("governance proxy: start failed", "err", err)
 		// Fail-closed where governance is required (policy proxy_required, or
 		// strict): no pane shell starts ungoverned; each says why instead.
@@ -131,6 +201,7 @@ func (w *WorkspaceActor) startProxy() {
 	}
 	proxy.SetRequiredDown("")
 	w.proxyServer = srv
+	w.proxyLastAddr = strings.TrimPrefix(srv.BaseURL(), "http://")
 	// Record the governed endpoint in the session registry (design 001) so
 	// ##session info and registry-inspecting tools see it without attaching.
 	session.UpdateProxyPort(w.cfg, w.currentSessionName(), srv.Port())
@@ -146,7 +217,17 @@ func (w *WorkspaceActor) startLedgerClient() {
 	if w.ledger != nil {
 		return
 	}
-	c := gateway.New(w.cfg.Upstream, w.ledgerDaemonID(), w.pub)
+	if !gateway.New(w.cfg.Upstream, "", nil).Enabled() {
+		slog.Debug("gateway: org-wide governance is off (upstream.governance)")
+		return
+	}
+	// TC: a server-minted id per (workspace, session), kept in the rysh dir;
+	// the session name when the server cannot give one.
+	id := gateway.DaemonIDFor(context.Background(), w.cfg.Upstream, w.cfg.RyshDir, w.currentSessionName(), w.ledgerDaemonID())
+	c := gateway.New(w.cfg.Upstream, id, w.pub)
+	if w.cfg.RyshDir != "" {
+		c.SetSeqFile(filepath.Join(w.cfg.RyshDir, "gateway", "seq-"+gateway.SeqFileName(id)))
+	}
 	if !c.Enabled() {
 		slog.Debug("gateway: org-wide governance is off (upstream.governance)")
 		return
@@ -161,11 +242,42 @@ func (w *WorkspaceActor) startLedgerClient() {
 		}
 		system.Root.Send(self, &centralPolicyMsg{body: body})
 	})
+	// T-1 (design 096): day totals for the usage history upload, built on
+	// the client's goroutine; sent only while the admin's setting is on.
+	days, limits := usageHistoryFeed(w.pub, w.sessionWorkspace())
+	c.SetHistorySource(days)
+	// T3-6: the batch names this machine (two machines of one member add up
+	// on the server) and carries the newest limit readings.
+	c.SetLimitsSource(limits)
+	c.SetMachineKey(usageMachineKey(w.cfg.Upstream.Workspace))
 	c.Start()
 	w.ledger = c
+	// GW-FWD: batches go to the server over the upstream connection (the
+	// server reads ws.<workspace-uuid>.gateway.usage there, never this
+	// daemon's own bus). Dialled off the mailbox; until it is up, batches
+	// stay pending.
+	up, name := w.cfg.Upstream, "rysh-gateway-"+w.currentSessionName()
+	go func() {
+		for {
+			nc, err := dialUpstream(up, name)
+			if err == nil {
+				c.SetUpstream(nc)
+				return
+			}
+			slog.Info("gateway: no upstream connection yet; usage batches stay pending", "err", err)
+			select {
+			case <-c.Stopped():
+				return
+			case <-time.After(gatewayDialRetry):
+			}
+		}
+	}()
 	slog.Info("gateway: org-wide governance enabled",
 		"workspace", w.cfg.Upstream.Workspace, "on_partition", w.cfg.Upstream.GovernanceOnPartition)
 }
+
+// gatewayDialRetry is how long a failed upstream dial waits before the next.
+const gatewayDialRetry = 30 * time.Second
 
 // centralPolicyMsg carries a pulled central policy document into the workspace
 // mailbox. In-process only, like cronTickMsg — never published to NATS.
@@ -225,6 +337,7 @@ func (w *WorkspaceActor) stopProxy() {
 //
 //	##proxy [status]   show state, endpoint, redaction
 //	##proxy on|off     start/stop the loopback proxy (effective on next shell)
+//	##proxy switch <a> make <a> the active claude account (no claude restart)
 //	##proxy audit      tail recent per-request audit lines
 func (w *WorkspaceActor) handleProxyCommand(out *strings.Builder, paneID string, args []string) {
 	sub := ""
@@ -257,6 +370,22 @@ func (w *WorkspaceActor) handleProxyCommand(out *strings.Builder, paneID string,
 		}
 		w.stopProxy()
 		fmt.Fprintf(out, "proxy stopped (existing pane processes keep their injected env until restart)\n")
+	case "switch":
+		// ##proxy switch <name> == ##claude account use <name>: the proxy
+		// re-signs every routed claude with it from the next request on.
+		// Bare ##proxy switch lists the names it takes.
+		if len(args) == 1 {
+			w.renderProxySwitchAccounts(out)
+			return
+		}
+		if len(args) != 2 {
+			fmt.Fprintf(out, "usage: ##proxy switch <account>   (bare ##proxy switch lists them)\n")
+			w.failRyshUsage("##proxy switch: name one account")
+			return
+		}
+		if err := w.handleClaudeAccount(out, paneID, []string{"use", args[1]}); err != nil {
+			w.failRysh("%s", err.Error())
+		}
 	case "audit":
 		w.renderProxyAudit(out)
 	case "check":
@@ -264,7 +393,7 @@ func (w *WorkspaceActor) handleProxyCommand(out *strings.Builder, paneID string,
 	case "", "status":
 		w.renderProxyStatus(out)
 	default:
-		fmt.Fprintf(out, "usage: ##proxy [status] | ##proxy on|off | ##proxy audit | ##proxy check <cli>\n")
+		fmt.Fprintf(out, "usage: ##proxy [status] | ##proxy on|off | ##proxy switch <account> | ##proxy audit | ##proxy check <cli>\n")
 		w.failRyshUsage("unknown ##proxy subcommand: %q", sub)
 	}
 }
@@ -342,6 +471,13 @@ func (w *WorkspaceActor) renderProxyStatus(out *strings.Builder) {
 	fmt.Fprintf(out, "  endpoint    %s\n", w.proxyServer.BaseURL())
 	fmt.Fprintf(out, "  redaction   %s\n", redaction)
 	fmt.Fprintf(out, "  upstream key %s\n", key)
+	if w.proxyServer.FollowsClaudeAccount() {
+		if _, ok := claudeAccountProxySource(); ok {
+			fmt.Fprintf(out, "  claude acct %s — subscription claudes follow it per request (##proxy switch <account>)\n", claudeAccountActive())
+		} else {
+			fmt.Fprintf(out, "  claude acct none active — each claude's own login passes through (##proxy switch <account>)\n")
+		}
+	}
 	if proxy.HasTenantKeys(w.cfg.Proxy.Tenants) {
 		// A credential boundary the operator cannot see is one they cannot
 		// trust, so say when tenants select their own key (design 022 §8.3).

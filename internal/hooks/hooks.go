@@ -36,10 +36,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/approvals"
 )
 
 // FileName is the configuration file inside the workspace's .rysh directory.
@@ -105,6 +108,9 @@ type file struct {
 type Config struct {
 	// Loaded: a file was found and parsed.
 	Loaded bool
+	// Unapproved: the file has run: lines the user has not approved on this
+	// machine as they are now (WT-2). Err says so; nothing runs.
+	Unapproved bool
 	// Err: a file was found but cannot be used. Pre-tool then blocks.
 	Err  error
 	Path string
@@ -134,9 +140,33 @@ func Load(ryshDir string) *Config {
 	if perr != nil {
 		c = Empty()
 		c.Err = fmt.Errorf("%s: %w", path, perr)
+	} else if c.hasHooks() {
+		// WT-2: a repository can ship this file. Its run: lines run only
+		// when the user approved exactly these bytes on this machine.
+		if ok, why := approvals.Check(approvalKind, path, FileName, hooksHash(data), "##hooks approve"); !ok {
+			c = Empty()
+			c.Unapproved = true
+			c.Err = fmt.Errorf("%s: %w: %s", path, ErrNotApproved, why)
+		}
 	}
 	c.Path = path
 	return c
+}
+
+// ErrNotApproved marks a hooks.yaml whose run: lines are not approved (WT-2).
+var ErrNotApproved = errors.New("run lines not approved")
+
+const approvalKind = "hooks"
+
+func hooksHash(data []byte) string { return approvals.Hash(nil, data) }
+
+func (c *Config) hasHooks() bool {
+	for _, list := range c.hooks {
+		if len(list) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func parse(data []byte) (*Config, error) {
@@ -225,13 +255,21 @@ var allowedEnv = map[string]bool{
 	"LANG": true, "TMPDIR": true, "TZ": true, "TERM": true,
 }
 
+// envNamesFoldCase: Windows environment names are case-insensitive ("Path"),
+// so there the allow-list matches them in upper case and hands them on under
+// that name. A var for the tests.
+var envNamesFoldCase = runtime.GOOS == "windows"
+
 // hookEnviron is the allow-listed part of environ.
 func hookEnviron(environ []string) []string {
 	var out []string
 	for _, kv := range environ {
-		name, _, ok := strings.Cut(kv, "=")
+		name, value, ok := strings.Cut(kv, "=")
+		if envNamesFoldCase {
+			name = strings.ToUpper(name)
+		}
 		if ok && (allowedEnv[name] || strings.HasPrefix(name, "LC_")) {
-			out = append(out, kv)
+			out = append(out, name+"="+value)
 		}
 	}
 	return out
@@ -273,6 +311,9 @@ func (c *Config) Gate(ctx context.Context, ev Event, p Payload, env Env) (bool, 
 		return false, ""
 	}
 	if c != nil && c.Err != nil {
+		if errors.Is(c.Err, ErrNotApproved) {
+			return true, fmt.Sprintf("hooks: %v — every %s call is blocked until then", c.Err, ev)
+		}
 		return true, fmt.Sprintf("hooks: %v — every %s call is blocked until it is fixed (##hooks reload)", c.Err, ev)
 	}
 	for _, r := range c.Run(ctx, ev, p, env) {
@@ -351,4 +392,38 @@ func (c *capped) String() string {
 		return c.b.String() + "\n[output truncated]"
 	}
 	return c.b.String()
+}
+
+// Pending parses <ryshDir>/hooks.yaml without the approval check, for the
+// user to review before ##hooks approve: every run: line, and the exact bytes
+// an approval would cover.
+func Pending(ryshDir string) (*Config, []byte, error) {
+	data, err := os.ReadFile(filepath.Join(ryshDir, FileName))
+	if err != nil {
+		return nil, nil, err
+	}
+	c, err := parse(data)
+	if err != nil {
+		return nil, data, err
+	}
+	c.Path = filepath.Join(ryshDir, FileName)
+	return c, data, nil
+}
+
+// Approve records the user's approval of hooks.yaml as the bytes they were
+// shown (Pending). If the file no longer holds exactly those bytes, nothing is
+// approved: they must review it again.
+func Approve(ryshDir string, shown []byte) error {
+	path := filepath.Join(ryshDir, FileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(data, shown) {
+		return fmt.Errorf("%s changed since it was shown; review it again (##hooks approve)", path)
+	}
+	if _, err := parse(data); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return approvals.Record(approvalKind, path, FileName, hooksHash(data))
 }

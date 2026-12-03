@@ -21,6 +21,7 @@ func TestDefaultUpstreams_MatchRegisteredDialects(t *testing.T) {
 		"anthropic": "https://api.anthropic.com",
 		"openai":    "https://api.openai.com",
 		"gemini":    "https://generativelanguage.googleapis.com",
+		"xai":       "https://api.x.ai", // T3-1 (a): grok's API-key endpoint
 	}
 	got := DefaultUpstreams()
 	if len(got) != len(want) {

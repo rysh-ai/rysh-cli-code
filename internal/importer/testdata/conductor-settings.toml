@@ -1,0 +1,24 @@
+"$schema" = "https://conductor.build/schemas/settings.repo.schema.json"
+
+[scripts]
+setup = "pnpm install"
+archive = "./script/workspace-archive.sh"
+run_mode = "concurrent"
+
+[scripts.run.storybook]
+command = "pnpm storybook"
+args = ["--no-open", "--ci"]
+options = { cwd = "packages/ui" }
+
+[scripts.run.dev]
+command = "pnpm dev --port $CONDUCTOR_PORT"
+default = true
+icon = "play"
+
+[scripts.run.deploy]
+command = "pnpm deploy"
+hide = true
+
+[scripts.run.cloudonly]
+command = "make cloud"
+available_in = "cloud"

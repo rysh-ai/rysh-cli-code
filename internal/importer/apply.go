@@ -29,6 +29,7 @@ const (
 type Change struct {
 	Path string
 	Data []byte
+	Mode fs.FileMode // a new file's mode; 0 = 0644. A file that exists keeps its own.
 }
 
 // ManifestFile records one written file: whether it existed before (its old
@@ -124,6 +125,9 @@ func Apply(root, source string, changes []Change, now time.Time) (*Manifest, err
 	}
 	for i, c := range changes {
 		mode := fs.FileMode(0o644)
+		if c.Mode != 0 {
+			mode = c.Mode
+		}
 		if m.Files[i].Existed {
 			mode = m.Files[i].Mode
 		}

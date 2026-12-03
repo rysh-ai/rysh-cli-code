@@ -22,6 +22,9 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/rysh-ai/rysh-cli-code/internal/limits"
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 type Connection struct {
@@ -124,25 +127,10 @@ func Save(root, session string, c Connection) error {
 // writePrivate writes data to path atomically (temp file, fsync, rename);
 // the temp file is created 0600, so the result is private to the user.
 func writePrivate(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := privfile.MkdirAllOwnerOnly(filepath.Dir(path)); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".peer-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return privfile.WriteFile(path, data)
 }
 
 type Client struct {
@@ -152,6 +140,9 @@ type Client struct {
 
 // Never follow redirects with workspace credentials, including same-host ones.
 func (c Client) request(ctx context.Context, method, path string, body, result any) error {
+	if err := localonly.Check("peer"); err != nil {
+		return err
+	}
 	if err := ValidateURL(c.Connection.URL); err != nil {
 		return err
 	}
@@ -180,6 +171,13 @@ func (c Client) request(ctx context.Context, method, path string, body, result a
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Do not reflect arbitrary server bodies (or credentials) into a pane.
+		// A plan refusal's line is built from its fields, not its text.
+		if resp.StatusCode == http.StatusPaymentRequired {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+			if err := limits.RefusalError(c.Connection.URL, raw); err != nil {
+				return err
+			}
+		}
 		return fmt.Errorf("peer server returned HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(result); err != nil {

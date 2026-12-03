@@ -170,6 +170,12 @@ type sanitizedProvider struct {
 
 func (s *sanitizedProvider) Name() string { return s.inner.Name() }
 
+// CompleteUsage sanitizes like Complete and passes the inner provider's token
+// counts through (G14 seat usage).
+func (s *sanitizedProvider) CompleteUsage(ctx context.Context, prompt string) (string, UsageReport, error) {
+	return completeUsage(ctx, s.inner, s.sanitize(prompt))
+}
+
 func (s *sanitizedProvider) Complete(ctx context.Context, prompt string) (string, error) {
 	return s.inner.Complete(ctx, s.sanitize(prompt))
 }

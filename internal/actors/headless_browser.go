@@ -12,6 +12,8 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
+	"github.com/rysh-ai/rysh-cli-code/internal/browserinstance"
+	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
 	"github.com/rysh-ai/rysh-cli-code/internal/cdp"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
@@ -37,13 +39,24 @@ type HeadlessBrowserActor struct {
 	nc         *nats.Conn
 
 	br      *bridge.NATSBridge
-	browser *cdp.Browser
+	browser browserpane.Browser
 
 	// binPath and launchWaits override the Chromium binary and the DevTools
 	// wait of each launch attempt; tests only ("" / nil → cdp.FindChromium /
 	// headlessLaunchWaits).
 	binPath     string
 	launchWaits []time.Duration
+	// onLaunch is passed to cdp.LaunchOptions.OnStart; tests only.
+	onLaunch func(pid int)
+	// onLaunchTimeout is passed to cdp.LaunchOptions.OnTimeout; tests only (LT-TO5).
+	onLaunchTimeout func(pid int)
+
+	// registry shares the pane's one browser with the web pane (design 120
+	// S1); nil → browserpane.Default. lease is this actor's share of it.
+	registry *browserpane.Registry
+	lease    *browserpane.Lease
+	// unclaim releases this actor's claim to answer the pane's requests.
+	unclaim func()
 }
 
 // A cold Chromium start is usually under a second, but on a loaded machine
@@ -70,7 +83,19 @@ func NewHeadlessBrowserActor(paneID, profile, url, profileDir string, pub *msg.N
 func (h *HeadlessBrowserActor) Receive(ctx actor.Context) {
 	switch m := ctx.Message().(type) {
 	case *actor.Started:
-		b, err := h.launch()
+		// One browser per pane (design 120 S1): attach to the pane's browser
+		// when the web pane already opened it, otherwise launch it so a web
+		// pane opened later attaches to this one.
+		lease, err := h.reg().Acquire(h.paneID, browserinstance.SanitizeProfile(h.profile), func() (browserpane.Browser, error) {
+			// Behind the pane's egress proxy, or not at all (design 120 S3b).
+			return browserpane.LaunchPaneBrowser(h.paneID, func(proxyPort int, onDevToolsPort func(int)) (browserpane.Browser, error) {
+				b, err := h.launch(proxyPort, onDevToolsPort)
+				if err != nil {
+					return nil, err
+				}
+				return b, nil
+			})
+		})
 		if err != nil {
 			slog.Error("headless: launch failed", "pane", h.paneID, "profile", h.profile, "err", err)
 			_ = h.pub.SendPaneRyshOutput(h.paneID,
@@ -78,7 +103,9 @@ func (h *HeadlessBrowserActor) Receive(ctx actor.Context) {
 			ctx.Stop(ctx.Self())
 			return
 		}
-		h.browser = b
+		h.lease = lease
+		h.browser = lease.Browser()
+		h.unclaim = h.reg().ClaimAgentExecutor(h.paneID)
 
 		h.br = bridge.New(h.nc, ctx.Self(), ctx.ActorSystem(), h.pub.Codecs())
 		if err := h.br.AddSubject(msg.T("pane", h.paneID, "browser", "request")); err != nil {
@@ -93,15 +120,25 @@ func (h *HeadlessBrowserActor) Receive(ctx actor.Context) {
 			h.br.Stop()
 			h.br = nil
 		}
-		if h.browser != nil {
-			h.browser.Close()
-			h.browser = nil
+		if h.unclaim != nil {
+			h.unclaim()
+			h.unclaim = nil
 		}
+		if h.lease != nil {
+			h.lease.Release() // closes the browser only if no web pane holds it
+			h.lease = nil
+		}
+		h.browser = nil
 		slog.Info("headless: stopped", "pane", h.paneID)
 
 	case *msg.MsgBrowserActionRequest:
 		if h.browser == nil {
 			h.reply(m.RequestID, nil, "", fmt.Errorf("headless browser not running"))
+			return
+		}
+		// A viewer holding the pane's control lock refuses the agent, visibly.
+		if err := h.reg().AgentMayAct(h.paneID); err != nil {
+			h.reply(m.RequestID, nil, "", err)
 			return
 		}
 		// Execute off the mailbox: actions can take seconds (navigation,
@@ -114,9 +151,16 @@ func (h *HeadlessBrowserActor) Receive(ctx actor.Context) {
 	}
 }
 
+func (h *HeadlessBrowserActor) reg() *browserpane.Registry {
+	if h.registry != nil {
+		return h.registry
+	}
+	return browserpane.Default
+}
+
 // launch starts the headless Chromium, relaunching once if the first attempt
 // does not come up.
-func (h *HeadlessBrowserActor) launch() (*cdp.Browser, error) {
+func (h *HeadlessBrowserActor) launch(proxyPort int, onDevToolsPort func(int)) (*cdp.Browser, error) {
 	waits := h.launchWaits
 	if len(waits) == 0 {
 		waits = headlessLaunchWaits
@@ -130,6 +174,11 @@ func (h *HeadlessBrowserActor) launch() (*cdp.Browser, error) {
 			Headless:    true,
 			URL:         h.url,
 			WaitTimeout: wait,
+			OnStart:     h.onLaunch,
+			OnTimeout:   h.onLaunchTimeout,
+			ProxyPort:   proxyPort,
+
+			OnDevToolsPort: onDevToolsPort,
 		})
 		if err == nil {
 			return b, nil

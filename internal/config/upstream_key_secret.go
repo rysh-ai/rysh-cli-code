@@ -6,7 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // The company connect key (design 037) is a credential, so it lives in the
@@ -79,6 +82,16 @@ func WriteCompanyBinding(cfgPath, ryshDir string, b *CompanyBinding) (string, er
 	// The file names a credential and the company it opens: owner-only.
 	if err := os.Chmod(cfgPath, 0o600); err != nil {
 		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		// No mode bits there: rewrite the file under an owner-only DACL.
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			return "", err
+		}
+		if err := privfile.WriteFile(cfgPath, data); err != nil {
+			return "", err
+		}
 	}
 	return secretsPath, nil
 }

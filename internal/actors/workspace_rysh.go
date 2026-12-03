@@ -316,6 +316,9 @@ func (w *WorkspaceActor) cmdPaneListInTabWithMeta(out *strings.Builder, tab *tab
 		for gi, group := range lane.PaneGroups {
 			fmt.Fprintf(out, "    group-%d\n", gi+1)
 			for pi, ps := range group.Panes {
+				if paneArchived(ps) {
+					continue // ARCH: ##pane archived lists it
+				}
 				marker := "      "
 				if ps.ID == tabSnap.ActivePaneID {
 					marker = "    > "
@@ -554,6 +557,12 @@ func (w *WorkspaceActor) handleCLIRyshCommand(ctx actor.Context, m *msg.MsgCLIRy
 	if cmd == "" {
 		return &msg.MsgCLIResponse{OK: false, Error: "empty rysh command"}
 	}
+	// The caller's pane, for agent lineage (SC-E3): only a pane that exists.
+	w.cliFrom = ""
+	if from := strings.TrimSpace(m.From); from != "" {
+		w.cliFrom = w.resolvePaneID(from)
+	}
+	defer func() { w.cliFrom = "" }()
 
 	var paneID string
 	switch {

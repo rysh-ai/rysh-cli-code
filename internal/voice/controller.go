@@ -5,7 +5,6 @@ package voice
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 )
 
@@ -110,9 +109,7 @@ func (c *Controller) Stop() (string, error) {
 // controller is reset to idle on completion regardless of outcome.
 func (c *Controller) Transcribe(ctx context.Context, audioPath string) (string, error) {
 	defer func() {
-		if audioPath != "" {
-			os.Remove(audioPath)
-		}
+		removeRecording(audioPath) // the file and its private directory (VO-2)
 		c.mu.Lock()
 		c.state = StateIdle
 		c.mu.Unlock()
@@ -120,7 +117,8 @@ func (c *Controller) Transcribe(ctx context.Context, audioPath string) (string, 
 	if c.tr == nil {
 		return "", errors.New("voice: no transcriber configured")
 	}
-	return c.tr.Transcribe(ctx, audioPath)
+	text, err := c.tr.Transcribe(ctx, audioPath)
+	return CleanTranscript(text), err // VO-4: whatever the provider returned
 }
 
 // Cancel aborts an in-progress recording and resets to idle. It is safe to call

@@ -24,6 +24,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // newParityTestServer builds a Server plus a gin router with only the parity
@@ -154,63 +155,72 @@ func TestVoiceConfigEndpoint(t *testing.T) {
 }
 
 // TestVoiceTranscribeEndpoint covers the transcription plumbing with an
-// injected provider: body → temp file (extension from Content-Type) →
-// transcript JSON; and the no-key error path (W10).
+// injected provider (W10) and the VO rules (ledger 443): only through the
+// owner's private door (VO-3), voice off is a visible error, the transcript is
+// cleaned of control characters (VO-4), the staged upload is removed.
 func TestVoiceTranscribeEndpoint(t *testing.T) {
 	s, r := newParityTestServer(t)
-
-	// No API key configured ⇒ visible error, not a silent no-op.
-	req := httptest.NewRequest(http.MethodPost, "/api/voice/transcribe", strings.NewReader("audio-bytes"))
-	req.Header.Set("Content-Type", "audio/webm")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	var out map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if e, _ := out["error"].(string); !strings.Contains(e, "no API key") {
-		t.Fatalf("expected no-API-key error, got %v", out)
+	post := func(body, mime string) (int, map[string]any) {
+		req := httptest.NewRequest(http.MethodPost, "/api/voice/transcribe", strings.NewReader(body))
+		req.Header.Set("Content-Type", mime)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		out := map[string]any{}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
 	}
 
-	// With a key + injected provider: audio bytes reach the provider via a
-	// temp file whose extension reflects the uploaded MIME type.
-	s.SetVoice(VoiceSettings{APIKey: "k", Provider: "deepgram"})
+	// VO-3: not the owner's private door -> 403, nothing transcribed.
+	s.SetVoice(VoiceSettings{Enabled: true})
+	called := false
+	s.transcribeFn = func(context.Context, VoiceSettings, string) (string, error) { called = true; return "x", nil }
+	if code, out := post("audio-bytes", "audio/webm"); code != http.StatusForbidden || called {
+		t.Fatalf("shared door: %d %v (called %v)", code, out, called)
+	}
+
+	s.voiceDoor = func(*http.Request) bool { return true }
+	s.SetVoice(VoiceSettings{})
+	if _, out := post("audio-bytes", "audio/webm"); !strings.Contains(fmt.Sprint(out["error"]), "voice is off") {
+		t.Fatalf("voice off: %v", out)
+	}
+
+	s.SetVoice(VoiceSettings{Enabled: true, Provider: "local"})
 	var gotPath string
 	var gotBytes []byte
 	s.transcribeFn = func(_ context.Context, v VoiceSettings, audioPath string) (string, error) {
 		gotPath = audioPath
 		gotBytes, _ = os.ReadFile(audioPath)
-		if v.APIKey != "k" {
-			t.Errorf("transcribeFn got APIKey %q", v.APIKey)
+		if runtime.GOOS == "windows" {
+			if err := privfile.Check(audioPath); err != nil {
+				t.Errorf("staged upload not owner-only: %v", err)
+			}
+		} else {
+			if fi, err := os.Stat(audioPath); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("staged upload perm: %v %v", fi, err)
+			}
 		}
-		return "hello world", nil
+		return "hello\x1b[2J\r\n world\x07", nil
 	}
-	req = httptest.NewRequest(http.MethodPost, "/api/voice/transcribe", strings.NewReader("OPUSDATA"))
-	req.Header.Set("Content-Type", "audio/webm;codecs=opus")
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	out = map[string]any{}
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if out["transcript"] != "hello world" {
-		t.Fatalf("transcript = %v (body %s)", out["transcript"], w.Body.String())
+	_, out := post("OPUSDATA", "audio/webm;codecs=opus")
+	if out["transcript"] != "hello[2J world" {
+		t.Fatalf("transcript = %q (control characters must be stripped)", out["transcript"])
 	}
-	if !strings.HasSuffix(gotPath, ".webm") {
-		t.Errorf("temp audio path = %q, want .webm suffix", gotPath)
+	if !strings.HasSuffix(gotPath, ".webm") || string(gotBytes) != "OPUSDATA" {
+		t.Errorf("staged %q = %q", gotPath, gotBytes)
 	}
-	if string(gotBytes) != "OPUSDATA" {
-		t.Errorf("provider received %q", gotBytes)
+	if _, err := os.Stat(filepath.Dir(gotPath)); !os.IsNotExist(err) {
+		t.Errorf("staged upload dir %s not removed", filepath.Dir(gotPath))
 	}
-	if _, err := os.Stat(gotPath); !os.IsNotExist(err) {
-		t.Errorf("temp audio file %s not cleaned up", gotPath)
-	}
-
-	// Empty body ⇒ visible error.
-	req = httptest.NewRequest(http.MethodPost, "/api/voice/transcribe", strings.NewReader(""))
-	req.Header.Set("Content-Type", "audio/webm")
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	out = map[string]any{}
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if e, _ := out["error"].(string); !strings.Contains(e, "empty") {
+	if _, out := post("", "audio/webm"); !strings.Contains(fmt.Sprint(out["error"]), "empty") {
 		t.Errorf("expected empty-body error, got %v", out)
+	}
+}
+
+// The real path refuses cloud audio without the owner's opt-in (VO).
+func TestRealTranscribeNeedsCloudOptIn(t *testing.T) {
+	_, err := realTranscribe(context.Background(), VoiceSettings{Enabled: true, Provider: "deepgram", APIKey: "k"}, "/nonexistent.wav")
+	if err == nil || !strings.Contains(err.Error(), "cloud_audio") {
+		t.Fatalf("cloud without opt-in: %v", err)
 	}
 }
 
@@ -241,11 +251,11 @@ func TestParityAPILoginGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
-	token, err := signJWT(creds.SigningKey(), creds.Username, time.Now(), AccessTokenTTL)
+	s := NewServer(port, "gate-session", pub, nc, pub.Codecs())
+	token, err := deviceJWT(s, creds, time.Now(), AccessTokenTTL)
 	if err != nil {
 		t.Fatalf("signJWT: %v", err)
 	}
-	s := NewServer(port, "gate-session", pub, nc, pub.Codecs())
 	s.SetHost("127.0.0.1")
 	s.SetCredentials(creds)
 	if err := s.Start(); err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/eval"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // TestPackageEvalFixturesLoad is the packages/ variant of
@@ -17,6 +18,7 @@ import (
 // convention that keeps the suites honest: a fixture a do-nothing agent passes
 // grades nothing.
 func TestPackageEvalFixturesLoad(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	pkgRoot := "../../packages"
 	entries, err := os.ReadDir(pkgRoot)
 	if err != nil {

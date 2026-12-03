@@ -39,6 +39,11 @@ type mirrorTab struct {
 	// Control-mode input is sent to this pane. Defaults to the source's active
 	// pane; the subscriber can change it (Tab / click) within the mirror tab.
 	focusedPaneID string
+	// following: this viewer moves its view with the sharer's focus (SC-C4
+	// part C, ##upstream follow on|off). presence is the share's last presence.
+	following bool
+	presence  []byte
+	meUserID  string
 	// paneNames holds the subscriber's local rename overrides for mirror panes,
 	// keyed by source pane ID. Like localName for the tab, an override is always
 	// visible to this subscriber and survives layout updates (it lives here, not
@@ -498,6 +503,17 @@ type mirrorLayoutDoc struct {
 
 // MsgMirrorTabUpdate carries a freshly received remote layout to the
 // WorkspaceActor so it can refresh the corresponding mirror tab.
+// MsgMirrorFollowFocus is the sharer's focus, for a viewer that follows
+// (SC-C4 part C).
+type MsgMirrorFollowFocus struct{ ShareID, PaneID string }
+
+// MsgMirrorPresence is a share's presence document as the server sent it.
+type MsgMirrorPresence struct {
+	ShareID  string
+	Data     []byte
+	MeUserID string // this daemon's own user id on the server ("" until known)
+}
+
 type MsgMirrorTabUpdate struct {
 	ShareID          string
 	Alias            string
@@ -625,7 +641,7 @@ func layoutDocAlias(entityType, entityAlias, tabTitle string) string {
 // (rather than streamed into a single pane).
 func isMirrorEntityType(entityType string) bool {
 	switch entityType {
-	case "tab", "lane", "pane_group":
+	case "tab", "lane", "pane_group", selfShareEntityType:
 		return true
 	default:
 		return false
@@ -799,6 +815,23 @@ func mirrorPlaceholderTab(shareID, alias string) domain.TabSnapshot {
 // contains only the matching lane/group, so it can be mirrored uniformly.
 func findMirrorEntityTab(snap domain.WorkspaceSnapshot, entityType, entityID string) *domain.TabSnapshot {
 	switch entityType {
+	case selfShareEntityType:
+		// The session's active tab; never a mirror of another share, so with
+		// one active the first real tab is relayed instead.
+		var first *domain.TabSnapshot
+		for i := range snap.Tabs {
+			if isMirrorTabID(snap.Tabs[i].ID) {
+				continue
+			}
+			t := snap.Tabs[i]
+			if t.ID == snap.ActiveTabID {
+				return &t
+			}
+			if first == nil {
+				first = &t
+			}
+		}
+		return first
 	case "tab":
 		for i := range snap.Tabs {
 			if snap.Tabs[i].ID == entityID {

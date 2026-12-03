@@ -31,12 +31,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 // DefaultIndexURL is where the first-party index lives. Overridable via
@@ -115,6 +119,9 @@ func FetchIndex(indexURL string, timeout time.Duration) (*Index, error) {
 		}
 		data = b
 	} else {
+		if err := registryNetCheck(indexURL); err != nil {
+			return nil, err
+		}
 		client := &http.Client{Timeout: timeout}
 		resp, err := client.Get(indexURL)
 		if err != nil {
@@ -277,6 +284,9 @@ func AbsoluteURL(indexURL, artifactURL string) string {
 // unverifiable artifact from a name-based install is exactly the case where a
 // warning would be clicked through.
 func InstallFromIndex(artifactURL, expectedChecksum, ryshDir string, opts Options) (*Manifest, []string, error) {
+	if err := registryNetCheck(artifactURL); err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(expectedChecksum) == "" {
 		return nil, nil, fmt.Errorf("index entry for %s has no checksum — refusing to install unverifiable bytes", artifactURL)
 	}
@@ -330,4 +340,18 @@ func InstallFromIndex(artifactURL, expectedChecksum, ryshDir string, opts Option
 		return nil, nil, err
 	}
 	return InstallFromDir(root, ryshDir, opts)
+}
+
+// registryNetCheck lets a loopback registry through in local-only mode (SC-E9):
+// the mode blocks rysh's servers (packages.rysh.ai), not a local index.
+func registryNetCheck(raw string) error {
+	if u, err := url.Parse(raw); err == nil {
+		switch h := u.Hostname(); {
+		case h == "localhost":
+			return nil
+		case net.ParseIP(h) != nil && net.ParseIP(h).IsLoopback():
+			return nil
+		}
+	}
+	return localonly.Check("registry")
 }

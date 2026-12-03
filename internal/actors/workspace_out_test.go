@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // ---------------------------------------------------------------------------
@@ -143,6 +145,7 @@ func TestRyshOut_UsageBlankForm(t *testing.T) {
 // actorSourceFiles returns the package's non-test .go files with their content.
 func actorSourceFiles(t *testing.T) map[string]string {
 	t.Helper()
+	wintest.NeedSourceTree(t) // reads this package's source
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("read package dir: %v", err)

@@ -32,6 +32,7 @@ const (
 	TagWebPromptDispatched = "MsgWebPromptDispatched"
 	TagWebActivate         = "MsgWebActivate"
 	TagWebDeactivate       = "MsgWebDeactivate"
+	TagArtifactOpen        = "MsgArtifactOpen"
 	TagRenamePane          = "MsgRenamePane"
 	TagRenameTab           = "MsgRenameTab"
 	TagRenameLane          = "MsgRenameLane"
@@ -116,6 +117,7 @@ const (
 	// direct), and the foreground-program announcement (Pane → anyone).
 	TagPaneSetMeta        = "MsgPaneSetMeta"
 	TagLaunchClaudeInPane = "MsgLaunchClaudeInPane"
+	TagTaskSetupInPane    = "MsgTaskSetupInPane"
 	TagPaneProcess        = "MsgPaneProcess"
 
 	// `##board attach` (design 030 W5): Workspace → Pane request + reply, and
@@ -239,6 +241,7 @@ const (
 	TagCLIRyshCommand               = "MsgCLIRyshCommand"
 	TagCLICronApply                 = "MsgCLICronApply"
 	TagCLIMCPGate                   = "MsgCLIMCPGate"
+	TagCLIMCPRedact                 = "MsgCLIMCPRedact"
 	TagHumanoidMCPSend              = "MsgHumanoidMCPSend"
 	TagHumanoidMCPSendReply         = "MsgHumanoidMCPSendReply"
 	TagHumanoidNotifyOwner          = "MsgHumanoidNotifyOwner"
@@ -361,6 +364,9 @@ const (
 	TagCompanySnapshot = "MsgCompanySnapshot"
 	TagCompanyQuery    = "MsgCompanyQuery"
 	TagCompanyRefresh  = "MsgCompanyRefresh"
+	// CC2-1: one write on the key's existing grants, and its answer.
+	TagCompanyWrite       = "MsgCompanyWrite"
+	TagCompanyWriteResult = "MsgCompanyWriteResult"
 
 	TagHumanoidWhatsAppList      = "MsgHumanoidWhatsAppList"
 	TagHumanoidWhatsAppRead      = "MsgHumanoidWhatsAppRead"
@@ -382,10 +388,11 @@ const (
 	TagChannelPairLink      = "MsgChannelPairLink"
 
 	// Attention mechanism
-	TagAttentionEvent   = "MsgAttentionEvent"
-	TagAttentionAck     = "MsgAttentionAck"
-	TagAttentionEnable  = "MsgAttentionEnable"
-	TagAttentionDisable = "MsgAttentionDisable"
+	TagAttentionEvent       = "MsgAttentionEvent"
+	TagAttentionAck         = "MsgAttentionAck"
+	TagAttentionEnable      = "MsgAttentionEnable"
+	TagAttentionDisable     = "MsgAttentionDisable"
+	TagPaneWithdrawApproval = "MsgPaneWithdrawApproval"
 
 	// Peer feed (design 044 N1/N2)
 	TagPeerFeed = "MsgPeerFeed"
@@ -470,6 +477,7 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagWebPromptDispatched, "*msg.MsgWebPromptDispatched", jsonDecoder[MsgWebPromptDispatched]())
 	r.Register(TagWebActivate, "*msg.MsgWebActivate", jsonDecoder[MsgWebActivate]())
 	r.Register(TagWebDeactivate, "*msg.MsgWebDeactivate", jsonDecoder[MsgWebDeactivate]())
+	r.Register(TagArtifactOpen, "*msg.MsgArtifactOpen", jsonDecoder[MsgArtifactOpen]())
 	r.Register(TagRenamePane, "*msg.MsgRenamePane", jsonDecoder[MsgRenamePane]())
 	r.Register(TagRenameTab, "*msg.MsgRenameTab", jsonDecoder[MsgRenameTab]())
 	r.Register(TagRenameLane, "*msg.MsgRenameLane", jsonDecoder[MsgRenameLane]())
@@ -526,6 +534,9 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagPaneAttachBoardReply, "*msg.MsgPaneAttachBoardReply", jsonDecoder[MsgPaneAttachBoardReply]())
 	r.Register(TagPaneGroupSetPaneType, "*msg.MsgPaneGroupSetPaneType", jsonDecoder[MsgPaneGroupSetPaneType]())
 	r.Register(TagLaunchClaudeInPane, "*msg.MsgLaunchClaudeInPane", jsonDecoder[MsgLaunchClaudeInPane]())
+	r.Register(TagTaskSetupInPane, "*msg.MsgTaskSetupInPane", jsonDecoder[MsgTaskSetupInPane]())
+	r.Register("MsgTaskWorkspaceCommand", "*msg.MsgTaskWorkspaceCommand", jsonDecoder[MsgTaskWorkspaceCommand]())
+	r.Register("MsgTaskWorkspaceReply", "*msg.MsgTaskWorkspaceReply", jsonDecoder[MsgTaskWorkspaceReply]())
 	r.Register(TagDiscoverCodexSession, "*msg.MsgDiscoverCodexSession", jsonDecoder[MsgDiscoverCodexSession]())
 	r.Register(TagResumeNativeAgents, "*msg.MsgResumeNativeAgents", jsonDecoder[MsgResumeNativeAgents]())
 	r.Register(TagPaneProcess, "*msg.MsgPaneProcess", jsonDecoder[MsgPaneProcess]())
@@ -554,6 +565,14 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagBoardPost, "*msg.MsgBoardPost", jsonDecoder[MsgBoardPost]())
 	r.Register(TagBoardRegister, "*msg.MsgBoardRegister", jsonDecoder[MsgBoardRegister]())
 	r.Register("MsgMeetingCommand", "*msg.MsgMeetingCommand", jsonDecoder[MsgMeetingCommand]())
+	r.Register("MsgShareControlRequest", "*msg.MsgShareControlRequest", jsonDecoder[MsgShareControlRequest]())
+	r.Register("MsgShareControlReply", "*msg.MsgShareControlReply", jsonDecoder[MsgShareControlReply]())
+	r.Register("MsgShareFollowRequest", "*msg.MsgShareFollowRequest", jsonDecoder[MsgShareFollowRequest]())
+	r.Register("MsgShareFollowReply", "*msg.MsgShareFollowReply", jsonDecoder[MsgShareFollowReply]())
+	r.Register("MsgArtifactPublishRequest", "*msg.MsgArtifactPublishRequest", jsonDecoder[MsgArtifactPublishRequest]())
+	r.Register("MsgArtifactPublishReply", "*msg.MsgArtifactPublishReply", jsonDecoder[MsgArtifactPublishReply]())
+	r.Register("MsgArtifactCommentsEvent", "*msg.MsgArtifactCommentsEvent", jsonDecoder[MsgArtifactCommentsEvent]())
+	r.Register("MsgSharePresenceEvent", "*msg.MsgSharePresenceEvent", jsonDecoder[MsgSharePresenceEvent]())
 	r.Register("MsgMeetingReply", "*msg.MsgMeetingReply", jsonDecoder[MsgMeetingReply]())
 	r.Register("MsgMeetingToken", "*msg.MsgMeetingToken", jsonDecoder[MsgMeetingToken]())
 	r.Register("MsgMeetingTokenReply", "*msg.MsgMeetingTokenReply", jsonDecoder[MsgMeetingTokenReply]())
@@ -640,6 +659,7 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagCLIRyshCommand, "*msg.MsgCLIRyshCommand", jsonDecoder[MsgCLIRyshCommand]())
 	r.Register(TagCLICronApply, "*msg.MsgCLICronApply", jsonDecoder[MsgCLICronApply]())
 	r.Register(TagCLIMCPGate, "*msg.MsgCLIMCPGate", jsonDecoder[MsgCLIMCPGate]())
+	r.Register(TagCLIMCPRedact, "*msg.MsgCLIMCPRedact", jsonDecoder[MsgCLIMCPRedact]())
 	r.Register(TagHumanoidMCPSend, "*msg.MsgHumanoidMCPSend", jsonDecoder[MsgHumanoidMCPSend]())
 	r.Register(TagHumanoidMCPSendReply, "*msg.MsgHumanoidMCPSendReply", jsonDecoder[MsgHumanoidMCPSendReply]())
 	r.Register(TagHumanoidNotifyOwner, "*msg.MsgHumanoidNotifyOwner", jsonDecoder[MsgHumanoidNotifyOwner]())
@@ -765,6 +785,8 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagCompanySnapshot, "*msg.MsgCompanySnapshot", jsonDecoder[MsgCompanySnapshot]())
 	r.Register(TagCompanyQuery, "*msg.MsgCompanyQuery", jsonDecoder[MsgCompanyQuery]())
 	r.Register(TagCompanyRefresh, "*msg.MsgCompanyRefresh", jsonDecoder[MsgCompanyRefresh]())
+	r.Register(TagCompanyWrite, "*msg.MsgCompanyWrite", jsonDecoder[MsgCompanyWrite]())
+	r.Register(TagCompanyWriteResult, "*msg.MsgCompanyWriteResult", jsonDecoder[MsgCompanyWriteResult]())
 	r.Register(TagHumanoidWhatsAppList, "*msg.MsgHumanoidWhatsAppList", jsonDecoder[MsgHumanoidWhatsAppList]())
 	r.Register(TagHumanoidWhatsAppRead, "*msg.MsgHumanoidWhatsAppRead", jsonDecoder[MsgHumanoidWhatsAppRead]())
 	r.Register(TagHumanoidWhatsAppListReply, "*msg.MsgHumanoidWhatsAppListReply", jsonDecoder[MsgHumanoidWhatsAppListReply]())
@@ -787,9 +809,16 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagAttentionAck, "*msg.MsgAttentionAck", jsonDecoder[MsgAttentionAck]())
 	r.Register(TagAttentionEnable, "*msg.MsgAttentionEnable", jsonDecoder[MsgAttentionEnable]())
 	r.Register(TagAttentionDisable, "*msg.MsgAttentionDisable", jsonDecoder[MsgAttentionDisable]())
+	r.Register(TagPaneWithdrawApproval, "*msg.MsgPaneWithdrawApproval", jsonDecoder[MsgPaneWithdrawApproval]())
 
 	// Peer feed (design 044 N1/N2)
 	r.Register(TagPeerFeed, "*msg.MsgPeerFeed", jsonDecoder[MsgPeerFeed]())
+
+	// Usage history (design 096 H-3)
+	r.Register(TagUsageLedgerDaysRequest, "*msg.MsgUsageLedgerDaysRequest", jsonDecoder[MsgUsageLedgerDaysRequest]())
+	r.Register(TagUsageLedgerDaysReply, "*msg.MsgUsageLedgerDaysReply", jsonDecoder[MsgUsageLedgerDaysReply]())
+	r.Register(TagUsageHistoryRequest, "*msg.MsgUsageHistoryRequest", jsonDecoder[MsgUsageHistoryRequest]())
+	r.Register(TagUsageHistoryReply, "*msg.MsgUsageHistoryReply", jsonDecoder[MsgUsageHistoryReply]())
 
 	return r
 }

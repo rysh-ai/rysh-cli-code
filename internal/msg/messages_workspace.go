@@ -152,6 +152,17 @@ type MsgWebDeactivate struct {
 	PaneID string `json:"pane_id"`
 }
 
+// MsgArtifactOpen tells the desktop app and the web UI to open a pane's HTML
+// artifact (E7-ART) in the panel beside the pane. Published on
+// pane.<id>.artifact.open by `##artifact open <name>` after the daemon has
+// validated the name and read the file once; relayed by the web server to
+// clients as an "artifact_open" message. Name is the file name including
+// ".html" — never a path, never the content.
+type MsgArtifactOpen struct {
+	PaneID string `json:"pane_id"`
+	Name   string `json:"name"`
+}
+
 // MsgPaneActivateMode tells stream clients (the TUI, the desktop app) to switch a
 // pane's VISIBLE input mode now — the deterministic backend→frontend "show this
 // mode" push that the frontend's local mode cycle otherwise never receives. Used
@@ -333,6 +344,10 @@ type MsgCLIRyshCommand struct {
 	// that refresh traffic is what pushed panes past their snapshot deadline.
 	// Older daemons ignore the field and echo as before.
 	Quiet bool `json:"quiet,omitempty"`
+	// From is the pane the command was issued from: the caller's own
+	// $RYSH_PANE, set by `rysh exec`. SELF-ASSERTED (BC-1): it is a label for
+	// agent lineage (SC-E3), never an authorisation.
+	From string `json:"from,omitempty"`
 }
 
 // MsgCLICronApply carries an edited cron job Input back from `rysh cron apply

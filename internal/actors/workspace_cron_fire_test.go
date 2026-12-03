@@ -16,6 +16,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/cron"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 const cronFirePane = "pane-cron-fire"
@@ -198,7 +199,7 @@ func TestCronTickUsesInjectedClock(t *testing.T) {
 func TestCronUserCommandInPromptModeIsNotBlocked(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	cmdDir := filepath.Join(".rysh", userCommandsSubdir)
 	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -222,7 +223,7 @@ func TestCronUserCommandInPromptModeIsNotBlocked(t *testing.T) {
 func TestCronUnresolvedHashWordInPromptModeIsBlocked(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	wintest.SetHome(t, filepath.Join(dir, "home"))
 	w, _ := newCronFireWorkspace(t)
 	w.policy = blockedPolicy()
 	j := dueJob("heading", "prompt", "#nosuchcmd summarise")

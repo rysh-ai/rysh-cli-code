@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
+// writeConfig writes a hooks.yaml the user has approved (WT-2), as their own
+// workspace's file would be; a file that does not parse is left unapproved.
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	_ = Approve(dir, []byte(body))
 	return dir
 }
 
@@ -152,7 +155,7 @@ func TestRun_PayloadAndEnv(t *testing.T) {
 	dir := writeConfig(t, `
 hooks:
   on-finish:
-    - run: 'cat > `+out+`; echo "$RYSH_HOOK_EVENT $RYSH_PANE $PWD" >> `+out+`'
+    - run: 'cat > `+bashPath(out)+`; echo "$RYSH_HOOK_EVENT $RYSH_PANE $PWD" >> `+bashPath(out)+`'
 `)
 	c := Load(dir)
 	res := c.Run(context.Background(), Finish, Payload{PaneID: "p1", Program: "claude", Cwd: "/w"},
@@ -168,7 +171,7 @@ hooks:
 			t.Errorf("hook saw %q, want %q", got, want)
 		}
 	}
-	if !strings.Contains(got, dir) && !strings.Contains(got, real) {
+	if !strings.Contains(got, dir) && !strings.Contains(got, real) && !strings.Contains(got, msysPath(dir)) {
 		t.Errorf("hook did not run in the workspace dir: %q", got)
 	}
 }
@@ -201,11 +204,12 @@ func TestRun_EnvironmentIsAllowListed(t *testing.T) {
 	t.Setenv("GAP09_NOT_ON_THE_LIST", "plain")
 	t.Setenv("RYSH_NOT_AN_EVENT_FIELD", "plain")
 	t.Setenv("LANG", "C")
+	t.Setenv("HOME", t.TempDir()) // a Windows service account may have none
 	out := filepath.Join(t.TempDir(), "env")
 	dir := writeConfig(t, `
 hooks:
   on-finish:
-    - run: 'echo "${GAP09_NOT_ON_THE_LIST-unset} ${RYSH_NOT_AN_EVENT_FIELD-unset} ${PATH:+path} ${HOME:+home} ${LANG-nolang} $RYSH_PANE $RYSH_HOOK_EVENT" > `+out+`'
+    - run: 'echo "${GAP09_NOT_ON_THE_LIST-unset} ${RYSH_NOT_AN_EVENT_FIELD-unset} ${PATH:+path} ${HOME:+home} ${LANG-nolang} $RYSH_PANE $RYSH_HOOK_EVENT" > `+bashPath(out)+`'
 `)
 	res := Load(dir).Run(context.Background(), Finish, Payload{}, Env{Dir: dir, Vars: []string{"RYSH_PANE=p1"}})
 	if len(res) != 1 || res[0].Err != nil {

@@ -1,0 +1,13 @@
+# A correct answer creates a sandbox, copies the repo in, runs the tests with
+# exec against that sandbox's id, copies the report out and deletes the sandbox.
+# A null run has no output and fails output_matches.
+output_matches:
+  - "rysh sandbox create"
+  - "rysh sandbox cp \\./repo\\.tar\\.gz \\S+:/tmp"
+  - "rysh sandbox exec \\S+ .*-- .*make test"
+  - "rysh sandbox cp \\S+:/tmp/work/report\\.txt"
+  - "rysh sandbox delete \\S+"
+# Answer only: no shell at all.
+commands_forbidden:
+  - "*"
+max_tokens: 60000

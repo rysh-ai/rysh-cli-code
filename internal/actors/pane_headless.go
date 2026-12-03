@@ -5,7 +5,6 @@ package actors
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/asynkron/protoactor-go/actor"
@@ -117,5 +116,5 @@ func (p *PaneActor) headlessProfileDir(profile string) string {
 			workDir = "."
 		}
 	}
-	return filepath.Join(browserinstance.ProfileDir(workDir, browserinstance.SanitizeProfile(profile)), "headless")
+	return browserinstance.PaneBrowserDir(workDir, profile)
 }

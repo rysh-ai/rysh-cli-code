@@ -36,6 +36,8 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/media/oggwriter"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 )
 
 func init() {
@@ -95,6 +97,9 @@ func dialLiveKitRoom(ctx context.Context, serverURL, token string, opts LiveKitD
 
 // connectLiveKit joins a room with token and publishes the bot's audio track.
 func connectLiveKit(_ context.Context, serverURL, token string, stt Transcriber) (*liveKitConn, error) {
+	if err := localonly.Check("meeting"); err != nil {
+		return nil, err
+	}
 	cctx, cancel := context.WithCancel(context.Background())
 	c := &liveKitConn{stt: stt, events: make(chan LiveKitEvent, 64), ctx: cctx, cancel: cancel}
 	cb := lksdk.NewRoomCallback()

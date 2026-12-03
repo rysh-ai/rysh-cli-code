@@ -8,12 +8,14 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/board"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // t shows the team view: the fleet status table — who is progressing, idle or
 // blocked — and the dependency tree under it, from the same golden fixture
 // the flow view is tested against.
 func TestBoardTeamViewRenders(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	m := boardFlowModel(t)
 	pressBoardKey(t, &m, 't')
 	if v := m.boardViewFor(boardPaneID).boardView(); v != board.ViewTeam {

@@ -7,6 +7,8 @@ import (
 	"go/parser"
 	"go/token"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Guard for the KV cascade wiring.
@@ -22,6 +24,7 @@ import (
 // (PaneGroupActor.Started dereferences g.pub/g.nc), which is far more machinery
 // than a one-line case arm warrants.
 func TestKVCascadeArmsAreWired(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	cases := []struct {
 		file    string
 		reqType string
@@ -68,6 +71,7 @@ func TestKVCascadeArmsAreWired(t *testing.T) {
 // The workspace entry point must serialise tabs through tabKVFor (which runs
 // the cascade), not by calling ToKV() on the tab actor directly.
 func TestPersistUsesCascadeEntryPoint(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "workspace_snapshot.go", nil, 0)
 	if err != nil {

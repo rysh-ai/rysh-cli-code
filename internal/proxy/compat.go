@@ -3,7 +3,9 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,6 +62,11 @@ type CLIProfile struct {
 	// adaptEnv returns the extra environment that forces this CLI through
 	// baseURL. dir is a rysh-owned directory the adapter may populate.
 	adaptEnv func(baseURL, dir string) ([]string, error)
+	// probeEnv returns extra environment for the one-shot probe only, never
+	// for a pane. scratch is the probe's own temp dir.
+	probeEnv func(scratch string) ([]string, error)
+	// loginFile is where the CLI keeps a sign-in inside its adapter home.
+	loginFile string
 }
 
 // profiles is the known-CLI table, keyed by binary name.
@@ -126,7 +133,8 @@ var profiles = map[string]CLIProfile{
 				"-c", "model=gpt-4o",
 				prompt}
 		},
-		adaptEnv: codexAdaptEnv,
+		adaptEnv:  codexAdaptEnv,
+		loginFile: "auth.json",
 	},
 	"aider": {
 		Binary: "aider", Dialect: "openai",
@@ -174,6 +182,69 @@ var profiles = map[string]CLIProfile{
 			return []string{bin, "--print", prompt}
 		},
 	},
+	// SC-E1. OpenCode reads its endpoint from opencode.json
+	// (providers.<id>.settings.baseURL, opencode.ai/docs/providers), and a
+	// project's config overrides a global one, so the base-URL env alone is
+	// not known to govern it: the detector (and strict mode) watch it.
+	"opencode": {
+		Binary: "opencode", Dialect: "anthropic",
+		BaseURLEnv: "ANTHROPIC_BASE_URL", KeyEnv: "ANTHROPIC_API_KEY",
+		EnvIsEnough: false,
+		Note: "opencode takes its endpoint from opencode.json " +
+			"(providers.<id>.settings.baseURL), and a project's opencode.json can override it; " +
+			"ANTHROPIC_BASE_URL alone may not govern it",
+		Install: InstallLocations{
+			// npm opencode-ai: `"bin": {"opencode": "./bin/opencode.exe"}`, a native
+			// binary. Source: https://unpkg.com/opencode-ai/package.json.
+			Executables: npmGlobal("opencode-ai/bin/opencode.exe"),
+		},
+		probeArgs: func(bin, _, prompt, _ string) []string {
+			return []string{bin, "run", prompt}
+		},
+	},
+	// SC-E1. Cursor's agent sends its model calls to Cursor; no base URL or
+	// proxy setting is documented (cursor.com/docs/cli). There is no dialect:
+	// rysh's proxy cannot govern it, and says so (Governable is false).
+	"cursor-agent": {
+		Binary: "cursor-agent",
+		Note:   "Cursor's agent sends its model calls to Cursor, not to a provider API, so the rysh proxy cannot govern it",
+		Install: InstallLocations{
+			// cursor.com/install: ~/.local/bin/agent and ~/.local/bin/cursor-agent
+			// both link to ~/.local/share/cursor-agent/versions/<v>/cursor-agent.
+			// The generic name "agent" is never a profile key: only this
+			// location identifies the process as Cursor's.
+			Executables: []string{"~/.local/share/cursor-agent/versions/*/cursor-agent"},
+		},
+	},
+	// T3-1 (a). docs.x.ai/build/settings/reference: GROK_HOME (default ~/.grok)
+	// is the "home for config, auth, sessions"; XAI_API_KEY is the key "when not
+	// using browser/session login"; GROK_XAI_API_BASE_URL (default
+	// https://api.x.ai/v1) is the "xAI API base for API-key auth". Signed in,
+	// grok's calls go to xAI's own service, so only the adapter governs it.
+	"grok": {
+		Binary: "grok", Dialect: "xai",
+		BaseURLEnv: "GROK_XAI_API_BASE_URL", KeyEnv: "XAI_API_KEY",
+		EnvIsEnough: false,
+		Note: "signed in (grok login), grok sends its calls to xAI's own service; " +
+			"GROK_XAI_API_BASE_URL governs only API-key auth, which the grok adapter's own GROK_HOME forces",
+		Install: InstallLocations{
+			// x.ai/cli/install.sh: binary_path="$DOWNLOAD_DIR/grok-$platform",
+			// DOWNLOAD_DIR="$HOME/.grok/downloads", platform "${os}-${arch}" with
+			// os macos or linux and arch x86_64 or aarch64; $BIN_DIR/grok and
+			// $BIN_DIR/agent (default ~/.grok/bin) link to it. The ".tmp.$$"
+			// download beside it is not listed.
+			Executables: []string{
+				"~/.grok/downloads/grok-macos-aarch64", "~/.grok/downloads/grok-macos-x86_64",
+				"~/.grok/downloads/grok-linux-aarch64", "~/.grok/downloads/grok-linux-x86_64",
+			},
+		},
+		probeArgs: func(bin, _, prompt, _ string) []string {
+			// docs.x.ai/build/cli/headless-scripting: -p runs one prompt headless.
+			return []string{bin, "-p", prompt}
+		},
+		adaptEnv:  grokAdaptEnv,
+		loginFile: "auth.json",
+	},
 	"gemini": {
 		Binary: "gemini", Dialect: "gemini",
 		BaseURLEnv: "GEMINI_BASE_URL", KeyEnv: "GEMINI_API_KEY",
@@ -197,7 +268,72 @@ var profiles = map[string]CLIProfile{
 			return []string{bin, "-p", prompt}
 		},
 	},
+	// T3-1b (a). antigravity.google/docs/install ("Using a Gemini API key"):
+	// with "modelProvider": "gemini" in ~/.gemini/antigravity-cli/settings.json
+	// agy sends model requests to the Gemini API with GEMINI_API_KEY ("Only
+	// setting a GEMINI_API_KEY environment variable on its own has no
+	// effect"), and GOOGLE_GEMINI_BASE_URL points it at "a different
+	// Gemini-compatible endpoint". Signed in with Google (the default) its
+	// calls go to Google. That settings file sits under the user's HOME with
+	// no home variable of its own, so rysh has no adapter for agy: it sets
+	// GOOGLE_GEMINI_BASE_URL in the pane, and the detector says whether the
+	// calls came through.
+	"agy": {
+		Binary: "agy", Dialect: "gemini",
+		BaseURLEnv: "GOOGLE_GEMINI_BASE_URL", KeyEnv: "GEMINI_API_KEY",
+		EnvIsEnough: false,
+		Note: "agy takes GOOGLE_GEMINI_BASE_URL only with \"modelProvider\": \"gemini\" in " +
+			"~/.gemini/antigravity-cli/settings.json and GEMINI_API_KEY; signed in with Google, its calls go to Google",
+		Install: InstallLocations{
+			// antigravity.google/cli/install.sh: TARGET_DIR="$HOME/.local/bin",
+			// BINARY_PATH="$TARGET_DIR/agy", and the native binary is copied
+			// there (cp, not a link).
+			Executables: []string{"~/.local/bin/agy"},
+		},
+		probeArgs: func(bin, _, prompt, _ string) []string {
+			// antigravity.google/docs/cli/headless: -p runs one prompt headless.
+			return []string{bin, "-p", prompt}
+		},
+		probeEnv: agyProbeEnv,
+	},
+	// T3-1b (a). kiro-cli sends model calls to Kiro's own service and
+	// documents no endpoint setting (kiro.dev/docs/cli): known, watched and
+	// named, never governed. A bare "kiro" is Kiro IDE, so it is not a key.
+	"kiro-cli": {
+		Binary: "kiro-cli",
+		Note:   "kiro-cli sends its model calls to Kiro's own service and documents no endpoint setting, so the rysh proxy cannot govern it",
+		Install: InstallLocations{
+			Executables: concat(
+				// cli.kiro.dev/install: the zip's install.sh puts the binary at
+				// $(zip_install_dir)/kiro-cli, USER_INSTALL_DIR="$HOME/.local/bin"
+				// or, with Q_INSTALL_GLOBAL, GLOBAL_INSTALL_DIR="/usr/local/bin".
+				[]string{"~/.local/bin/kiro-cli", "/usr/local/bin/kiro-cli"},
+				// Homebrew cask kiro-cli: `"binary": ["kirocli/bin/kiro-cli"]`
+				// (https://formulae.brew.sh/api/cask/kiro-cli.json).
+				brewCask("kiro-cli", "kirocli/bin/kiro-cli"),
+			),
+		},
+	},
 }
+
+// agyProbeEnv gives the probe a HOME of its own whose settings pick agy's
+// Gemini API key path, so the probe reaches the base URL with the dummy key
+// and no Google sign-in. A pane never gets this: its agy keeps the user's HOME.
+func agyProbeEnv(scratch string) ([]string, error) {
+	dir := filepath.Join(scratch, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("agy probe: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"modelProvider": "gemini"}`+"\n"), 0o600); err != nil {
+		return nil, fmt.Errorf("agy probe: %w", err)
+	}
+	return []string{"HOME=" + scratch}, nil
+}
+
+// Governable reports whether rysh's proxy can carry this CLI's model calls at
+// all. A profile with no dialect (Cursor's agent) is known, watched and named,
+// but never governed: its traffic goes to its vendor, not to a provider API.
+func (p CLIProfile) Governable() bool { return p.Dialect != "" }
 
 // ProfileFor returns what rysh knows about a binary. The lookup tolerates a
 // path and a .exe suffix, because a process table reports whatever was exec'd.
@@ -473,6 +609,13 @@ func (p CLIProfile) ProbeCommand(bin, baseURL, prompt, scratch, dummyKey string)
 		}
 		env = append(env, extra...)
 	}
+	if p.probeEnv != nil {
+		extra, err := p.probeEnv(scratch)
+		if err != nil {
+			return nil, nil, err
+		}
+		env = append(env, extra...)
+	}
 	return argv, env, nil
 }
 
@@ -481,9 +624,29 @@ func (p CLIProfile) ProbeCommand(bin, baseURL, prompt, scratch, dummyKey string)
 //
 // dir is a rysh-owned directory the adapter may write into. Returns nil when
 // the CLI needs no adaptation.
+// AdapterLogin is the path of a login the CLI keeps in an adapter home dir,
+// or "" when there is none (GH-1, security-lead ledger 1086). Any entry at
+// that name counts, a dangling link included, and so does one that cannot be
+// checked: only a home known to hold none is clean.
+func (p CLIProfile) AdapterLogin(dir string) string {
+	if p.adaptEnv == nil || p.loginFile == "" || dir == "" {
+		return ""
+	}
+	path := filepath.Join(dir, p.loginFile)
+	if _, err := os.Lstat(path); err != nil && errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	return path
+}
+
 func (p CLIProfile) AdaptSpawn(baseURL, dir string) ([]string, error) {
 	if p.adaptEnv == nil {
 		return nil, nil
+	}
+	// The adapter works because its home has no login; with one there the
+	// CLI signs in on its own and goes around the proxy.
+	if login := p.AdapterLogin(dir); login != "" {
+		return nil, fmt.Errorf("%s adapter: %s is a %s login, which takes %s around the proxy; remove it", p.Binary, login, p.Binary, p.Binary)
 	}
 	return p.adaptEnv(baseURL, dir)
 }
@@ -517,6 +680,29 @@ func codexAdaptEnv(baseURL, dir string) ([]string, error) {
 		return nil, fmt.Errorf("codex adapter: %w", err)
 	}
 	return []string{"CODEX_HOME=" + dir}, nil
+}
+
+// grokAdaptEnv points GROK_HOME at an empty rysh-owned directory and grok's
+// API-key endpoint at the proxy.
+//
+// The empty home is the mechanism, as with codex's CODEX_HOME: it holds no
+// auth.json, so grok has no session login and API-key auth (through
+// GROK_XAI_API_BASE_URL) is its only path. Which of a login and XAI_API_KEY
+// grok prefers is not documented, and with no login there is nothing to
+// prefer. A `grok login` typed in the pane writes a login into this home and
+// takes grok around the proxy again; the detector says so, and strict mode
+// stops it. The user's own ~/.grok (config, sessions) is not used here.
+func grokAdaptEnv(baseURL, dir string) ([]string, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("grok adapter: no directory for GROK_HOME")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("grok adapter: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("grok adapter: %w", err)
+	}
+	return []string{"GROK_HOME=" + dir, "GROK_XAI_API_BASE_URL=" + baseURL + "/v1"}, nil
 }
 
 // ---- governance observation ----
@@ -662,6 +848,11 @@ func (g *govWatch) state(paneID string, now time.Time) string {
 func StrictBlockNotice(binary string) string {
 	env := "the base-URL env var"
 	if p, ok := ProfileFor(binary); ok {
+		if !p.Governable() {
+			return fmt.Sprintf(
+				"[proxy] strict: stopping '%s' — the rysh proxy cannot govern it: %s. "+
+					"Clear [proxy] strict / policy proxy.strict to allow it ungoverned.\n", binary, p.Note)
+		}
 		env = p.BaseURLEnv
 	}
 	return fmt.Sprintf(
@@ -677,6 +868,11 @@ func StrictBlockNotice(binary string) string {
 // an idle CLI looks the same from here.
 func UnproxiedWarning(binary string) string {
 	p, ok := ProfileFor(binary)
+	if ok && !p.Governable() {
+		return fmt.Sprintf(
+			"[proxy] note: the rysh proxy cannot govern '%s': %s. Its model calls are not "+
+				"redacted, metered or capped by rysh; strict mode stops it.\n", binary, p.Note)
+	}
 	detail := ""
 	if ok && p.Note != "" {
 		detail = " " + p.Note + "."
@@ -689,4 +885,16 @@ func UnproxiedWarning(binary string) string {
 		"[proxy] warning: '%s' has been running with no governed request — "+
 			"it may be ignoring %s.%s Confirm with `##proxy check %s`; "+
 			"see docs/proxy-compat-matrix.md.\n", binary, env, detail, binary)
+}
+
+// PaneBaseURLEnv is the base-URL environment a proxied pane's shell gets: one
+// name per routed dialect, each at that dialect's route for paneID.
+func PaneBaseURLEnv(base, paneID string) []string {
+	return []string{
+		"ANTHROPIC_BASE_URL=" + base + "/anthropic/" + paneID,
+		"OPENAI_BASE_URL=" + base + "/openai/" + paneID,
+		"GEMINI_BASE_URL=" + base + "/gemini/" + paneID,
+		// agy (T3-1b (a)): the same gemini route under the name agy reads.
+		"GOOGLE_GEMINI_BASE_URL=" + base + "/gemini/" + paneID,
+	}
 }

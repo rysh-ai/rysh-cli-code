@@ -31,7 +31,22 @@ type ServerDef struct {
 	RequiresApproval bool    `json:"requires_approval,omitempty"` // gate every call from this server
 	MaxTools         int     `json:"max_tools,omitempty"`         // cap registered tools (0 ⇒ defaultMaxTools)
 	Scope            string  `json:"scope,omitempty"`             // scope key the server's tools register at ("" ⇒ global)
+
+	// Source says where the entry came from, for display only. Approved is
+	// read from files older rysh builds wrote and is never written. NEITHER
+	// decides whether the server starts (MC-4): this file can come with the
+	// repository, so trust is a record in the user's state (trust.go), made by
+	// `##mcp add` or `##mcp approve <name>`. requires_approval gates TOOL CALLS
+	// only.
+	Source   string `json:"source,omitempty"`   // SourceImport | SourceManual | "" (written before v0.2.19)
+	Approved bool   `json:"approved,omitempty"` // ignored for trust (MC-4); kept so older files parse
 }
+
+// Server sources.
+const (
+	SourceImport = "import" // rysh import mcp
+	SourceManual = "manual" // ##mcp add
+)
 
 // TransportStdio / TransportHTTP are the supported transport identifiers.
 const (

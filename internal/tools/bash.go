@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -26,6 +27,9 @@ type BashTool struct {
 	workDir         string
 	timeout         time.Duration
 	blockedPatterns []string
+	// contact, when set, runs every command inside that sandbox (HF-2,
+	// contact_sandbox.go); with no usable sandbox the command does not run.
+	contact *ContactSandbox
 }
 
 // BashParams holds the parameters for a bash command execution.
@@ -100,6 +104,14 @@ func (t *BashTool) Execute(ctx context.Context, params json.RawMessage) (*ToolOu
 	defer cancel()
 
 	cmd := exec.CommandContext(execCtx, "bash", "-c", p.Command)
+	if t.contact != nil {
+		argv, err := t.contact.argv("bash", "-c", p.Command)
+		if err != nil {
+			return ErrOutputf(ErrKindPermissionDenied, "bash: not run: it runs only inside the contact sandbox, and %v", err), nil
+		}
+		cmd = exec.CommandContext(execCtx, argv[0], argv[1:]...)
+		cmd.Env = t.contact.env(os.Environ())
+	}
 	cmd.Dir = workDir
 
 	// Follow-up item 5: graceful cancellation. Without this, ctx-cancel
@@ -205,8 +217,13 @@ func isRyshCoordination(seg string) bool {
 		return false
 	}
 	bin := f[0]
-	if strings.Contains(bin, "/") && !filepath.IsAbs(bin) {
+	// A bash command line: /usr/local/bin/rysh is absolute on every OS (on
+	// Windows filepath.IsAbs wants a drive, G10).
+	if strings.Contains(bin, "/") && !path.IsAbs(bin) && !filepath.IsAbs(bin) {
 		return false
+	}
+	if strings.Contains(bin, "/") {
+		bin = path.Base(bin)
 	}
 	if !ryshBinaries[filepath.Base(bin)] {
 		return false

@@ -28,6 +28,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/ownports"
 )
 
 // gatedCtxKey marks a request as having arrived on the shared listener.
@@ -99,6 +101,9 @@ func (s *Server) StartShared(host string, port int) error {
 	s.mu.Lock()
 	s.sharedSrv, s.sharedLn = srv, ln
 	s.sharedHost, s.sharedPort = host, port
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
+		s.unOwnShared = ownports.Register(tcp.Port)
+	}
 	s.mu.Unlock()
 
 	go func() {
@@ -112,14 +117,25 @@ func (s *Server) StartShared(host string, port int) error {
 // StopShared closes the shared door, leaving the private one (and every client
 // on it) untouched. A no-op when none is open.
 func (s *Server) StopShared() error {
+	// Forwards ride the shared door's host and routes; they go with it.
+	s.closeForwards(func(*forward) bool { return true }, "the shared door closed")
 	s.mu.Lock()
 	srv := s.sharedSrv
 	s.sharedSrv, s.sharedLn = nil, nil
 	s.sharedHost, s.sharedPort = "", 0
+	releaseOwn(&s.unOwnShared)
 	s.mu.Unlock()
 
 	if srv == nil {
 		return nil
 	}
 	return srv.Close()
+}
+
+// releaseOwn drops a door's ownports registration once. Callers hold s.mu.
+func releaseOwn(un *func()) {
+	if *un != nil {
+		(*un)()
+		*un = nil
+	}
 }

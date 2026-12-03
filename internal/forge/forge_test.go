@@ -155,8 +155,13 @@ func TestManagerReplayScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StoreSpec: %v", err)
 	}
-	if err := SaveStore(dir, []Integration{{Name: "pet", Source: SourceOpenAPI, SpecFile: rel, Enabled: true, Scope: "lane:L1"}}); err != nil {
+	ig := Integration{Name: "pet", Source: SourceOpenAPI, SpecFile: rel, Enabled: true, Scope: "lane:L1"}
+	if err := SaveStore(dir, []Integration{ig}); err != nil {
 		t.Fatalf("SaveStore: %v", err)
+	}
+	// The user enabled it on this machine earlier (MC-4b: replay needs that).
+	if err := recordIntegrationApproval(dir, ig, specFor("http://example.test")); err != nil {
+		t.Fatal(err)
 	}
 
 	global := sharedtools.NewToolRegistry()

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestPublicationsRoundTripBesideTheConnection(t *testing.T) {
@@ -28,7 +30,7 @@ func TestPublicationsRoundTripBesideTheConnection(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatalf("files under peers/: %v", files)
 	}
-	if info, _ := os.Stat(files[0]); info.Mode().Perm()&0o077 != 0 {
+	if info, _ := os.Stat(files[0]); wintest.PermHas(t, info.Mode(), 0o077, false) {
 		t.Fatalf("publications file is readable by others: %v", info.Mode())
 	}
 }

@@ -9,11 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // --- JWT ---------------------------------------------------------------
@@ -38,11 +41,11 @@ func TestJWT_RoundTrip(t *testing.T) {
 	}
 }
 
-// One month is the product promise ("the access token should live for a
-// month"), so it is asserted rather than left to the constant's definition.
-func TestJWT_TTLIsOneMonth(t *testing.T) {
-	if AccessTokenTTL != 30*24*time.Hour {
-		t.Fatalf("AccessTokenTTL = %v, want 720h", AccessTokenTTL)
+// 90 days is the absolute token life design 119 sets (idle expiry, 30 days,
+// is the device row's), so it is asserted rather than left to the constant.
+func TestJWT_TTLIsNinetyDays(t *testing.T) {
+	if AccessTokenTTL != 90*24*time.Hour {
+		t.Fatalf("AccessTokenTTL = %v, want 2160h", AccessTokenTTL)
 	}
 }
 
@@ -136,6 +139,12 @@ func TestCredentials_FileIsPrivate(t *testing.T) {
 	if _, err := SaveCredentials(dir, "halil", "s3cret"); err != nil {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(CredentialsPath(dir)); err != nil {
+			t.Fatalf("credentials file not owner-only: %v", err)
+		}
+		return
+	}
 	info, err := os.Stat(CredentialsPath(dir))
 	if err != nil {
 		t.Fatalf("stat: %v", err)
@@ -217,6 +226,10 @@ func loginRouter(t *testing.T) (*gin.Engine, *Server) {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
 	s := &Server{creds: creds}
+	// These tests are about the login itself, so a login is granted at once
+	// (the policy's require_device_approval: false); approval is
+	// remote_reach_test.go's.
+	s.SetRemoteRules(RemoteRules{RequireDeviceApproval: false, MaxScope: allRemoteScopes})
 	r := gin.New()
 	r.Use(s.authMiddleware())
 	s.registerAuthAPI(r)

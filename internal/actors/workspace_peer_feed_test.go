@@ -28,6 +28,7 @@ func TestPeerFeedAlertLandsOnTheConnectingPane(t *testing.T) {
 	w.handlePeerFeedAlert(peer.Connection{Enabled: true, Board: "team", Pane: "gone"}, msg.PeerFeedMessage{Sequence: 8, SessionName: "pbw-b", AgentName: "good-buffalo", Text: text, Alert: msg.PeerAlertMessage})
 	// No alert reason: nothing is raised.
 	w.handlePeerFeedAlert(peer.Connection{Enabled: true, Board: "team", Pane: "pB"}, msg.PeerFeedMessage{Sequence: 9, SessionName: "pbw-b", Text: text})
+	rec.waitFor(t, 2)
 	settle(t, nc)
 
 	_, payloads := rec.seen()

@@ -63,6 +63,9 @@ type RyshCommandTool struct {
 	nc          *nats.Conn
 	session     string
 	defaultPane string
+	// contact marks the tool of an agent driven by an outside contact (a
+	// humanoid, HF-1/HF-2): its ##search carries --contact (E7-SRCH SR-2b).
+	contact bool
 }
 
 // RyshCommandParams holds the parameters for a rysh system command.
@@ -80,6 +83,14 @@ type RyshCommandParams struct {
 // chat output pane.
 func NewRyshCommandTool(nc *nats.Conn, session, defaultPaneID string) *RyshCommandTool {
 	return &RyshCommandTool{nc: nc, session: session, defaultPane: defaultPaneID}
+}
+
+// ForContact marks t as the tool of an agent driven by an outside contact and
+// returns it: its ##search is scoped as a contact's, own pane at most, whatever
+// pane it runs in (E7-SRCH SR-2b).
+func (t *RyshCommandTool) ForContact() *RyshCommandTool {
+	t.contact = true
+	return t
 }
 
 // Spec returns the tool specification for the LLM.
@@ -159,6 +170,48 @@ func normalizeRyshCommand(command string) string {
 	return strings.TrimSpace(body)
 }
 
+// ScopeAgentSearchCommand rewrites a "search ..." command body for an agent:
+// any --agent the caller wrote (and its value) is dropped and
+// "--agent <caller>" ("none" when the agent has no pane) goes right after
+// the word, so ##search treats it as that agent's search. The fields are the
+// ones the workspace splits the line into. Any other body is returned as is.
+func ScopeAgentSearchCommand(body, caller string) string {
+	return scopeSearchCommand(body, caller, false)
+}
+
+// ScopeContactSearchCommand is ScopeAgentSearchCommand for an agent driven by
+// an outside contact: "--contact" follows the caller, so ##search gives it its
+// own pane at most even when its pane is unknown or it has none (SR-2b).
+func ScopeContactSearchCommand(body, caller string) string {
+	return scopeSearchCommand(body, caller, true)
+}
+
+// scopeSearchCommand drops the --agent and --contact the caller wrote and puts
+// "--agent <caller>" (then "--contact" for a contact's agent) after the word.
+func scopeSearchCommand(body, caller string, contact bool) string {
+	fields := strings.Fields(body)
+	if len(fields) == 0 || fields[0] != "search" {
+		return body
+	}
+	if caller == "" {
+		caller = "none"
+	}
+	out := []string{"search", "--agent", caller}
+	if contact {
+		out = append(out, "--contact")
+	}
+	for i := 1; i < len(fields); i++ {
+		switch f := fields[i]; {
+		case f == "--agent":
+			i++ // and its value
+		case strings.HasPrefix(f, "--agent="), f == "--contact":
+		default:
+			out = append(out, f)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 // Execute publishes the command through the WorkspaceActor and collects the
 // resulting rysh output.
 func (t *RyshCommandTool) Execute(ctx context.Context, params json.RawMessage) (*ToolOutput, error) {
@@ -189,6 +242,15 @@ func (t *RyshCommandTool) Execute(ctx context.Context, params json.RawMessage) (
 	}
 	if t.nc == nil {
 		return ErrOutput(ErrKindMissing, "NATS connection not available"), nil
+	}
+
+	// E7-SRCH SR-2: a search runs as this agent's own pane, whatever pane_id
+	// or --agent it named, so the daemon's search: policy applies to it; a
+	// contact's agent also marks it --contact (SR-2b).
+	if t.contact {
+		body = ScopeContactSearchCommand(body, t.defaultPane)
+	} else {
+		body = ScopeAgentSearchCommand(body, t.defaultPane)
 	}
 
 	// A peer request can take longer than the generic 600 ms output collector.

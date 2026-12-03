@@ -4,6 +4,7 @@ package actors
 
 import (
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -443,4 +444,35 @@ func (w *WorkspaceActor) reconcileActiveTabFromSnapshots(tabs []domain.TabSnapsh
 // select a mirror tab.
 func (w *WorkspaceActor) tabCount() int {
 	return len(w.tabs) + len(w.mirrorTabs)
+}
+
+// reconcileActivePaneFromSnapshots heals activePaneID from the current tab's
+// snapshot (QA-38). activePaneID is refreshed by syncActivePane, a 1 s request
+// that returns without a change when the tab answers late; under load a pane
+// create then left the workspace on the old pane, and every snapshot served it
+// to the TUI. The tab's snapshot is answered after every message forwarded to
+// it (FIFO mailbox), so its active pane is the post-mutation truth. Only an
+// answered (not Partial) current tab counts, only an active pane its own layout
+// holds, and never while a mirror tab is selected.
+func (w *WorkspaceActor) reconcileActivePaneFromSnapshots(tabs []domain.TabSnapshot) {
+	if w.activeMirrorTab() != nil {
+		return
+	}
+	cur := w.currentTab()
+	if cur == nil {
+		return
+	}
+	for i := range tabs {
+		ts := &tabs[i]
+		if ts.ID != cur.id {
+			continue
+		}
+		if ts.Partial || ts.ActivePaneID == "" || ts.ActivePaneID == w.activePaneID || !tabSnapshotHasPane(ts, ts.ActivePaneID) {
+			return
+		}
+		slog.Info("workspace: active pane healed from the tab snapshot (a sync was lost)",
+			"tab", cur.id, "was", w.activePaneID, "now", ts.ActivePaneID)
+		w.activePaneID = ts.ActivePaneID
+		return
+	}
 }

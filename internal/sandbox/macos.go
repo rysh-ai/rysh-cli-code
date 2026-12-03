@@ -293,10 +293,12 @@ func (m *MacOS) Prepare(s Spec) (*Plan, error) {
 			}
 		}
 	}
-	if s.RyshDir != "" {
-		if err := rule("deny "+readOps+" file-write*", "subpath", []string{s.RyshDir}); err != nil {
+	for _, d := range s.stateDirs() {
+		if err := rule("deny "+readOps+" file-write*", "subpath", []string{d}); err != nil {
 			return nil, err
 		}
+	}
+	if s.RyshDir != "" {
 		if err := rule("allow "+readOps+" file-write*", "subpath", []string{s.Home}); err != nil {
 			return nil, err
 		}
@@ -426,7 +428,7 @@ func (m *MacOS) Prepare(s Spec) (*Plan, error) {
 	for _, l := range layered(s.Rules) {
 		mounts = append(mounts, Mount{Host: l.Path, Target: l.Path, ReadOnly: l.ReadOnly})
 	}
-	for _, h := range append([]string{s.RyshDir}, hidden...) {
+	for _, h := range append(s.stateDirs(), hidden...) {
 		if h != "" {
 			mounts = append(mounts, Mount{Host: h, Target: h, Hidden: true})
 		}

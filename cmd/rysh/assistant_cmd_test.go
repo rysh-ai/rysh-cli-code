@@ -293,10 +293,11 @@ func TestAssistantDaemonUnitFilesWellFormed(t *testing.T) {
 	}
 
 	// Unit locations per platform; unsupported platforms are honestly empty.
-	if p := assistantDaemonUnitPath("darwin", "/Users/me"); p != "/Users/me/Library/LaunchAgents/ai.rysh.daemon.plist" {
+	// The path is joined with the host's separator (G10: \home\me\... on Windows).
+	if p := assistantDaemonUnitPath("darwin", "/Users/me"); p != filepath.FromSlash("/Users/me/Library/LaunchAgents/ai.rysh.daemon.plist") {
 		t.Errorf("darwin unit path = %q", p)
 	}
-	if p := assistantDaemonUnitPath("linux", "/home/me"); p != "/home/me/.config/systemd/user/rysh-daemon.service" {
+	if p := assistantDaemonUnitPath("linux", "/home/me"); p != filepath.FromSlash("/home/me/.config/systemd/user/rysh-daemon.service") {
 		t.Errorf("linux unit path = %q", p)
 	}
 	if p := assistantDaemonUnitPath("windows", `C:\Users\me`); p != "" {

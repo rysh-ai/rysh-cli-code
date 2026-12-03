@@ -19,6 +19,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // chdirTemp moves the test into a fresh temp dir (project-local .rysh layout)
@@ -231,7 +232,7 @@ func TestSecretHandlingNeverEmitsLiteral(t *testing.T) {
 	if got, err := os.ReadFile(keyFile); err != nil || string(got) != rawSecret {
 		t.Errorf("secret file %s = %q, %v", keyFile, got, err)
 	}
-	if info, err := os.Stat(keyFile); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(keyFile); err != nil || wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Errorf("secret file mode = %v, %v; want 0600", info.Mode(), err)
 	}
 	if _, err := os.Stat(filepath.Join(ryshDir, "secrets", ".gitignore")); err != nil {
@@ -442,6 +443,10 @@ func TestOnboardWritesTerminalPrefs(t *testing.T) {
 	dir := chdirTemp(t)
 	path := filepath.Join(dir, "rysh.config.yaml")
 	if err := os.WriteFile(path, []byte("provider:\n  name: anthropic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The user's own config, trusted on this machine (WT-3).
+	if err := config.TrustWorkspace(filepath.Join(dir, ".rysh"), path); err != nil {
 		t.Fatal(err)
 	}
 

@@ -448,8 +448,11 @@ func TestGuardInboundWatcherOnlyTagged(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.watchInbox(ctx, newIMAPClient(conn), "fake:993", time.Minute, 10*time.Millisecond) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for len(fetchedUIDs(srv.commands())) < 2 && time.Now().Before(deadline) {
+	// Wait for the two tagged mails to be PUBLISHED, not merely fetched: a
+	// fetch reply is processed (and published) after the server saw the
+	// command, so cancelling on the fetch count lost the second mail under load.
+	deadline := time.Now().Add(30 * time.Second)
+	for len(e.inbound) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(30 * time.Millisecond) // one more poll round: still nothing new

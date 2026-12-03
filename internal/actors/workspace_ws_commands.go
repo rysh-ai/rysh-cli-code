@@ -33,6 +33,11 @@ func (w *WorkspaceActor) handleWorkspaceCommand(ctx actor.Context, out *strings.
 		}
 		ryshWriter(out).Rule()
 		fmt.Fprintf(out, "  switch with Ctrl+W (1-9 / arrows)\n")
+	case "trust":
+		// WT-3: trust this workspace's config files on this machine.
+		if err := w.handleWorkspaceTrustCommand(out, args[1:]); err != nil {
+			w.failRysh("%v", err)
+		}
 	case "model", "llm":
 		// ##ws model — binds every tab/lane/stack/pane in this workspace
 		// that has not chosen a narrower model of its own.
