@@ -23,6 +23,9 @@ import (
 // tab). Until then the local agent is never touched, and a failed move
 // deletes its sandbox.
 
+// boatUsage leaves out ##boat back while it is off (boatBackOff; 5c3a1839 row
+// 2175 PO-1). With the boatmove fix it comes back as
+// "| ##boat back [<pane>] | ##boat back <sandbox> --into <dir>".
 const boatUsage = "##boat move [<pane>] [--with-transcript --yes=<plan>] | " + boatFleetUsage + " | ##boat attach <sandbox>"
 
 // boatMoveTimeout bounds a whole move (upload + agent start).
@@ -31,7 +34,9 @@ const boatMoveTimeout = 30 * time.Minute
 type boatMovedMsg struct {
 	sourcePane, pane string
 	res              boatMoveResult
-	err              error
+	// manifest is what the move sent, kept for the way back (##boat back).
+	manifest boatmove.Manifest
+	err      error
 }
 
 // parseBoatMove reads the pane, the consent (--yes=<plan digest> or --yes
@@ -125,6 +130,9 @@ func (w *WorkspaceActor) handleBoatCommand(out *strings.Builder, srcPane string,
 	if len(args) == 2 && args[0] == "attach" {
 		return w.boatAttach(out, args[1])
 	}
+	if len(args) > 0 && args[0] == "back" {
+		return w.handleBoatBack(out, srcPane, args[1:])
+	}
 	if len(args) == 0 || args[0] != "move" {
 		o.Usage(boatUsage)
 		return errors.New("usage: " + boatUsage)
@@ -181,9 +189,14 @@ func (w *WorkspaceActor) handleBoatCommand(out *strings.Builder, srcPane string,
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), boatMoveTimeout)
 		defer cancel()
-		res, err := boatMove(ctx, bapi, plan, 2*time.Second, 5*time.Minute)
+		// The way back's record: what is sent, as hashes. Without it no move.
+		m, err := plan.Manifest()
+		var res boatMoveResult
+		if err == nil {
+			res, err = boatMove(ctx, bapi, plan, 2*time.Second, 5*time.Minute)
+		}
 		if system != nil && self != nil {
-			system.Root.Send(self, &boatMovedMsg{sourcePane: srcPane, pane: pane, res: res, err: err})
+			system.Root.Send(self, &boatMovedMsg{sourcePane: srcPane, pane: pane, res: res, manifest: m, err: err})
 		}
 	}()
 	return nil
@@ -204,12 +217,22 @@ func (w *WorkspaceActor) onBoatMoved(m *boatMovedMsg) {
 	_ = ansaSendKeys(w.pub, m.pane, [][]byte{{0x1b}})
 	_ = ansaTypeIntoPane(w.pub, m.pane, "/exit")
 	w.stampBoatLink(m.pane, m.res.Sandbox.ID, m.res.RemotePane)
+	keepErr := keepBoatManifest(m.manifest, m.res)
 	o.Header("moved to Boat")
 	o.Row("sandbox %s, agent pane %s", m.res.Sandbox.ID, shortID(m.res.RemotePane))
 	o.Row("sent    %d files, %s", m.res.Seeded.Files, boatSize(m.res.Seeded.Bytes))
 	o.Row("%s", boatRateLine(m.res.Sandbox.Units, m.res.Sandbox.PricePerHour))
 	for _, r := range boatReachRows(m.res.Sandbox.ID, m.res.RemotePane) {
 		o.Row("%s", r)
+	}
+	switch {
+	case boatBackOff:
+		// Nothing offers the way back while it is off (PO-1).
+		o.Row("back    not in this release: the work and the session stay in the sandbox")
+	case keepErr != nil:
+		o.Row("back    the move's record was not kept (%v): bring it into a new directory with ##boat back %s --into <dir>", keepErr, m.res.Sandbox.ID)
+	default:
+		o.Row("back    ##boat back %s brings the work and the session back here", shortID(m.pane))
 	}
 	_ = w.pub.SendPaneRyshOutput(m.sourcePane, out.String())
 }

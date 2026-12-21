@@ -56,7 +56,7 @@ func TestMergeOpsModes(t *testing.T) {
 			t.Errorf("read %s in viewer mode: %v (implementation saw %v)", op, d, got)
 		}
 	}
-	for _, op := range []string{"conflict_send", "merge_approve"} {
+	for _, op := range []string{"conflict_send", "merge_approve", "ci_send"} {
 		got = nil
 		s.handleReview(c, op, json.RawMessage(`{"request_id":"r1","pane_id":"p1"}`))
 		if _, d := reviewReply(t, c); d["error"] != "read_only" || len(got) != 0 {
@@ -67,7 +67,7 @@ func TestMergeOpsModes(t *testing.T) {
 
 // Every new op is routed to the review door.
 func TestMergeOpsAreRoutedToTheReviewDoor(t *testing.T) {
-	for _, op := range []string{"pr_status", "pr_conflicts", "conflict_send", "merge_plan", "merge_approve", "merge_records"} {
+	for _, op := range []string{"pr_status", "pr_conflicts", "conflict_send", "merge_plan", "merge_approve", "merge_records", "ci_send"} {
 		if !reviewActions[op] {
 			t.Errorf("%s is not routed to handleReview", op)
 		}

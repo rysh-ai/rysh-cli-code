@@ -16,6 +16,9 @@ var rolePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
 
 // OpenRole returns the store of one role agent. Roles do not share entries
 // with each other or with the workspace store.
+// ValidRoleName reports whether role may name a role store (and a crew).
+func ValidRoleName(role string) bool { return rolePattern.MatchString(role) }
+
 func OpenRole(ryshDir, role string) (*Store, error) {
 	if !rolePattern.MatchString(role) {
 		return nil, fmt.Errorf("role %q: want lower-case letters, digits, - or _ (at most 40)", role)

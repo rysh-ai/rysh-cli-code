@@ -280,9 +280,11 @@ func TestMCPApprovalCoolOffAfterThreeFailures(t *testing.T) {
 func TestMCPApprovalTextIsEscaped(t *testing.T) {
 	w, _ := mcpGateWorkspace(t, mcpGatedSend)
 	f := newFakeApprovalIO()
-	evil := "echo ok\x1b[2J\x1b[1;1Hyes\u202erm -rf\r\x07"
+	// Format characters in the args are refused before any card
+	// (TestMCPWaitRefusesArgsItCannotShow); the caller still carries one.
+	evil := "echo ok\x1b[2J\x1b[1;1Hyes rm -rf\r\x07"
 	m := waitGate(evil)
-	m.Caller = "mcp-http\x1b[31m"
+	m.Caller = "mcp-http\x1b[31m\u202e"
 	_ = runGate(t, w, f, m, decision(msg.DecisionNo))
 	d := f.raised[0].ApprovalRequest.Description
 	for _, bad := range []string{"\x1b", "\u202e", "\r", "\x07"} {
@@ -294,6 +296,33 @@ func TestMCPApprovalTextIsEscaped(t *testing.T) {
 		if !strings.Contains(d, shown) {
 			t.Fatalf("approval text does not show %s visibly:\n%s", shown, d)
 		}
+	}
+}
+
+// security-lead 1565 MG-3 / 1568 MG-4: a waited call whose args spell a
+// character as an escape, hold a format character or repeat a key is refused
+// at once with rule mcp.args, and no card is raised. Control characters are
+// not hidden: a write carrying ESC or BEL still reaches the card.
+func TestMCPWaitRefusesArgsItCannotShow(t *testing.T) {
+	for _, args := range []string{
+		`{"pane":"p1","input":"\u0072m -rf x"}`,
+		"{\"pane\":\"p1\",\"input\":\"echo \u202efdp.exe\"}",
+		`{"pane":"p1","input":"ls","input":"rm -rf x"}`,
+	} {
+		w, _ := mcpGateWorkspace(t, mcpGatedSend)
+		f := newFakeApprovalIO()
+		m := waitGate("ls")
+		m.Args = json.RawMessage(args)
+		r := runGate(t, w, f, m, nil)
+		if r.OK || !strings.Contains(r.Error, "cannot be shown for approval") || f.raisedCount() != 0 {
+			t.Errorf("SECURITY: args %+q: got %+v with %d cards; want the mcp.args refusal and none", args, r, f.raisedCount())
+		}
+	}
+	w, _ := mcpGateWorkspace(t, mcpGatedSend)
+	f := newFakeApprovalIO()
+	r := runGate(t, w, f, waitGate("printf a\x1b\x07"), decision(msg.DecisionNo))
+	if f.raisedCount() != 1 {
+		t.Fatalf("a write carrying ESC and BEL raised %d cards (%+v); want 1", f.raisedCount(), r)
 	}
 }
 

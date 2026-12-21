@@ -33,6 +33,13 @@ type reachFixture struct {
 
 func startReachServer(t *testing.T) *reachFixture {
 	t.Helper()
+	return startReachServerWith(t, nil)
+}
+
+// startReachServerWith is startReachServer with setup run on the server
+// before Start, for fields the handlers read without a lock.
+func startReachServerWith(t *testing.T, setup func(*Server)) *reachFixture {
+	t.Helper()
 	nc := startInProcessNATS(t)
 	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
 	dir := t.TempDir()
@@ -44,10 +51,17 @@ func startReachServer(t *testing.T) *reachFixture {
 	x.s.SetHost("127.0.0.1")
 	x.s.SetControl(true)
 	x.s.TrackCredentialsRef(ProjectCredentials(dir))
+	if setup != nil {
+		setup(x.s)
+	}
 	if err := x.s.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = x.s.Stop() })
+	// Runs before Stop and after every reachDial socket is closed (cleanups run
+	// last-registered first): the server writes a device's disconnect line when
+	// its read loop sees the close, so wait for it before t.TempDir is removed.
+	t.Cleanup(func() { waitAuditBalanced(t, dir) })
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", x.private))
 	if err := x.s.StartShared("127.0.0.1", x.shared); err != nil {
 		t.Fatalf("StartShared: %v", err)
@@ -68,9 +82,14 @@ type loginReply struct {
 	Error    string `json:"error"`
 }
 
+// reachClientTimeout bounds one fixture request or dial. Login runs bcrypt;
+// under go test -race -count=3 at load1 ~20 it passed 5 s (LOW-F1, v0.2.30
+// F2 race-web parts 1 and 2), so the bound is wide: it only stops a hang.
+const reachClientTimeout = 30 * time.Second
+
 func (x *reachFixture) login(t *testing.T) loginReply {
 	t.Helper()
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(x.url("/api/auth/login"), "application/json",
+	resp, err := (&http.Client{Timeout: reachClientTimeout}).Post(x.url("/api/auth/login"), "application/json",
 		strings.NewReader(`{"username":"halil","password":"s3cret","device_name":"test phone"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +129,7 @@ func reachDo(t *testing.T, method, url, token, body string, hdr map[string]strin
 		}
 		req.Header.Set(k, v)
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: reachClientTimeout}).Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, url, err)
 	}
@@ -127,7 +146,7 @@ func reachDial(t *testing.T, port int, token string, hdr http.Header) (*websocke
 	if token != "" {
 		protos = append(protos, TokenSubprotocolPrefix+token)
 	}
-	d := websocket.Dialer{Subprotocols: protos, HandshakeTimeout: 5 * time.Second}
+	d := websocket.Dialer{Subprotocols: protos, HandshakeTimeout: reachClientTimeout}
 	conn, resp, err := d.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws?stream=0", port), hdr)
 	code := 0
 	if resp != nil {
@@ -165,6 +184,11 @@ func TestLoginCreatesAPendingDeviceThatCanDoNothingUntilApproved(t *testing.T) {
 		t.Fatalf("approved device /ws = %d %v", code, err)
 	}
 	conn.Close()
+	// The server writes the connect line after the upgrade has answered and the
+	// disconnect line when its read loop sees the close; wait for both so
+	// neither lands while t.TempDir is being removed.
+	waitAudit(t, x.dir, "connect", r.DeviceID)
+	waitAudit(t, x.dir, "disconnect", r.DeviceID)
 }
 
 // R-1: a token from before S1 (no device id) has no registry row and dies.
@@ -391,6 +415,8 @@ func TestAuditLinesCarryDeviceIDsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
+	waitAudit(t, x.dir, "connect", r.DeviceID)
+	waitAudit(t, x.dir, "disconnect", r.DeviceID)
 	if _, err := x.s.DeviceAdmin().Revoke(r.DeviceID); err != nil {
 		t.Fatal(err)
 	}
@@ -423,6 +449,53 @@ func TestApprovalOffByPolicyGivesAViewDevice(t *testing.T) {
 	if _, err := x.s.DeviceAdmin().Approve("d-x", "000000", []string{"admin"}); err == nil {
 		t.Fatal("an approval above max_scope was accepted")
 	}
+}
+
+// waitAudit waits for an audit line the server writes after the client has its
+// answer (the connect line follows the websocket upgrade), and fails after 5 s.
+func waitAudit(t *testing.T, dir, action, device string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !auditHas(t, dir, action, device) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s line for %s after 5s", action, device)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitAuditBalanced waits until the audit file has as many disconnect lines
+// as connect lines: every device socket the server opened has been closed and
+// written down. It fails after 5 s.
+func waitAuditBalanced(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		connects, disconnects := auditCount(dir, "connect"), auditCount(dir, "disconnect")
+		if connects == disconnects {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("audit after 5s: %d connect lines, %d disconnect lines", connects, disconnects)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func auditCount(dir, action string) int {
+	raw, err := os.ReadFile(filepath.Join(dir, "audit", "remote.jsonl"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e AuditEntry
+		if json.Unmarshal([]byte(line), &e) == nil && e.Action == action {
+			n++
+		}
+	}
+	return n
 }
 
 func auditHas(t *testing.T, dir, action, device string) bool {
@@ -495,5 +568,24 @@ func TestDeviceSocketFollowsTheKeyNotTheCredentialsObject(t *testing.T) {
 	case <-closed:
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("socket still open after the signing key was rotated")
+	}
+}
+
+// The reach fixture's cleanup waits for the server's own late audit writes:
+// a device socket's disconnect line is written when the server's read loop
+// sees the close, which can be after the test has returned. Without the wait
+// that write lands while t.TempDir is being removed ("directory not empty",
+// CLI BATCH 8 and 8b). Each run dials, closes and returns at once.
+func TestReachFixtureCleanupWaitsForLateAuditWrites(t *testing.T) {
+	for i := 0; i < 60; i++ {
+		t.Run(fmt.Sprintf("run-%02d", i), func(t *testing.T) {
+			x := startReachServer(t)
+			r := x.approved(t)
+			conn, code, err := reachDial(t, x.shared, r.Token, nil)
+			if err != nil {
+				t.Fatalf("/ws = %d %v", code, err)
+			}
+			conn.Close()
+		})
 	}
 }

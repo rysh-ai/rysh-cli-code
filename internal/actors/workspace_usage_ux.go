@@ -4,7 +4,6 @@ package actors
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,6 +34,7 @@ func (w *WorkspaceActor) snapshotSpend() (int64, bool) {
 	// A reachable ledger query means the UsageActor is up; run the once-per-session
 	// weekly-digest check now (it needs the separate "week" window).
 	w.maybeWriteWeeklyDigest()
+	w.maybeWriteDailyReport()
 	return w.spendMicroUSD, w.spendWarn
 }
 
@@ -108,11 +108,7 @@ func (w *WorkspaceActor) maybeWriteWeeklyDigest() {
 // digestedWeek returns the ISO week recorded in the reports dir's .last-digest
 // marker, or "" if none.
 func digestedWeek(reportsDir string) string {
-	data, err := os.ReadFile(filepath.Join(reportsDir, ".last-digest"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
+	return readReportMarker(filepath.Join(reportsDir, ".last-digest"))
 }
 
 // writeWeeklyDigest writes reports/usage-{week}.md and updates the .last-digest
@@ -122,14 +118,12 @@ func writeWeeklyDigest(reportsDir, week string, r *msg.MsgUsageSnapshotReply) (p
 	if digestedWeek(reportsDir) == week {
 		return "", false, nil
 	}
-	if err := os.MkdirAll(reportsDir, 0o755); err != nil {
+	name := "usage-" + week + ".md"
+	if err := writeReportFile(reportsDir, name, []byte(renderUsageDigest(week, r))); err != nil {
 		return "", false, err
 	}
-	path = filepath.Join(reportsDir, "usage-"+week+".md")
-	if err := os.WriteFile(path, []byte(renderUsageDigest(week, r)), 0o644); err != nil {
-		return "", false, err
-	}
-	if err := os.WriteFile(filepath.Join(reportsDir, ".last-digest"), []byte(week+"\n"), 0o644); err != nil {
+	path = filepath.Join(reportsDir, name)
+	if err := writeReportFile(reportsDir, ".last-digest", []byte(week+"\n")); err != nil {
 		return path, true, err
 	}
 	return path, true, nil

@@ -476,9 +476,8 @@ const (
 // (seen once from OpenAI in the LK-1 latency runs) is better replaced by the
 // spoken failure phrase than by more silence.
 func streamingHTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 10 * time.Second
-	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// streamKeyTransport: 10 s header timeout, no env proxy (16132 MED-1).
+	return &http.Client{Transport: streamKeyTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // opusSpeechRequest builds the TTS request; voice is an agent's (validated by

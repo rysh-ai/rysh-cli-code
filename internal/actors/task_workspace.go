@@ -401,7 +401,7 @@ func (w *WorkspaceActor) handleTaskRestore(o ryshOut, s *taskboard.Store, srcPan
 		r.Worktree = path
 		made = append(made, i)
 	}
-	set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
+	set, setErr := w.agentSandboxSettings()
 	restored := t
 	restored.Repos = repos
 	ws, prepErr := prepareTaskWorkspace(taskWorkspaceIn{

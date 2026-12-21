@@ -20,11 +20,15 @@ package bus
 import (
 	"fmt"
 	"net"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // freePort returns a port nothing is listening on. The guest path dials a
@@ -40,21 +44,59 @@ func freePort(t *testing.T) int {
 }
 
 // startNATS brings up a JetStream server on port with an empty store.
+//
+// The store is the test's own dir, removed only after the server has shut
+// down fully (WaitForShutdown), not t.TempDir: TempDir's RemoveAll could run
+// while the store's .blk files were still open, and Windows cannot delete an
+// open file (G10 Windows run).
 func startNATS(t *testing.T, port int) *server.Server {
 	t.Helper()
+	store, err := os.MkdirTemp("", "rysh-bus-nats-")
+	if err != nil {
+		t.Fatalf("store dir: %v", err)
+	}
 	srv, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
-		JetStream: true, StoreDir: t.TempDir(),
+		JetStream: true, StoreDir: store,
 	})
 	if err != nil {
+		_ = os.RemoveAll(store)
 		t.Fatalf("NewServer on :%d: %v", port, err)
 	}
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+		removeStore(t, store)
+	})
 	go srv.Start()
 	if !srv.ReadyForConnections(10 * time.Second) {
 		t.Fatalf("nats server on :%d not ready", port)
 	}
-	t.Cleanup(srv.Shutdown)
 	return srv
+}
+
+// removeStore removes a shut-down server's store dir. A failure fails the
+// test, as a TempDir cleanup did, except on Windows, where a file the server
+// left open is locked against deletion: there it retries for a while and then
+// logs the dir it could not remove, since the bus under test holds no store
+// file (the store belongs to this fixture server).
+func removeStore(t *testing.T, dir string) {
+	t.Helper()
+	err := os.RemoveAll(dir)
+	if err == nil {
+		return
+	}
+	if runtime.GOOS != "windows" {
+		t.Errorf("remove NATS store %s: %v", dir, err)
+		return
+	}
+	for deadline := time.Now().Add(10 * time.Second); err != nil && time.Now().Before(deadline); {
+		time.Sleep(200 * time.Millisecond)
+		err = os.RemoveAll(dir)
+	}
+	if err != nil {
+		t.Logf("%s: removal of the fixture NATS store %s (a file is still locked on windows): %v", wintest.NotChecked, dir, err)
+	}
 }
 
 func TestGuestBusSurvivesHostRestart(t *testing.T) {

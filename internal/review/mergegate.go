@@ -46,6 +46,10 @@ type GateInput struct {
 	// LocalHead is the pane's HEAD: the commit the reviewer looked at.
 	LocalHead    string
 	LocalHeadErr error
+	// Security is the SEC-REVIEW scan of the PR's diff; nil when it was not
+	// run. SecurityErr is set when the diff could not be read.
+	Security    *SecScan
+	SecurityErr error
 }
 
 // EvaluateGate is the merge decision over in. Pure: no I/O.
@@ -136,6 +140,23 @@ func EvaluateGate(in GateInput) Gate {
 		add("todos_open", "the review comments could not be read")
 	case len(in.TodosOpen) > 0:
 		add("todos_open", strconv.Itoa(len(in.TodosOpen))+" blocking todo(s) not resolved")
+	}
+
+	// SEC-REVIEW: a class merge.block_on names closes the gate on a finding,
+	// and a scan that did not run or did not finish is never a pass.
+	if r.Err == nil && len(r.BlockOn) > 0 {
+		switch {
+		case in.SecurityErr != nil || in.Security == nil:
+			add("security_unknown", "the pull request's diff could not be scanned (merge.block_on)")
+		case in.Security.Capped:
+			add("security_unknown", "the security scan stopped at "+strconv.Itoa(MaxSecFindings)+" findings; not every line was scanned")
+		default:
+			for _, c := range r.BlockOn {
+				if n := in.Security.Count(c); n > 0 {
+					add("security_"+c, strconv.Itoa(n)+" "+strings.ReplaceAll(c, "_", " ")+" finding(s) in the diff (merge.block_on)")
+				}
+			}
+		}
 	}
 
 	if r.Err == nil && r.RequireUpToDate {

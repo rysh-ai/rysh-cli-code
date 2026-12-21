@@ -21,7 +21,9 @@ package main
 // through the exact frontmatter format parseHumanoidFile reads.
 
 import (
+	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +81,8 @@ func assistantPresets() []assistantPreset {
 			Note: "bot token, no QR — easiest personal path; a bot, not your personal account"},
 		{Channel: "discord", Label: "Discord",
 			Note: "bot token over the Gateway websocket; no QR"},
+		{Channel: "email", Label: "Email",
+			Note: "IMAP + SMTP mailbox with an app password; answers mail from your own address that passes DMARC"},
 		{Channel: "whatsapp", Label: "WhatsApp",
 			Note: "Cloud API credentials (a business number); the personal-number QR path needs the WS2 plugin"},
 		{Channel: "signal", Label: "Signal",
@@ -169,6 +173,11 @@ func ownerContactHint(channel string) ownerHint {
 			Where: "LINE Developers console → your channel → Basic settings → Your user ID",
 			Label: "your LINE user ID",
 		}
+	case "email":
+		return ownerHint{
+			What:  "your own e-mail address, the bare address only (e.g. you@example.com) — NOT \"Name <you@example.com>\"",
+			Label: "your e-mail address",
+		}
 	case "imessage":
 		return ownerHint{
 			What:  "your iMessage handle — the Apple ID email or phone your messages come from",
@@ -188,6 +197,18 @@ func buildAssistantSkill(providerName, model, channel string, fields []credField
 	var allowlist []string
 	if owner = strings.TrimSpace(owner); owner != "" {
 		allowlist = []string{owner}
+	}
+	if channel == "email" {
+		if err := checkAssistantEmail(fields, values, owner); err != nil {
+			return "", err
+		}
+	}
+	if channel == "whatsapp" && owner != "" {
+		id, err := whatsAppOwnerID(owner)
+		if err != nil {
+			return "", err
+		}
+		allowlist = []string{id}
 	}
 	if channel == "discord" {
 		// Refuse a channel name here, at setup, instead of writing an
@@ -232,6 +253,29 @@ func buildAssistantSkill(providerName, model, channel string, fields []credField
 		Allowlist:     allowlist, // allowlist = the owner ONLY (WS3 gate active by construction)
 		Body:          assistantSystemPrompt,
 	})
+}
+
+// whatsAppOwnerID turns the owner's number into the id Meta gives the sender
+// (wa_id: the international number in digits, no "+"). The allowlist gate
+// compares sender ids byte for byte, so a "+44…" seed never admits the owner's
+// own "44…" message. Spaces, dashes, dots and brackets are dropped; anything
+// else that is not a digit is refused.
+func whatsAppOwnerID(owner string) (string, error) {
+	s := strings.TrimPrefix(strings.TrimSpace(owner), "+")
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '.' || r == '(' || r == ')':
+		default:
+			return "", fmt.Errorf("--owner %q is not a WhatsApp number: give it in international format, e.g. +15550100", owner)
+		}
+	}
+	if n := b.Len(); n < 8 || n > 15 {
+		return "", fmt.Errorf("--owner %q is not a WhatsApp number: an international number has 8 to 15 digits, e.g. +15550100", owner)
+	}
+	return b.String(), nil
 }
 
 // assistantScaffoldAutoApprove is the auto_approve value `rysh assistant`
@@ -331,4 +375,36 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 `, sessionName, exe, sessionName, workDir)
+}
+
+// assistantCredFields is the credential field list `rysh assistant` collects
+// for a preset: the shared channelCredFields set, plus authserv_id for email
+// (MAIL-IN). An assistant runs tools for whoever it answers, so its email
+// contact must check senders: with authserv_id set, a mail is admitted only
+// when the receiving server's own topmost Authentication-Results header shows
+// dmarc=pass for the From domain (docs/email-approvals.md).
+func assistantCredFields(channel string) []credField {
+	fields := channelCredFields(channel)
+	if channel == "email" {
+		fields = append(fields, credField{Key: "authserv_id",
+			Label:   "your provider's authserv-id (first word after Authentication-Results: in a received mail; Gmail: mx.google.com)",
+			Default: "mx.google.com", InEmailConfig: true})
+	}
+	return fields
+}
+
+// checkAssistantEmail refuses, at setup, an email profile the gate could not
+// hold: the owner must be one bare address (the gate compares the From
+// addr-spec byte for byte, so "Name <a@b>" never matches), and authserv_id
+// must be set, or a From line alone would reach an assistant that runs tools.
+func checkAssistantEmail(fields []credField, values []string, owner string) error {
+	if a, err := mail.ParseAddress(owner); err != nil || a.Name != "" || a.Address != owner {
+		return fmt.Errorf("the email owner must be one bare address like you@example.com, got %q", owner)
+	}
+	for i, f := range fields {
+		if f.Key == "authserv_id" && i < len(values) && strings.TrimSpace(values[i]) != "" {
+			return nil
+		}
+	}
+	return errors.New("the email assistant needs authserv_id (your provider's Authentication-Results name; Gmail: mx.google.com), so only mail that passes DMARC is answered (docs/email-approvals.md)")
 }

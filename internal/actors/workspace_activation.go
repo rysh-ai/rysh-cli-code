@@ -107,8 +107,21 @@ func (w *WorkspaceActor) activationServerVar(scopes []string) (string, secretSou
 // noteAgentStarted runs on the actor whenever the daemon starts an agent in a
 // pane. It returns why nothing is sent, or "" when a report went off — at
 // most one try per server per daemon process; the marker file makes it once
-// per user for good.
+// per user for good. A pane an onboarding template opened (markTemplatePane)
+// also sends that template's word, once, at this same point (ONBOARD-2 C3).
 func (w *WorkspaceActor) noteAgentStarted(paneID string) string {
+	name := w.templatePanes[paneID]
+	delete(w.templatePanes, paneID)
+	why := w.noteActivation(paneID, "")
+	if name != "" {
+		w.noteActivation(paneID, name)
+	}
+	return why
+}
+
+// noteActivation sends agent_pane (template "") or template's word, under
+// every A1 rule; it returns why nothing is sent.
+func (w *WorkspaceActor) noteActivation(paneID, template string) string {
 	if !w.cfg.ActivationReport {
 		return "activation_report is off"
 	}
@@ -123,7 +136,11 @@ func (w *WorkspaceActor) noteAgentStarted(paneID string) string {
 	if err != nil {
 		return "the server URL does not parse"
 	}
-	if w.activationTried[origin] {
+	tried := origin
+	if template != "" {
+		tried = origin + " template:" + template
+	}
+	if w.activationTried[tried] {
 		return "already tried in this process"
 	}
 	rep := w.activationReporter
@@ -137,16 +154,20 @@ func (w *WorkspaceActor) noteAgentStarted(paneID string) string {
 	if w.activationTried == nil {
 		w.activationTried = map[string]bool{}
 	}
-	w.activationTried[origin] = true
+	w.activationTried[tried] = true
 	w.activationWG.Add(1)
 	go func() {
 		defer w.activationWG.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), activationTimeout)
 		defer cancel()
-		out, err := rep.ReportAgentPane(ctx, conn)
+		report := func() (activation.Outcome, error) { return rep.ReportAgentPane(ctx, conn) }
+		if template != "" {
+			report = func() (activation.Outcome, error) { return rep.ReportTemplate(ctx, conn, template) }
+		}
+		out, err := report()
 		switch out {
 		case activation.Recorded:
-			slog.Info("activation: first agent pane reported", "server", origin)
+			slog.Info("activation: reported", "server", origin, "template", template)
 		case activation.Refused, activation.BadURL:
 			// Once: this server is not tried again until the daemon restarts.
 			slog.Warn("activation: the server refused the report", "server", origin, "outcome", out.String(), "err", err)

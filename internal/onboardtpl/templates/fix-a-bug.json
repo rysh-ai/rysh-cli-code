@@ -1,0 +1,11 @@
+{
+  "name": "fix-a-bug",
+  "title": "Fix a bug",
+  "panes": [
+    {
+      "agent": "claude",
+      "prompt": "You are in a fresh git worktree, so nothing here touches your main checkout. Ask me which bug to fix, then: reproduce it with a failing test, fix it, run the tests, and show me the diff before you commit.",
+      "worktree": true
+    }
+  ]
+}

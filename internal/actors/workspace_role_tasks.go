@@ -12,18 +12,14 @@ package actors
 
 import (
 	"fmt"
-	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"gopkg.in/yaml.v3"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/cron"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
-	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 )
 
 const (
@@ -42,64 +38,17 @@ type roleTaskJob struct {
 	name, role, schedule, tz, input string
 }
 
-// readRoleTasks reads the role tasks of every humanoid skill file under
-// <rysh dir>/humanoids. Only the frontmatter's name and role block are read:
-// nothing is expanded, so the scheduler never resolves a secret.
+// readRoleTasks reads the role tasks of the session's humanoid skill files.
 func (w *WorkspaceActor) readRoleTasks() (jobs []roleTaskJob, ok bool) {
 	ryshDir := w.cfg.RyshDir
 	if ryshDir == "" {
 		ryshDir = filepath.Join(w.cfg.WorkingDirectory, ".rysh")
 	}
-	dir := filepath.Join(ryshDir, "humanoids")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, os.IsNotExist(err)
+	all, ok := ReadRoleTasks(ryshDir)
+	for _, j := range all {
+		jobs = append(jobs, roleTaskJob{name: j.Name, role: j.Role, schedule: j.Schedule, tz: j.Timezone, input: j.Input})
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name(), "SKILL.md"))
-		if err != nil {
-			continue
-		}
-		fmRaw, _, found := splitFrontmatter(string(data))
-		if !found {
-			continue
-		}
-		var fm struct {
-			Name string            `yaml:"name"`
-			Role *msg.HumanoidRole `yaml:"role"`
-		}
-		if yaml.Unmarshal([]byte(fmRaw), &fm) != nil || fm.Role == nil {
-			continue
-		}
-		role := fm.Name
-		if role == "" {
-			role = e.Name()
-		}
-		n := 0
-		for _, t := range fm.Role.Tasks {
-			if n == roleTasksMax {
-				slog.Warn("role tasks: over the cap, the rest are not scheduled", "role", role, "max", roleTasksMax)
-				break
-			}
-			name := roleJobPrefix + role + "-" + t.Name
-			prompt := tools.CleanLine(t.Prompt, roleTaskPromptMax)
-			if prompt == "" {
-				slog.Warn("role tasks: task has no prompt", "role", role, "task", t.Name)
-				continue
-			}
-			input := "[task " + t.Name + "] " + prompt
-			if err := cron.Validate(name, t.Schedule, t.Timezone, input); err != nil {
-				slog.Warn("role tasks: task not scheduled", "role", role, "task", t.Name, "err", err)
-				continue
-			}
-			jobs = append(jobs, roleTaskJob{name: name, role: role, schedule: t.Schedule, tz: t.Timezone, input: input})
-			n++
-		}
-	}
-	return jobs, true
+	return jobs, ok
 }
 
 // syncRoleTasks upserts a job per role task and removes the role jobs whose

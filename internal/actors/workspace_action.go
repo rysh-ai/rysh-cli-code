@@ -40,6 +40,9 @@ var actionDefaults = map[string]string{
 func loadActionPrompt(ryshDir, name string) (string, error) {
 	def, ok := actionDefaults[name]
 	if !ok {
+		def, ok = reviewActionDefaults[name]
+	}
+	if !ok {
 		return "", fmt.Errorf("unknown action %q (actions: %s)", name, strings.Join(actionNames(), ", "))
 	}
 	dir := filepath.Join(ryshDir, "actions")
@@ -105,6 +108,11 @@ func (w *WorkspaceActor) handleActionCommand(out *strings.Builder, paneID string
 		return nil
 	}
 	name := args[0]
+	if _, ok := reviewActionDefaults[name]; ok {
+		err := fmt.Errorf("%s is sent by ##review pr <n> to the reviewer it starts, not by ##action (##action path %s edits it)", name, name)
+		fmt.Fprintf(out, "##action: %v\n", err)
+		return err
+	}
 	target := paneID
 	if len(args) > 1 {
 		target = args[1]

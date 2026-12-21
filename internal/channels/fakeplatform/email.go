@@ -49,6 +49,9 @@ type EmailSend struct {
 // Email is the fake provider. Account is the mailbox's own address.
 type Email struct {
 	Account string
+	// UIDValidity is the INBOX UIDVALIDITY, answered when a STATUS asks for
+	// it (0 = 1). A change tells a client its saved UIDs no longer apply.
+	UIDValidity int
 	// Stamp, when set, makes the fake behave like a provider that stamps
 	// every incoming mail: a mail delivered without Top header lines gets
 	// "Authentication-Results: <Stamp>; dmarc=pass header.from=<its domain>"
@@ -85,6 +88,13 @@ func NewEmail(account string) *Email {
 		}
 	}()
 	return f
+}
+
+// SetUIDValidity changes the INBOX UIDVALIDITY (a rebuilt mailbox).
+func (f *Email) SetUIDValidity(v int) {
+	f.mu.Lock()
+	f.UIDValidity = v
+	f.mu.Unlock()
 }
 
 // SMTPPort is the fake SMTP server's port on 127.0.0.1.
@@ -292,6 +302,14 @@ func (f *Email) serveIMAP(conn net.Conn) {
 			n := f.count()
 			announced = n
 			resp = fmt.Sprintf("* %d EXISTS\r\n* OK [UIDNEXT %d]\r\n%s OK [READ-ONLY] done\r\n", n, n+1, tag)
+		case strings.HasPrefix(u, "STATUS") && strings.Contains(u, "UIDVALIDITY"):
+			f.mu.Lock()
+			v := f.UIDValidity
+			f.mu.Unlock()
+			if v == 0 {
+				v = 1
+			}
+			resp = fmt.Sprintf("* STATUS INBOX (UIDNEXT %d UIDVALIDITY %d)\r\n%s OK done\r\n", f.count()+1, v, tag)
 		case strings.HasPrefix(u, "STATUS"):
 			resp = fmt.Sprintf("* STATUS INBOX (UIDNEXT %d)\r\n%s OK done\r\n", f.count()+1, tag)
 		case strings.HasPrefix(u, "IDLE"):
@@ -369,14 +387,26 @@ func (f *Email) search(criteria string) string {
 			hi = lo
 		}
 	}
+	// SUBJECT "x" (the read-only guard's tag screen): a case-insensitive substring.
+	var subject string
+	if i := strings.Index(strings.ToUpper(criteria), `SUBJECT "`); i >= 0 {
+		rest := criteria[i+len(`SUBJECT "`):]
+		if j := strings.IndexByte(rest, '"'); j >= 0 {
+			subject = strings.ToLower(rest[:j])
+		}
+	}
 	f.mu.Lock()
 	n := len(f.inbox)
+	inbox := append([]EmailMsg(nil), f.inbox...)
 	f.mu.Unlock()
 	if hi == -1 {
 		hi = n
 	}
 	var b strings.Builder
 	for uid := lo; uid >= 1 && uid <= hi && uid <= n; uid++ {
+		if subject != "" && !strings.Contains(strings.ToLower(inbox[uid-1].Subject), subject) {
+			continue
+		}
 		fmt.Fprintf(&b, " %d", uid)
 	}
 	return b.String()
@@ -392,6 +422,12 @@ func (f *Email) fetch(tag, rest string) string {
 	}
 	m := f.inbox[uid-1]
 	f.mu.Unlock()
+	if strings.Contains(strings.ToUpper(rest), "HEADER.FIELDS (FROM SUBJECT)") {
+		// The read-only guard's sender screen (email_guard.go).
+		scr := fmt.Sprintf("From: %s\r\nSubject: %s\r\n\r\n", m.From, m.Subject)
+		return fmt.Sprintf("* %d FETCH (UID %d FLAGS () BODY[HEADER.FIELDS (FROM SUBJECT)] {%d}\r\n%s)\r\n%s OK FETCH done\r\n",
+			uid, uid, len(scr), scr, tag)
+	}
 	hdr := ""
 	for _, h := range m.Top {
 		hdr += h + "\r\n"

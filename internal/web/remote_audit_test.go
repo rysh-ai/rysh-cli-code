@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // Design 119 S1 audit (R-7): one JSON line per event, owner-only, rotating at
@@ -43,8 +46,8 @@ func TestRemoteAuditWritesOwnerOnlyJSONLines(t *testing.T) {
 	if len(lines) != 1 || lines[0]["device"] != "d-1" || lines[0]["action"] != "connect" || lines[0]["time"] == "" {
 		t.Fatalf("lines = %v", lines)
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("audit mode %v", fi.Mode().Perm())
+	if !ownerOnly(t, path) {
+		t.Fatalf("audit %s is not owner-only (want 0600)", path)
 	}
 }
 
@@ -61,7 +64,7 @@ func TestRemoteAuditRotatesKeepingFive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s missing: %v", base+n, err)
 		}
-		if fi.Mode().Perm() != 0o600 || fi.Size() > 400 {
+		if !ownerOnly(t, base+n) || fi.Size() > 400 {
 			t.Fatalf("%s mode %v size %d", base+n, fi.Mode().Perm(), fi.Size())
 		}
 	}
@@ -99,4 +102,19 @@ func TestRemoteAuditIsOneWriterPerDir(t *testing.T) {
 	if newRemoteAudit(dir) == newRemoteAudit(t.TempDir()) {
 		t.Fatal("two rysh dirs share one writer")
 	}
+}
+
+// ownerOnly reports whether path is readable by its owner alone: mode 0600 on
+// unix, and on Windows (no mode bits) privfile's DACL check (15262 LOW-1).
+func ownerOnly(t *testing.T, path string) bool {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := privfile.Check(path); err != nil {
+			t.Logf("%s: %v", path, err)
+			return false
+		}
+		return true
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().Perm() == 0o600
 }

@@ -62,35 +62,55 @@ type Spec struct {
 	DoneState  string `json:"done_state,omitempty"`  // Linear/Jira state for --state
 	// SC-E5: post "an agent started" on the ticket when the trigger fires.
 	Ack bool `json:"ack,omitempty"`
+	// TICKET-ASSIGN: the rysh user whose assignment starts the agent (GitHub
+	// login, Linear user id, Jira account id); instead of Label.
+	Assignee string `json:"assignee,omitempty"`
 }
 
 var (
 	sourceActions = map[string][]string{
-		SourceGitHubIssues: {"opened", "reopened", "labeled"},
+		SourceGitHubIssues: {"opened", "reopened", "labeled", "assigned"},
 		SourceLinear:       {"create", "update"},
 		SourceJira:         {"created", "updated"},
 		SourceGitLabIssues: {"open", "reopen", "update"},
+		// Forgejo's label_updated carries the issue's labels, not the one
+		// added: it fires on any label change while the label is on.
+		SourceForgejoIssues: {"opened", "reopened", "label_updated", "assigned"},
+		SourceAzureDevOps:   {"created", "updated"},
 	}
 	defaultActions = map[string][]string{
-		SourceGitHubIssues: {"labeled"},
-		SourceLinear:       {"create", "update"},
-		SourceJira:         {"created", "updated"},
-		SourceGitLabIssues: {"open", "update"},
+		SourceGitHubIssues:  {"labeled"},
+		SourceLinear:        {"create", "update"},
+		SourceJira:          {"created", "updated"},
+		SourceGitLabIssues:  {"open", "update"},
+		SourceForgejoIssues: {"opened", "label_updated"},
+		SourceAzureDevOps:   {"created", "updated"},
 	}
 	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
 	teamPattern     = regexp.MustCompile(`^[A-Za-z0-9]{1,10}$`)
 	linearIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{1,10}-[0-9]{1,9}$`)
+	// TICKET-ASSIGN: who --assignee names, per source.
+	assigneePatterns = map[string]*regexp.Regexp{
+		SourceGitHubIssues:  regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`),                                               // login
+		SourceLinear:        regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`), // user id
+		SourceJira:          regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:-]{0,127}$`),                                             // account id
+		SourceForgejoIssues: forgejoLoginPattern,
+	}
+	assigneeKinds = map[string]string{SourceGitHubIssues: "a GitHub login", SourceLinear: "a Linear user id", SourceJira: "a Jira account id", SourceForgejoIssues: "a Forgejo login"}
 )
 
 // Sources lists the ticket sources, for usage text.
 func Sources() []string {
-	return []string{SourceGitHubIssues, SourceLinear, SourceJira, SourceGitLabIssues}
+	return []string{SourceGitHubIssues, SourceLinear, SourceJira, SourceGitLabIssues, SourceForgejoIssues, SourceAzureDevOps}
 }
 
 // Actions is the list of actions the trigger fires on.
 func (s Spec) Actions() []string {
 	if len(s.On) > 0 {
 		return s.On
+	}
+	if (s.Source == SourceGitHubIssues || s.Source == SourceForgejoIssues) && s.Assignee != "" {
+		return []string{"assigned"}
 	}
 	return defaultActions[s.Source]
 }
@@ -100,7 +120,8 @@ func (s Spec) Actions() []string {
 // GitHub Issues needs a label: on a public repository anyone may open an
 // issue, and only people with triage rights may label one, so the label is
 // what decides who can start the agent. Linear's update events need one too,
-// or every edit of every issue would fire.
+// or every edit of every issue would fire. --assignee takes the label's place:
+// assigning an issue takes the same rights in the tracker as labelling it.
 func (s Spec) Validate() error {
 	allowed, ok := sourceActions[s.Source]
 	if !ok {
@@ -114,36 +135,46 @@ func (s Spec) Validate() error {
 	if s.Label != "" && (utf8.RuneCountInString(s.Label) > 50 || strings.IndexFunc(s.Label, unsafeRune) >= 0) {
 		return errors.New("--label must be at most 50 printable characters")
 	}
+	if s.Label != "" && s.Assignee != "" {
+		return errors.New("use --label or --assignee, not both (make two triggers for both)")
+	}
+	if slices.Contains(s.Actions(), "assigned") && s.Assignee == "" {
+		return errors.New("--on assigned needs --assignee <login>")
+	}
 	// Each filter belongs to the sources that have it.
 	for _, f := range []struct {
 		flag, val string
 		sources   []string
 	}{
-		{"--repo", s.Repo, []string{SourceGitHubIssues, SourceGitLabIssues}},
+		{"--repo", s.Repo, []string{SourceGitHubIssues, SourceGitLabIssues, SourceForgejoIssues, SourceAzureDevOps}},
 		{"--team", s.Team, []string{SourceLinear}},
-		{"--site", s.Site, []string{SourceJira, SourceGitLabIssues}},
+		{"--site", s.Site, []string{SourceJira, SourceGitLabIssues, SourceForgejoIssues, SourceAzureDevOps}},
 		{"--project", s.Project, []string{SourceJira}},
 		{"--auth", s.Auth, []string{SourceGitLabIssues}},
 		{"--done-state", s.DoneState, []string{SourceLinear, SourceJira}},
+		{"--assignee", s.Assignee, []string{SourceGitHubIssues, SourceLinear, SourceJira, SourceForgejoIssues}},
 	} {
 		if f.val != "" && !slices.Contains(f.sources, s.Source) {
 			return fmt.Errorf("%s is for %s", f.flag, strings.Join(f.sources, " and "))
 		}
 	}
 	switch s.Source {
-	case SourceGitHubIssues, SourceGitLabIssues, SourceJira:
+	case SourceGitHubIssues, SourceGitLabIssues, SourceJira, SourceForgejoIssues, SourceAzureDevOps:
 		// Opening an issue may be open to anyone (a public repository, a
 		// service desk); labelling one takes rights in the tracker.
-		if s.Label == "" {
-			return fmt.Errorf("%s needs --label <name>: only people with rights in the tracker can label an issue, so the label decides who starts the agent", s.Source)
+		if s.Label == "" && s.Assignee == "" {
+			return fmt.Errorf("%s needs --label <name> or --assignee <user>: only people with rights in the tracker can label or assign an issue, so that decides who starts the agent", s.Source)
 		}
 	case SourceLinear:
-		if slices.Contains(s.Actions(), "update") && s.Label == "" {
-			return errors.New("linear needs --label <name> to fire on updates (or --on create)")
+		if slices.Contains(s.Actions(), "update") && s.Label == "" && s.Assignee == "" {
+			return errors.New("linear needs --label <name> or --assignee <user id> to fire on updates (or --on create)")
 		}
 	}
+	if s.Assignee != "" && !assigneePatterns[s.Source].MatchString(s.Assignee) {
+		return fmt.Errorf("--assignee %q is not %s", s.Assignee, assigneeKinds[s.Source])
+	}
 	switch {
-	case s.Source == SourceGitHubIssues && s.Repo != "" && !repoPattern.MatchString(s.Repo):
+	case (s.Source == SourceGitHubIssues || s.Source == SourceForgejoIssues) && s.Repo != "" && !repoPattern.MatchString(s.Repo):
 		return fmt.Errorf("--repo %q is not owner/repo", s.Repo)
 	case s.Source == SourceGitLabIssues && s.Repo != "" && !validGitLabPath(s.Repo):
 		return fmt.Errorf("--repo %q is not a GitLab group/project path", s.Repo)
@@ -151,6 +182,10 @@ func (s Spec) Validate() error {
 		return fmt.Errorf("--team %q is not a Linear team key", s.Team)
 	case s.Source == SourceJira && !hostPattern.MatchString(s.Site):
 		return fmt.Errorf("jira needs --site <host> (e.g. acme.atlassian.net, no scheme or path); got %q", s.Site)
+	case s.Source == SourceAzureDevOps && (!repoPattern.MatchString(s.Repo) || !noDotSegments(s.Repo)):
+		return fmt.Errorf("azure-devops needs --repo <organization>/<project>; got %q", s.Repo)
+	case s.Source == SourceForgejoIssues && !hostPattern.MatchString(s.Site):
+		return fmt.Errorf("forgejo-issues needs --site <host> (e.g. codeberg.org, no scheme or path); got %q", s.Site)
 	case s.Site != "" && !hostPattern.MatchString(s.Site):
 		return fmt.Errorf("--site %q is not a host (no scheme or path)", s.Site)
 	case s.Project != "" && !jiraProjectPattern.MatchString(s.Project):
@@ -179,10 +214,15 @@ type ghLabel struct {
 	Name string `json:"name"`
 }
 
+type ghUser struct {
+	Login string `json:"login"`
+}
+
 type ghIssueEvent struct {
-	Action string   `json:"action"`
-	Label  *ghLabel `json:"label"`
-	Issue  *struct {
+	Action   string   `json:"action"`
+	Label    *ghLabel `json:"label"`
+	Assignee *ghUser  `json:"assignee"`
+	Issue    *struct {
 		Number int    `json:"number"`
 		Title  string `json:"title"`
 		URL    string `json:"html_url"`
@@ -191,6 +231,7 @@ type ghIssueEvent struct {
 		} `json:"user"`
 		AuthorAssociation string    `json:"author_association"`
 		Labels            []ghLabel `json:"labels"`
+		Assignees         []ghUser  `json:"assignees"`
 	} `json:"issue"`
 	Repository struct {
 		FullName string `json:"full_name"`
@@ -210,6 +251,8 @@ var trustedAssociations = []string{"OWNER", "MEMBER", "COLLABORATOR"}
 // added), and when the person who acted is the issue's own author, they must
 // be an owner, member or collaborator. An issue template that labels an
 // outsider's issue therefore does not fire; a maintainer labelling it does.
+// With --assignee the same holds for the user: the one just assigned, or on
+// the issue for opened/reopened.
 func MatchGitHub(s Spec, event string, body []byte) (*Ticket, string) {
 	if event != "issues" {
 		return nil, fmt.Sprintf("event %q is not issues", orNone(event))
@@ -224,11 +267,20 @@ func MatchGitHub(s Spec, event string, body []byte) (*Ticket, string) {
 	if s.Repo != "" && !strings.EqualFold(s.Repo, ev.Repository.FullName) {
 		return nil, "other repository"
 	}
-	if ev.Action == "labeled" {
+	switch {
+	case s.Assignee != "" && ev.Action == "assigned":
+		if ev.Assignee == nil || !strings.EqualFold(ev.Assignee.Login, s.Assignee) {
+			return nil, "assigned to another user"
+		}
+	case s.Assignee != "":
+		if !slices.ContainsFunc(ev.Issue.Assignees, func(u ghUser) bool { return strings.EqualFold(u.Login, s.Assignee) }) {
+			return nil, "the issue is not assigned to the user"
+		}
+	case ev.Action == "labeled":
 		if ev.Label == nil || !strings.EqualFold(ev.Label.Name, s.Label) {
 			return nil, "another label was added"
 		}
-	} else if !slices.ContainsFunc(ev.Issue.Labels, func(l ghLabel) bool { return strings.EqualFold(l.Name, s.Label) }) {
+	case !slices.ContainsFunc(ev.Issue.Labels, func(l ghLabel) bool { return strings.EqualFold(l.Name, s.Label) }):
 		return nil, "the issue does not carry the label"
 	}
 	if ev.Sender.Login == "" || ev.Sender.Login == ev.Issue.User.Login {
@@ -270,15 +322,18 @@ type linEvent struct {
 		Team       struct {
 			Key string `json:"key"`
 		} `json:"team"`
-		Labels   []linLabel `json:"labels"`
-		LabelIDs []string   `json:"labelIds"`
+		Labels     []linLabel `json:"labels"`
+		LabelIDs   []string   `json:"labelIds"`
+		AssigneeID string     `json:"assigneeId"`
 	} `json:"data"`
 	UpdatedFrom map[string]json.RawMessage `json:"updatedFrom"`
 }
 
 // MatchLinear decides whether a verified Linear delivery fires: an Issue event
 // whose action is on the spec, in the team if one is set; a create must carry
-// the label (when one is set), an update must have just added it.
+// the label (when one is set), an update must have just added it. With
+// --assignee: a create assigned to the user, or an update that just assigned
+// it to them (updatedFrom carries the previous assigneeId).
 func MatchLinear(s Spec, body []byte) (*Ticket, string) {
 	var ev linEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
@@ -299,12 +354,26 @@ func MatchLinear(s Spec, body []byte) (*Ticket, string) {
 			labelID = l.ID
 		}
 	}
-	switch ev.Action {
-	case "create":
+	switch {
+	case s.Assignee != "":
+		if !strings.EqualFold(ev.Data.AssigneeID, s.Assignee) {
+			return nil, "the issue is not assigned to the user"
+		}
+		if ev.Action == "update" {
+			raw, changed := ev.UpdatedFrom["assigneeId"]
+			var before *string
+			if !changed || json.Unmarshal(raw, &before) != nil {
+				return nil, "the assignee did not change"
+			}
+			if before != nil && strings.EqualFold(*before, s.Assignee) {
+				return nil, "the user was not just assigned"
+			}
+		}
+	case ev.Action == "create":
 		if s.Label != "" && labelID == "" {
 			return nil, "the issue does not carry the label"
 		}
-	case "update":
+	case ev.Action == "update":
 		raw, changed := ev.UpdatedFrom["labelIds"]
 		var before []string
 		if !changed || json.Unmarshal(raw, &before) != nil {
@@ -426,15 +495,21 @@ func (t *Ticket) Summary() string {
 		return "jira " + clean(t.Ref, 30)
 	case SourceGitLabIssues:
 		return "gitlab " + clean(t.Where+t.Ref, 200)
+	case SourceForgejoIssues:
+		return "forgejo " + clean(t.Where+t.Ref, 120)
+	case SourceAzureDevOps:
+		return "azure " + clean(t.Where+t.Ref, 120)
 	}
 	return "github " + clean(t.Where+t.Ref, 120)
 }
 
 var sourceNames = map[string]string{
-	SourceGitHubIssues: "GitHub Issues",
-	SourceLinear:       "Linear",
-	SourceJira:         "Jira",
-	SourceGitLabIssues: "GitLab Issues",
+	SourceGitHubIssues:  "GitHub Issues",
+	SourceLinear:        "Linear",
+	SourceJira:          "Jira",
+	SourceGitLabIssues:  "GitLab Issues",
+	SourceForgejoIssues: "Forgejo Issues",
+	SourceAzureDevOps:   "Azure DevOps",
 }
 
 func orNone(s string) string {

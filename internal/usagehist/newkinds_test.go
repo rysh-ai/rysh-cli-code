@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // T3-6b: Pi, Grok Build and Muse Code keep their own usage records; each is
@@ -264,7 +266,7 @@ func TestNewHarnessesFollowTheSymlinkAndWindowRules(t *testing.T) {
 
 func TestDefaultOptionsFindTheNewHarnesses(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	wintest.SetHome(t, home) // Windows: os.UserHomeDir reads USERPROFILE (G10 r5)
 	for _, k := range []string{"PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR", "GROK_HOME", "XDG_DATA_HOME"} {
 		t.Setenv(k, "")
 	}
@@ -276,11 +278,12 @@ func TestDefaultOptionsFindTheNewHarnesses(t *testing.T) {
 	t.Setenv("PI_CODING_AGENT_DIR", "/pa")
 	t.Setenv("GROK_HOME", "/gh")
 	t.Setenv("XDG_DATA_HOME", "/xd")
-	if o = DefaultOptions(); o.PiDir != "/pa/sessions" || o.GrokDir != "/gh/sessions" || o.MuseDir != "/xd/muse/sessions" {
+	if o = DefaultOptions(); o.PiDir != filepath.Join("/pa", "sessions") || o.GrokDir != filepath.Join("/gh", "sessions") ||
+		o.MuseDir != filepath.Join("/xd", "muse", "sessions") {
 		t.Fatalf("env: pi %q grok %q muse %q", o.PiDir, o.GrokDir, o.MuseDir)
 	}
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "/ps")
-	if o = DefaultOptions(); o.PiDir != "/ps" {
+	if o = DefaultOptions(); o.PiDir != filepath.Clean("/ps") {
 		t.Fatalf("session dir: pi %q", o.PiDir)
 	}
 }

@@ -3,12 +3,17 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/skills"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Row SK: `rysh skills status|install|update|remove` and the daemon's
@@ -20,7 +25,7 @@ func skillsHome(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", h)
+	wintest.SetHome(t, h)
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("RYSH_NO_SKILLS", "")
 	t.Setenv("RYSH_SKILLS_DIR", "")
@@ -35,10 +40,36 @@ func skillsHome(t *testing.T) string {
 	return h
 }
 
+// skillsRefusedOnWindows is the Windows half of the skills tests (WIN-T r6):
+// there every skills write is refused (skills.ErrUnsupported) and nothing may
+// be written under h. It checks exactly that; the install path itself is
+// NOT CHECKED on windows. err nil means the caller has no error to give.
+func skillsRefusedOnWindows(t *testing.T, err error, h string) {
+	t.Helper()
+	if err != nil && !errors.Is(err, skills.ErrUnsupported) {
+		t.Fatalf("on windows: err %v, want skills.ErrUnsupported", err)
+	}
+	_ = filepath.WalkDir(h, func(p string, d fs.DirEntry, werr error) error {
+		if werr == nil && !d.IsDir() {
+			t.Errorf("on windows the refused skills write left %s", p)
+		}
+		return nil
+	})
+	t.Logf("%s: the skills install itself (the product refuses it there; the refusal is checked)", wintest.NotChecked)
+}
+
 func TestSkillsCmdInstallStatusRemove(t *testing.T) {
 	h := skillsHome(t)
 	var out strings.Builder
-	if err := runSkillsCmd(config.Config{SkillsInstall: true}, []string{"skills", "install"}, &out); err != nil {
+	err := runSkillsCmd(config.Config{SkillsInstall: true}, []string{"skills", "install"}, &out)
+	if runtime.GOOS == "windows" {
+		if err == nil {
+			t.Fatal("on windows: install gave no error, want skills.ErrUnsupported")
+		}
+		skillsRefusedOnWindows(t, err, h)
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{".claude/skills/rysh-fleet/SKILL.md", ".codex/skills/rysh-peer/SKILL.md", ".claude/skills/rysh/.rysh-managed"} {
@@ -78,7 +109,12 @@ func TestSkillsCmdInstallStatusRemove(t *testing.T) {
 func TestSkillsCmdUpdateDoesNotCreateRoots(t *testing.T) {
 	h := skillsHome(t)
 	var out strings.Builder
-	if err := runSkillsCmd(config.Config{SkillsInstall: true}, []string{"skills", "update"}, &out); err != nil {
+	err := runSkillsCmd(config.Config{SkillsInstall: true}, []string{"skills", "update"}, &out)
+	if runtime.GOOS == "windows" {
+		skillsRefusedOnWindows(t, err, h)
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(h, ".claude")); err == nil {
@@ -97,6 +133,13 @@ func TestAutoInstallSkillsAtDaemonStart(t *testing.T) {
 	cfg := config.Config{SkillsInstall: true}
 	autoInstallSkills(cfg, nil)
 	dir := os.Getenv("RYSH_SKILLS_DIR")
+	if runtime.GOOS == "windows" {
+		if dir != "" {
+			t.Fatalf("on windows: RYSH_SKILLS_DIR %q, want unset (nothing installed)", dir)
+		}
+		skillsRefusedOnWindows(t, nil, h)
+		return
+	}
 	if !strings.HasPrefix(dir, filepath.Join(h, ".rysh", "skills")+"/") {
 		t.Fatalf("RYSH_SKILLS_DIR %q", dir)
 	}

@@ -189,6 +189,9 @@ func NewPushSink(store *SubscriptionStore, conn PushConn) *PushSink {
 
 func (s *PushSink) Name() string { return "push" }
 
+// Takes reports whether the sink sends event (eventTaker).
+func (s *PushSink) Takes(event string) bool { return event != EventHealth }
+
 type pushSendDoc struct {
 	Subscription struct {
 		Endpoint string `json:"endpoint"`
@@ -214,6 +217,11 @@ func (s *PushSink) Send(ctx context.Context, a Alert) error {
 // sendCounted is Send plus how many subscriptions took it, were gone or
 // failed; no subscription is errNoSubscriptions (nothing posted).
 func (s *PushSink) sendCounted(ctx context.Context, a Alert) (*Deliveries, error) {
+	// rysh.ai knows the needs_you and done kinds only: a spend alert is not
+	// sent as either (SPEND-ALERT; the server part adds a spend kind).
+	if a.event() == EventSpend {
+		return nil, errQuiet
+	}
 	subs, err := s.store.Load()
 	if err != nil {
 		return nil, err
@@ -222,9 +230,13 @@ func (s *PushSink) sendCounted(ctx context.Context, a Alert) (*Deliveries, error
 		return nil, errNoSubscriptions
 	}
 	kind := "needs_you"
-	if a.event() == EventDone {
+	switch a.event() {
+	case EventDone:
 		kind = "done"
+	case EventDigest:
+		kind = "digest" // the server sends a fixed text and refuses a pane
 	}
+	a = a.forSinks()
 	endpoint := strings.TrimRight(s.conn.URL, "/") + "/api/workspaces/" + url.PathEscape(s.conn.WorkspaceID) + "/push/web/send"
 	var d Deliveries
 	for i, sub := range subs {

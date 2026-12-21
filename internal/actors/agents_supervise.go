@@ -136,8 +136,24 @@ func writeAgentTree(out *strings.Builder, panes []ansaPane, probe func(string) (
 		if role := p.fleetRole(); role != "" {
 			line += "  fleet " + p.fleetName() + " [" + role + "]"
 		}
+		line += agentGovernanceLabel(p, kind)
 		fmt.Fprintln(out, line)
 	}
+}
+
+// agentGovernanceLabel says, for the kinds where it is partial, what rysh
+// governs in the pane (CURSOR-GOV, KIRO-GOV): Cursor and Kiro send their model
+// calls to their own services, so the proxy never meters them, and only a
+// sandboxed pane's shell commands pass rysh's policy.
+func agentGovernanceLabel(p ansaPane, kind string) string {
+	k := nativeAgentKind(kind)
+	if !simpleAgentHookGoverned(k) {
+		return ""
+	}
+	if strings.TrimSpace(p.meta(metaAgentSandbox)) != "" {
+		return "  [model calls not metered; commands checked by rysh policy]"
+	}
+	return "  [model calls not metered; commands not checked: start it with ##" + k + " --sandbox <profile>]"
 }
 
 // handleAgentsCommand is `##agents tree | stop-all`.

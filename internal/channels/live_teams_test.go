@@ -160,9 +160,23 @@ func TestLiveTeamsOutbound(t *testing.T) {
 		t.Fatalf("teams Send (step / xml textFormat): %v", err)
 	}
 
-	t.Logf("Connector API accepted both activities for conversation %s — "+
+	// The approval notice is an Adaptive Card (teams_approval.go, MS-TEAMS T1):
+	// a third shape the Connector validates on its own.
+	card, err := adapter.SendWithID(ctx, OutboundMessage{
+		ThreadID: convID,
+		Content:  "[approval required] LV1 card probe " + nonce,
+		Kind:     OutboundKindApproval,
+	})
+	if err != nil {
+		t.Fatalf("teams SendWithID (approval card): %v", err)
+	}
+	if card.ApprovalToken == "" || card.ID == "" {
+		t.Fatalf("approval card sent but token=%v id=%q — want both reported", card.ApprovalToken != "", card.ID)
+	}
+
+	t.Logf("Connector API accepted all three activities for conversation %s (card activity id %s) — "+
 		"confirm visually in Teams: search the conversation for %q "+
-		"(one plain line and one italic step line)", convID, nonce)
+		"(one plain line, one italic step line and one card with Approve / Reject)", convID, card.ID, nonce)
 }
 
 // TestLiveTeamsInboundRoundTrip is the full P-5 round trip, and it is
@@ -275,6 +289,29 @@ func TestLiveTeamsInboundRoundTrip(t *testing.T) {
 		t.Fatalf("teams Send (reply on the learned serviceUrl): %v", err)
 	}
 	t.Logf("round-trip OK: reply accepted for conversation %s — confirm %q appeared in Teams", convID, nonce)
+
+	// Approval card leg (MS-TEAMS T1/T2): Microsoft delivers the press as a
+	// signed activity, so this too needs the human and the tunnel.
+	card, err := adapter.SendWithID(ctx, OutboundMessage{
+		ThreadID: convID,
+		Content:  "[approval required] LV1 approval probe " + nonce,
+		Kind:     OutboundKindApproval,
+	})
+	if err != nil {
+		t.Fatalf("teams SendWithID (approval card): %v", err)
+	}
+	t.Logf("HUMAN STEP — within the next %s, press Approve on the card %q in Teams", wait, nonce)
+	press := awaitInbound(t, adapter.InboundCh(), wait, func(m InboundMessage) bool {
+		return m.Metadata["approval_card"] == "true"
+	})
+	if press.Metadata["approval_token"] != card.ApprovalToken {
+		t.Fatalf("card press carried another token than the card that was sent")
+	}
+	if press.Content != "yes" || press.ThreadID != convID || press.SenderID != got.SenderID {
+		t.Fatalf("card press = content %q thread %q sender match %v, want yes from the same sender in %s",
+			press.Content, press.ThreadID, press.SenderID == got.SenderID, convID)
+	}
+	t.Logf("approval card OK: Approve press came back as yes with the card's token, same sender and conversation")
 }
 
 // teamsProbeTunnel checks that the public URL actually terminates at this

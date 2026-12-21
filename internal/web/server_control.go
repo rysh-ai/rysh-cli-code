@@ -118,6 +118,11 @@ func (s *Server) registerControlAPI(r gin.IRouter) {
 	api.GET("/panes/:pane/checkpoints", s.handleCheckpointList) // SC-E4
 	api.GET("/archived", s.handleArchivedPanes)                 // ARCH
 	api.GET("/usage-history", s.handleUsageHistory)             // design 096 H-4
+	api.GET("/eval-suites", s.handleEvalSuites)                 // EVAL-DASH
+	api.GET("/email/threads", s.handleEmailThreads)             // EM-CONV b
+	api.GET("/email/threads/:id", s.handleEmailThread)          // EM-CONV b
+	api.GET("/mcp-apps", s.handleMCPAppsList)                   // MCP-APPS
+	api.GET("/issues", s.handleIssuesList)                      // ISSUE-BROWSE
 
 	// --- mutating (control mode only) ---
 	ctl := api.Group("", s.requireControl())
@@ -130,8 +135,15 @@ func (s *Server) registerControlAPI(r gin.IRouter) {
 	ctl.POST("/humanoids/governance", s.handleHumanoidGovernance)
 	ctl.POST("/humanoids/reply-mode", s.handleHumanoidReplyMode)
 	ctl.POST("/panes/:pane/checkpoints/:n/restore", s.handleCheckpointRestore) // SC-E4
+	ctl.POST("/issues/assign", s.handleIssueAssign)                            // ISSUE-BROWSE
 	ctl.POST("/panes/:pane/archive", s.handlePaneArchive)                      // ARCH
 	ctl.POST("/panes/:pane/unarchive", s.handlePaneUnarchive)                  // ARCH
+	ctl.POST("/mcp-apps/open", s.handleMCPAppOpen)                             // MCP-APPS: runs the tool
+	ctl.POST("/mcp-apps/call", s.handleMCPAppCall)                             // MCP-APPS: an open app's own server only
+	ctl.POST("/email/drafts/:humanoid/:id/:action", s.handleEmailDraftAct)     // EM-CONV b: send | discard
+	// TEAM-INSIGHTS: team figures for an admin, read with the daemon's
+	// upstream key, so only in control mode.
+	ctl.GET("/insights", s.handleInsights)
 }
 
 // handleControlStatus reports whether control mode is enabled — the frontend

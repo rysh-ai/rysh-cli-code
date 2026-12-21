@@ -26,8 +26,12 @@ func (w *WorkspaceActor) handleLimit(out *strings.Builder, args []string) error 
 		return w.limitList(out)
 	case "resume":
 		return w.limitResume(out, args[1:])
+	case "rotate":
+		return w.limitRotate(out, args[1:])
+	case "back":
+		return w.limitBack(out, args[1:])
 	}
-	err := fmt.Errorf("##limit: unknown subcommand %q (have: list, resume on|off <pane>)", args[0])
+	err := fmt.Errorf("##limit: unknown subcommand %q (have: list, resume on|off <pane>, rotate <pane> <agents>|off, back <pane>)", args[0])
 	fmt.Fprintf(out, "\n[rysh] %v\n", err)
 	return err
 }
@@ -63,7 +67,7 @@ func (w *WorkspaceActor) limitList(out *strings.Builder) error {
 			if r.Meta[domain.PaneMetaUsageLimitResume] == "on" {
 				resume = "resume on"
 			}
-			lines = append(lines, fmt.Sprintf("  %s  %-12s %-6s %s, %s", shortID(r.ID), name, vendor, reset, resume))
+			lines = append(lines, fmt.Sprintf("  %s  %-12s %-6s %s, %s%s", shortID(r.ID), name, vendor, reset, resume, limitRotateNote(r.Meta)))
 		}
 	}
 	if len(lines) == 0 {
@@ -75,6 +79,7 @@ func (w *WorkspaceActor) limitList(out *strings.Builder) error {
 		fmt.Fprintln(out, l)
 	}
 	fmt.Fprintf(out, "  ##limit resume on <pane>  continue it after the reset\n")
+	fmt.Fprintf(out, "  ##limit rotate <pane> codex  continue it on another agent you use (design 135)\n")
 	return nil
 }
 

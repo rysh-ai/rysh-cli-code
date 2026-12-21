@@ -11,15 +11,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/checkpoint"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
-const checkpointUsage = "usage: ##checkpoint [list [--json]] | save [label] | diff [n] | restore <n> [--json] [--no-tell] | undo [--json] [--no-tell]\n"
+const checkpointUsage = "usage: ##checkpoint [list [--json]] | save [label] | diff [n] | restore <n> [--json] [--no-tell] | undo [--json] [--no-tell] | rewind <n>\n"
 
 // checkpointTimeout bounds one command; a snapshot of a huge tree is the slow
 // case, and the actor goroutine must not wait on it forever.
@@ -32,11 +36,27 @@ func (w *WorkspaceActor) handleCheckpointCommand(out *strings.Builder, paneID st
 		fmt.Fprint(out, "checkpoint: no active pane\n")
 		return errors.New("checkpoint: no active pane")
 	}
+	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "rewind") {
+		fg, _ := w.ansaRouterFor().tr.Probe(paneID)
+		if why := rewindBlocked(fg); why != "" {
+			fmt.Fprintf(out, "checkpoint: %s\n", why)
+			return errors.New("checkpoint: " + why)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkpointTimeout)
 	defer cancel()
 	res, err := runCheckpointCommandResult(ctx, out, w.checkpointDir(paneID), paneID, args)
 	if err != nil || !res.Done {
 		return err
+	}
+	if res.NewSession != "" {
+		if err := w.setPaneMetaConfirmed(paneID, metaClaudeSessionID, res.NewSession); err != nil {
+			fmt.Fprintf(out, "checkpoint: the files and the conversation are rewound, but the pane did not take the new session (%v): resume it with claude --resume %s\n", err, res.NewSession)
+			return err
+		}
+		if !res.JSON {
+			return nil // the agent is not running (rewindBlocked): nothing to tell
+		}
 	}
 	// SC-E4: keep the agent's chat consistent — tell it what was undone.
 	told, why := false, ""
@@ -75,6 +95,35 @@ type restoreResult struct {
 	Files    []string
 	NoTell   bool
 	JSON     bool
+	// NewSession is the claude session a rewind forked (CHECKPOINT).
+	NewSession string
+}
+
+// newConversationID names a forked claude session; a test pins it.
+var newConversationID = uuid.NewString
+
+// rewindBlocked says why ##checkpoint rewind must wait for the pane's
+// foreground program, or "": a running claude holds its conversation and
+// would go on writing the transcript the rewind forks.
+func rewindBlocked(foreground string) string {
+	if strings.TrimSpace(foreground) == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s is running in this pane: quit it first (/exit), then ##checkpoint rewind again", strings.TrimSpace(foreground))
+}
+
+// claudeTranscript finds the one transcript of a claude session.
+func claudeTranscript(sid string) (string, error) {
+	m, err := filepath.Glob(filepath.Join(claudeProjectsDir(), "*", sid+".jsonl"))
+	switch {
+	case err != nil:
+		return "", err
+	case len(m) == 0:
+		return "", fmt.Errorf("claude session %s has no transcript in the claude home", sid)
+	case len(m) > 1:
+		return "", fmt.Errorf("claude session %s has %d transcripts; rewind needs one", sid, len(m))
+	}
+	return m[0], nil
 }
 
 // checkpointJSON is one checkpoint as the web and desktop buttons read it.
@@ -233,6 +282,44 @@ func runCheckpointCommandResult(ctx context.Context, out *strings.Builder, dir, 
 		res.Files, _ = store.ChangedBetween(ctx, safety.Tree, restored.Tree)
 		if !res.JSON {
 			printRestored(out, restored)
+		}
+	case "rewind":
+		// The conversation is forked first: a rewind that cannot fork the
+		// conversation leaves the files as they are.
+		n, err := num(0)
+		if err != nil {
+			return fail(err)
+		}
+		list, err := store.List(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		if n > len(list) {
+			return fail(fmt.Errorf("no checkpoint #%d (##checkpoint list)", n))
+		}
+		conv := list[n-1].Conversation
+		if conv.IsZero() {
+			return fail(fmt.Errorf("checkpoint #%d has no conversation mark: ##checkpoint restore %d puts back the files only", n, n))
+		}
+		src, err := claudeTranscript(conv.SessionID)
+		if err != nil {
+			return fail(err)
+		}
+		newID := newConversationID()
+		fork, err := checkpoint.ForkClaudeTranscript(src, conv.Message, newID)
+		if err != nil {
+			return fail(err)
+		}
+		restored, safety, err := store.Restore(ctx, n)
+		if err != nil {
+			_ = os.Remove(fork)
+			return fail(err)
+		}
+		res.Done, res.Restored, res.Safety, res.NewSession, res.NoTell = true, restored, safety, newID, true
+		res.Files, _ = store.ChangedBetween(ctx, safety.Tree, restored.Tree)
+		if !res.JSON {
+			printRestored(out, restored)
+			fmt.Fprintf(out, "the conversation is forked at that turn as claude session %s (the original is kept); type ##claude to continue from there\n", newID)
 		}
 	case "undo":
 		restored, safety, err := store.Undo(ctx)

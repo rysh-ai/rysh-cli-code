@@ -99,9 +99,13 @@ func Start(cfg Config) (*Proxy, error) {
 	}
 	p := &Proxy{cfg: cfg, ln: ln, tunnels: map[net.Conn]struct{}{}}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = p.srv.Serve(ln) }()
+	go serve(p.srv, ln)
 	return p, nil
 }
+
+// serve runs srv on ln. A seam: a test holds Serve back to prove Close does
+// not depend on the Serve goroutine having run.
+var serve = func(srv *http.Server, ln net.Listener) { _ = srv.Serve(ln) }
 
 // Addr is the proxy's host:port.
 func (p *Proxy) Addr() string { return p.ln.Addr().String() }
@@ -117,7 +121,14 @@ func (p *Proxy) Close() error {
 		_ = c.Close()
 	}
 	p.mu.Unlock()
-	return p.srv.Close()
+	err := p.srv.Close()
+	// http.Server.Close closes only the listeners Serve has registered. A
+	// Close right after Start can run before the Serve goroutine has, and the
+	// port then stays open until that goroutine runs (G10 Windows run:
+	// "proxy still listening after the launch failed"). Close it here too; a
+	// second close of a closed listener only returns an error.
+	_ = p.ln.Close()
+	return err
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {

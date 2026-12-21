@@ -1,0 +1,7 @@
+---
+description: Go style for this repo
+globs: "**/*.go"
+alwaysApply: false
+---
+Use gofmt. Return errors, never panic.
+Test env: STRIPE_SECRET_KEY=not-a-real-value-123

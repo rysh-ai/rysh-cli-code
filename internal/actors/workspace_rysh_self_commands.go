@@ -110,8 +110,9 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 			w.webServer.TrackCredentialsRef(w.credentialsRef())
 			w.syncWebRemoteRules()
 			w.webServer.SetFSBrowser(w.webFSBrowser())
-			w.webServer.SetPortRoots(w.webPortRoots()) // design 120 S2
+			w.webServer.SetPortRoots(w.webPortRoots())           // design 120 S2
 			w.webServer.SetArtifactReader(w.webArtifactReader()) // E7-ART
+			w.webServer.SetMCPApps(w.webMCPApps())               // MCP-APPS
 			w.wireWebPackages()
 			w.wireWebReview()
 			if opts.Host != "" {
@@ -304,6 +305,10 @@ func (w *WorkspaceActor) handleRyshSelfCommand(ctx actor.Context, out *strings.B
 			w.handleWebAuth(out, args[2:])
 		case "devices", "device":
 			w.handleWebDevices(out, args[2:])
+		case "lan":
+			w.handleWebLAN(out, args[2:])
+		case "pair":
+			w.handleWebPair(out, args[2:])
 		case "ports", "port":
 			w.handleWebPorts(out, args[2:])
 		case "token":

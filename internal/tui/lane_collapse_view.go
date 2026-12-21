@@ -62,7 +62,12 @@ func (m Model) renderCollapsedLane(lane domain.LaneRenderInfo, idx, contentHeigh
 	}
 
 	rows := verticalLabel(collapsedLaneLabel(lane, idx), contentHeight)
+	lit := m.funMatrixStrip(rows, lane.LaneID) // FUN-MATRIX: green letters
 	for i, r := range rows {
+		if lit[i] {
+			rows[i] = lipgloss.NewStyle().Foreground(funMatrixColor).Render(r)
+			continue
+		}
 		rows[i] = text.Render(r)
 	}
 	return lipgloss.NewStyle().

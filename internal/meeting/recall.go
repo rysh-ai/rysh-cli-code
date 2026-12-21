@@ -24,8 +24,9 @@ type recallClient struct {
 	http      *http.Client
 }
 
+// newHTTPClient carries the Recall and TTS keys: no redirects, no env proxy.
 func newHTTPClient() *http.Client {
-	return &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: 20 * time.Second, Transport: recallKeyTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 func (c recallClient) call(ctx context.Context, method, path string, input, output any) error {
 	var body []byte

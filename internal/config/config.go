@@ -362,6 +362,12 @@ type Config struct {
 	// NotifyNeedsYou is the daemon-side "needs you" notifier (gap02 / G6):
 	// `notify: needs_you:` in rysh.config.yaml. Off unless a sink is set.
 	NotifyNeedsYou NotifyNeedsYouConfig
+	// NotifySpend are the spend alert levels (SPEND-ALERT): `notify: spend:
+	// [75, 90, 100]` (the default); an empty list turns them off. They go to the
+	// needs-you sinks, so nothing is sent without one.
+	NotifySpend []int
+	// NotifyDailyReport is MORNING-REPORT's daily report (sprint 0.2.30).
+	NotifyDailyReport NotifyDailyReportConfig
 	// Company binds this session to one AI-native company on the upstream
 	// server (design 037); written by `rysh connect`.
 	Company       CompanyConfig
@@ -1021,6 +1027,33 @@ type ProxyConfig struct {
 	// Models bounds which models a governed pane may call (design 001 §4.7).
 	// Empty ⇒ every model is allowed, which is the default.
 	Models ProxyModelRules
+	// Routing sends small requests to a cheaper model of the same dialect
+	// (ROUTE, sprint 0.2.30 phase D). Empty ⇒ no request is ever rewritten,
+	// which is the default.
+	Routing []ProxyRoutingRule
+}
+
+// ProxyRoutingRule rewrites a request's model to a cheaper one of the same
+// dialect when the request is small (ROUTE). The proxy checks each rule when
+// it is installed and refuses the whole list if one is unsafe: another
+// dialect's model, a dialect whose model is not in the body, or no size bound.
+type ProxyRoutingRule struct {
+	// Name labels the rule in the audit line.
+	Name string
+	// Dialect is the proxy dialect the rule applies to ("anthropic", ...).
+	Dialect string
+	// From are shell-style globs of the requested models the rule applies to.
+	From []string
+	// To is the model a matching request is sent to.
+	To string
+	// MaxOutputTokens: the request's max_tokens (or max_completion_tokens /
+	// max_output_tokens) must be at most this. A request naming none does
+	// not match. 0 ⇒ no bound on output.
+	MaxOutputTokens int
+	// MaxBodyBytes: the request body must be at most this. 0 ⇒ no bound.
+	MaxBodyBytes int
+	// NoTools: a request that offers tools does not match.
+	NoTools bool
 }
 
 // ProxyModelRules is the model allowlist/denylist (design 001 §4.7).
@@ -1261,6 +1294,7 @@ type ryshProxy struct {
 	Strict       bool                      `yaml:"strict"`
 	BudgetClosed bool                      `yaml:"budget_fail_closed"`
 	Models       ryshProxyModels           `yaml:"models"`
+	Routing      []ryshProxyRoute          `yaml:"routing"`
 	TenantHeader string                    `yaml:"tenant_header"`
 	TrustTenant  bool                      `yaml:"trust_tenant_header"`
 	Tenants      map[string]ryshTenantRule `yaml:"tenants"`
@@ -1269,6 +1303,16 @@ type ryshProxy struct {
 type ryshProxyModels struct {
 	Allow []string `yaml:"allow"`
 	Deny  []string `yaml:"deny"`
+}
+
+type ryshProxyRoute struct {
+	Name            string   `yaml:"name"`
+	Dialect         string   `yaml:"dialect"`
+	From            []string `yaml:"from"`
+	To              string   `yaml:"to"`
+	MaxOutputTokens int      `yaml:"max_output_tokens"`
+	MaxBodyBytes    int      `yaml:"max_body_bytes"`
+	NoTools         bool     `yaml:"no_tools"`
 }
 
 type ryshTenantRule struct {
@@ -1692,6 +1736,7 @@ func applyDefaults() Config {
 		ShellColorOutput:        true,
 		NotifyTerminal:          NotifyTerminalOff,
 		NotifyNeedsYou:          defaultNotifyNeedsYou(),
+		NotifySpend:             []int{75, 90, 100},
 		ShellBufferBytes:        262144,
 		ShellReadlineKeys:       true,
 		ShellHistorySize:        1000,
@@ -2070,6 +2115,13 @@ func loadFromBytes(path string, data []byte, cfg Config) (Config, error) {
 	if len(f.Proxy.Models.Deny) > 0 {
 		cfg.Proxy.Models.Deny = f.Proxy.Models.Deny
 	}
+	for _, r := range f.Proxy.Routing {
+		cfg.Proxy.Routing = append(cfg.Proxy.Routing, ProxyRoutingRule{
+			Name: strings.TrimSpace(r.Name), Dialect: strings.ToLower(strings.TrimSpace(r.Dialect)),
+			From: r.From, To: strings.TrimSpace(r.To),
+			MaxOutputTokens: r.MaxOutputTokens, MaxBodyBytes: r.MaxBodyBytes, NoTools: r.NoTools,
+		})
+	}
 	if h := strings.TrimSpace(f.Proxy.TenantHeader); h != "" {
 		cfg.Proxy.Tenants.Header = h
 	}
@@ -2148,6 +2200,9 @@ func loadFromBytes(path string, data []byte, cfg Config) (Config, error) {
 		cfg.RemoteHosts = append([]RemoteHostConfig(nil), f.Remote.Hosts...)
 	}
 	applyNotifyNeedsYou(&cfg.NotifyNeedsYou, f.Notify.NeedsYou)
+	applyNotifyRules(&cfg.NotifyNeedsYou, f.Notify.Rules)
+	applyNotifySpend(&cfg, f.Notify.Spend)
+	applyNotifyDailyReport(&cfg.NotifyDailyReport, f.Notify.DailyReport)
 
 	// Upstream section
 	if f.Upstream.Enabled {

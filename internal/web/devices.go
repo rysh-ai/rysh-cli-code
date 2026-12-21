@@ -106,10 +106,25 @@ type Approver struct {
 	MaxScope []string
 }
 
+// Pairing is one open host-made pairing code (design 119 S2, "Device
+// approval" step 3): ##rysh web pair makes it, and a login that presents it
+// with the password gets an approved device at its scopes, because making
+// the link on the host is the owner's approval. Ten minutes, single use; the
+// file holds only the code's salted SHA-256.
+type Pairing struct {
+	ID       string    `json:"id"`
+	Scopes   []string  `json:"scopes,omitempty"`
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires"`
+	CodeSalt string    `json:"code_salt,omitempty"`
+	CodeHash string    `json:"code_hash,omitempty"`
+}
+
 type deviceFile struct {
 	Version  int         `json:"version"`
 	Devices  []Device    `json:"devices"`
 	Attempts []time.Time `json:"approval_attempts,omitempty"`
+	Pairings []Pairing   `json:"pairings,omitempty"`
 }
 
 // Devices is one registry. Safe for concurrent use.
@@ -252,6 +267,97 @@ func (d *Devices) Approve(id, code string, scopes []string, by Approver) (Device
 		dev.ApprovedAt, dev.LastSeen, dev.Scopes = now, now, scopes
 		dev.CodeSalt, dev.CodeHash, dev.CodeExpires, dev.WrongCodes = "", "", time.Time{}, 0
 		out = *dev
+		return nil
+	})
+	if err != nil {
+		return Device{}, err
+	}
+	if refused != nil {
+		return Device{}, refused
+	}
+	return out, nil
+}
+
+// NewPairing makes a pairing code for scopes (empty means view), each within
+// maxScope. At most deviceMaxPending codes are open at once. The code is 16
+// random bytes in hex; only its salted hash is kept.
+func (d *Devices) NewPairing(scopes, maxScope []string) (Pairing, string, error) {
+	scopes = defaultScopes(scopes)
+	for _, s := range scopes {
+		if !containsString(allRemoteScopes, s) {
+			return Pairing{}, "", fmt.Errorf("unknown scope %q (one of %s)", s, strings.Join(allRemoteScopes, ", "))
+		}
+		if s != "view" && !containsString(maxScope, s) {
+			return Pairing{}, "", fmt.Errorf("scope %q is above the policy's remote.max_scope (%s)", s, strings.Join(maxScope, ", "))
+		}
+	}
+	code, err := randomHex(16)
+	if err != nil {
+		return Pairing{}, "", err
+	}
+	salt, err := randomHex(16)
+	if err != nil {
+		return Pairing{}, "", err
+	}
+	var out Pairing
+	err = d.update(func(f *deviceFile, now time.Time) error {
+		if len(f.Pairings) >= deviceMaxPending {
+			return fmt.Errorf("%d pairing codes are already open — use them or wait for them to expire (10 min)", deviceMaxPending)
+		}
+		id, err := randomHex(4)
+		if err != nil {
+			return err
+		}
+		out = Pairing{ID: "p-" + id, Scopes: scopes, Created: now, Expires: now.Add(deviceCodeTTL), CodeSalt: salt, CodeHash: codeHash(salt, code)}
+		f.Pairings = append(f.Pairings, out)
+		return nil
+	})
+	if err != nil {
+		return Pairing{}, "", err
+	}
+	out.CodeSalt, out.CodeHash = "", ""
+	return out, code, nil
+}
+
+// RedeemPairing uses an open pairing code up and adds an approved device at
+// its scopes, narrowed to today's maxScope. Every call counts against the
+// hourly approval-attempt limit (R-2). The caller has checked the password.
+func (d *Devices) RedeemPairing(code, name, userAgent, route, source string, maxScope []string) (Device, error) {
+	var out Device
+	var refused error
+	err := d.update(func(f *deviceFile, now time.Time) error {
+		if len(f.Attempts) >= deviceAttemptsMax {
+			refused = fmt.Errorf("too many approval attempts in the last hour (%d) — try again later", deviceAttemptsMax)
+			return nil
+		}
+		f.Attempts = append(f.Attempts, now)
+		at := -1
+		for i, p := range f.Pairings {
+			if subtle.ConstantTimeCompare([]byte(codeHash(p.CodeSalt, code)), []byte(p.CodeHash)) == 1 {
+				at = i
+			}
+		}
+		if code == "" || at < 0 {
+			refused = errors.New("that pairing code is wrong, used or expired — make a new one on the host: ##rysh web pair")
+			return nil
+		}
+		p := f.Pairings[at]
+		f.Pairings = append(f.Pairings[:at], f.Pairings[at+1:]...)
+		var scopes []string
+		for _, s := range p.Scopes {
+			if s == "view" || containsString(maxScope, s) {
+				scopes = append(scopes, s)
+			}
+		}
+		id, err := newDeviceID(f)
+		if err != nil {
+			return err
+		}
+		out = Device{
+			ID: id, Name: name, UserAgent: userAgent, Route: route, Source: source,
+			Scopes: defaultScopes(scopes), Created: now, LastSeen: now, ApprovedAt: now,
+		}
+		f.Devices = append(f.Devices, out)
 		return nil
 	})
 	if err != nil {
@@ -470,10 +576,21 @@ func pruneDeviceFile(f *deviceFile, now time.Time) {
 		}
 	}
 	f.Attempts = att
+	var pairs []Pairing
+	for _, p := range f.Pairings {
+		if now.Before(p.Expires) {
+			pairs = append(pairs, p)
+		}
+	}
+	f.Pairings = pairs
 }
 
 func cloneDeviceFile(f deviceFile) deviceFile {
 	out := deviceFile{Version: f.Version, Attempts: append([]time.Time(nil), f.Attempts...)}
+	for _, p := range f.Pairings {
+		p.Scopes = append([]string(nil), p.Scopes...)
+		out.Pairings = append(out.Pairings, p)
+	}
 	for _, dev := range f.Devices {
 		dev.Scopes = append([]string(nil), dev.Scopes...)
 		out.Devices = append(out.Devices, dev)

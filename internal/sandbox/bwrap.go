@@ -80,6 +80,9 @@ func (b *Bwrap) Prepare(s Spec) (*Plan, error) {
 	if err := CheckSpec(s); err != nil {
 		return nil, err
 	}
+	if err := s.macOSOnly(BackendBwrap); err != nil {
+		return nil, err
+	}
 	if s.Profile.Proxy {
 		if err := checkBridge(s); err != nil {
 			return nil, err
@@ -92,7 +95,7 @@ func (b *Bwrap) Prepare(s Spec) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	agent, readDirs, readLits, err := agentReadPaths(s, b.resolve)
+	agent, readDirs, readLits, err := agentReadPaths(s, b.resolve, false)
 	if err != nil {
 		return nil, err
 	}

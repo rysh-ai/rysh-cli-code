@@ -112,6 +112,9 @@ type runOptions struct {
 	RecordDir string    // --record: save the provider transcript to this dir
 	ReplayDir string    // --replay: serve provider turns from this recorded dir
 	ShareDir  string    // --share: write the shareable run record folder here
+	// AuditModel is the model the audit records (runAuditModel); set by
+	// executeHeadlessRun, never by a flag.
+	AuditModel string
 	// --hosted (boat gap #5): run on a rysh.ai hosted runner instead of a
 	// throwaway local daemon (run_hosted.go). Model and Size apply only there.
 	Hosted bool
@@ -598,6 +601,7 @@ func writeRunResult(path string, res eval.Result) error {
 // non-nil whenever the run was attempted.
 func executeHeadlessRun(cfg config.Config, configPath string, opts runOptions) (runOutcome, eval.Result, *runAudit, string, error) {
 	var res eval.Result
+	opts.AuditModel = runAuditModel(cfg, opts.ReplayDir)
 
 	// --record / --replay: the transcript directory travels to the daemon
 	// child through the environment (the same road as the --provider

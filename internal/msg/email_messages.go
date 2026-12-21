@@ -175,6 +175,27 @@ type MsgHumanoidEmailComposeReply struct {
 	Err          string `json:"err,omitempty"`
 }
 
+// MsgHumanoidEmailDraftAct is the owner's answer to one of a humanoid's
+// e-mail drafts from the web thread view (EM-CONV): Action "send" approves and
+// sends it, "discard" deletes it. Published to humanoid.<name>.inbox; the
+// humanoid replies on humanoid.<name>.email.draft.
+type MsgHumanoidEmailDraftAct struct {
+	DraftID string `json:"draft_id"`
+	Action  string `json:"action"` // "send" or "discard"
+	// Digest is channels.DraftDigest of the draft the owner looked at;
+	// required for send, refused when the draft changed since.
+	Digest string `json:"digest,omitempty"`
+}
+
+// MsgHumanoidEmailDraftActReply reports the outcome of a MsgHumanoidEmailDraftAct.
+type MsgHumanoidEmailDraftActReply struct {
+	HumanoidName string `json:"humanoid_name"`
+	DraftID      string `json:"draft_id"`
+	Action       string `json:"action"`
+	Ok           bool   `json:"ok"`
+	Err          string `json:"err,omitempty"`
+}
+
 // MsgHumanoidSetFocus tells a humanoid which email the desktop UI currently has
 // open (Listing=false), or that the user is browsing the inbox list with no
 // email open (Listing=true). The humanoid prefers this over lastInbound when

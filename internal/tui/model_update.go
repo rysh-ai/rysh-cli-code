@@ -127,6 +127,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.handleMouse(msg)
 	case tea.KeyMsg:
+		// FUN-MATRIX: any key stops a running ##rysh fun matrix, and only that.
+		if m.fun.lanes != nil {
+			m.stopFunMatrix()
+			return m, nil
+		}
 		// Clear any active mouse selection on keyboard input.
 		m.selection = mouseSelection{}
 		// Any key other than a shell-mode Tab/Shift+Tab ends the completion
@@ -646,6 +651,20 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.listenContentCmd()
 
+	case waitTickMsg:
+		// WAIT-SH: one revolving-bar / blink step; stops once no pane waits.
+		if m.waitTick() {
+			return m, waitTickCmd()
+		}
+		return m, nil
+
+	case funMatrixTickMsg:
+		// FUN-MATRIX: one frame; the ticker stops after the last pane.
+		if m.funMatrixTick(msg.run) {
+			return m, funMatrixTickCmd(msg.run)
+		}
+		return m, nil
+
 	case activityTickMsg:
 		// TUI-ACT: one step of the collapsed-pane name animation; the ticker
 		// stops itself once no collapsed pane has printed for 2 s (that last
@@ -1118,6 +1137,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			// A focused meeting pane polls its bot's pending turn.
 			if cmd := m.meetingPollStart(); cmd != nil {
+				contentCmds = append(contentCmds, cmd)
+			}
+			if cmd := m.waitTickStart(); cmd != nil {
 				contentCmds = append(contentCmds, cmd)
 			}
 			if len(contentCmds) > 0 {
@@ -1862,6 +1884,12 @@ func (m Model) submitActiveInput() (tea.Model, tea.Cmd) {
 			m.restartRequested = true
 			m.setActiveInputValue("")
 			return m, tea.Quit
+		}
+		// `##rysh fun matrix` is display only, so it is played here and never
+		// sent (fun_matrix.go).
+		if !hasPending && isFunMatrixCommand(text, inputMode) {
+			m.setActiveInputValue("")
+			return m, m.toggleFunMatrix()
 		}
 		send := text
 		if inputMode == "shell" {

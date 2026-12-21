@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // T3-1 (a): grok is governed through its own GROK_HOME and its API-key
@@ -73,7 +75,7 @@ func TestGrokAdapterGivesAnEmptyOwnHome(t *testing.T) {
 		t.Errorf("env = %v, want %v", env, want)
 	}
 	fi, err := os.Stat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+	if err != nil || !fi.IsDir() || wintest.PermDiffers(t, fi.Mode(), 0o700) {
 		t.Fatalf("home = %v, %v", fi, err)
 	}
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {

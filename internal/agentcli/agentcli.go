@@ -46,24 +46,31 @@ func Agents() []Agent {
 	return []Agent{
 		{"claude", "Claude Code", "claude", "governed: ANTHROPIC_BASE_URL is enough"},
 		{"codex", "Codex", "codex", "governed with the codex adapter (pinned provider, own CODEX_HOME)"},
-		{"opencode", "OpenCode", "opencode", "watched: governed when it honours ANTHROPIC_BASE_URL; a project opencode.json can override it, and rysh warns (strict mode stops it)"},
-		{"cursor", "Cursor agent", "cursor-agent", "the rysh proxy cannot govern it: Cursor's agent sends model calls to Cursor (strict mode stops it)"},
+		// OPENCODE-ADAPTER: its own config home (proxy/compat_opencode.go).
+		{"opencode", "OpenCode", "opencode", "governed with the opencode adapter ([proxy] adapters = [\"opencode\"]: its own config home pins the anthropic provider at the proxy and allows no other provider); without it a project opencode.json can move the endpoint, and strict refuses ##opencode"},
+		// GROK-BUILD: grok.com/product/build "Cursor is now Grok Build", whose
+		// CLI is grok (docs.grok.com/build/overview); cursor.com/install still
+		// ships Cursor's own CLI as agent / cursor-agent.
+		{"cursor", "Cursor agent", "cursor-agent", "the rysh proxy cannot govern it: Cursor's agent sends model calls to Cursor (strict mode stops it). Cursor is now Grok Build: its CLI is grok, run with ##grok"},
 		// T3-1. docs.x.ai/build/cli/reference: binary grok; signed in with
 		// grok login its calls go to xAI's own service. T3-1 (a): the grok
 		// adapter governs API-key auth (proxy/compat.go grokAdaptEnv).
 		{"grok", "Grok Build", "grok", "governed with the grok adapter ([proxy] adapters = [\"grok\"]: own empty GROK_HOME, so no login, and GROK_XAI_API_BASE_URL at the proxy; it needs XAI_API_KEY); a grok login in that pane escapes it and rysh warns (strict mode stops it); without the adapter strict mode refuses ##grok"},
 		// kiro.dev/docs/reference/cli-commands: kiro-cli is the CLI; a bare
 		// "kiro" launches Kiro IDE by default, so it is never looked up.
-		{"kiro", "Kiro CLI", "kiro-cli", "the rysh proxy cannot govern it: kiro-cli sends model calls to Kiro's own service and documents no endpoint setting (strict mode refuses ##kiro)"},
+		{"kiro", "Kiro CLI", "kiro-cli", "the rysh proxy cannot govern its model calls: kiro-cli sends them to Kiro's own service and documents no endpoint setting (strict mode refuses ##kiro); ##kiro --sandbox <profile> (macOS) runs its shell commands past the rysh policy through Kiro's own hook (KIRO-GOV)"},
 		// antigravity.google/docs/getting-started: agy, the Antigravity CLI.
 		{"antigravity", "Antigravity CLI", "agy", "watched: agy is governed only when its own ~/.gemini/antigravity-cli/settings.json sets \"modelProvider\": \"gemini\" and GEMINI_API_KEY is set (rysh sets GOOGLE_GEMINI_BASE_URL in the pane); signed in with Google its calls go to Google, and rysh warns (strict mode stops it). ##antigravity gets no GEMINI_API_KEY, so it is not governed (strict mode refuses ##antigravity)"},
 		// T3-1b (c). pi-mono packages/coding-agent: binary pi; its endpoints
 		// are per provider in models.json, with no environment setting.
-		{"pi", "Pi", "pi", "the rysh proxy cannot govern it: pi calls whichever provider you sign in to, and its endpoints live in its own models.json, not in an env name rysh can set (strict mode refuses ##pi)"},
+		// ADAPTERS-REST: PI_CODING_AGENT_DIR moves that file (proxy/compat.go piAdaptEnv).
+		{"pi", "Pi", "pi", "governed with the pi adapter ([proxy] adapters = [\"pi\"]: its own PI_CODING_AGENT_DIR, whose models.json points the anthropic, openai, google and xai providers at the proxy, with no saved login); a /login in that pane escapes it, and so does a provider the proxy does not route, and rysh warns (strict mode stops it); without the adapter strict mode refuses ##pi"},
 		// dev.meta.ai/docs/muse-code: binary muse; no endpoint setting documented.
 		{"muse", "Muse Code", "muse", "the rysh proxy cannot govern it: muse sends model calls to Meta and documents no endpoint setting (strict mode refuses ##muse)"},
-		// fx.sh (vercel-labs/fx): binary fx; base_url only in ~/.fx/settings.json.
-		{"fx", "fx", "fx", "the rysh proxy cannot govern it: fx sends model calls to Vercel's AI Gateway (or the account you log in with), and its endpoint lives in ~/.fx/settings.json, not in an env name rysh can set (strict mode refuses ##fx)"},
+		// fx.sh (vercel-labs/fx): binary fx; base_url only in settings.json.
+		// ADAPTERS-REST: FX_HOME moves that file and FX_PROVIDER picks a
+		// connection (proxy/compat.go fxAdaptEnv).
+		{"fx", "fx", "fx", "governed with the fx adapter ([proxy] adapters = [\"fx\"]: its own FX_HOME with one connection at the proxy, chosen with FX_PROVIDER, and the Keychain off); an fx login in that pane escapes it, and so does fx --provider <other>, and rysh warns (strict mode stops it); without the adapter strict mode refuses ##fx"},
 	}
 }
 

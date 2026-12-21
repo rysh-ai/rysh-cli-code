@@ -783,29 +783,15 @@ func TestStrictNamesAVersionNamedClaudeByItsRealName(t *testing.T) {
 	}
 }
 
-// buildSleeper compiles a program that sleeps for argv[1] seconds to dst.
+// buildSleeper places a program that sleeps for argv[1] seconds at dst.
 //
-// It is built rather than copied from /bin/sleep because a copied platform
-// binary is not a dependable fixture: on darwin 27 (observed 2026-10-03) a copy
-// of /bin/sleep — by `cp` or by a byte-for-byte write, under any name — is
+// It is this test binary (placeStandIn), which sleeps for its last argument,
+// rather than a fresh build: a fresh build is a new unsigned image that
+// Gatekeeper scans and on 12-03 killed mid-test (GK-ACTORS). It is never a
+// copy of /bin/sleep either: on darwin 27 (observed 2026-10-03) a copy of
+// /bin/sleep, by `cp` or by a byte-for-byte write, under any name, is
 // SIGKILLed at exec, so the pane never sees it in the foreground.
 func buildSleeper(t *testing.T, dst string) {
 	t.Helper()
-	dir := t.TempDir()
-	files := map[string]string{
-		"go.mod": "module sleeper\n\ngo 1.21\n",
-		"main.go": "package main\n\nimport (\n\t\"os\"\n\t\"strconv\"\n\t\"time\"\n)\n\n" +
-			"func main() {\n\tn, _ := strconv.Atoi(os.Args[1])\n\ttime.Sleep(time.Duration(n) * time.Second)\n}\n",
-	}
-	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	cmd := exec.Command("go", "build", "-o", dst, ".")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("cannot build the stand-in binary: %v\n%s", err, out)
-	}
+	placeStandIn(t, dst)
 }

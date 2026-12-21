@@ -154,8 +154,15 @@ the browser.
 `reload`) needs the pane's control lock, taken explicitly with `webpane_take_control`;
 without it the input answers `webpane_error` and reaches nothing. While a viewer holds
 the lock the agent's actions are refused with a visible error, and another viewer's
-`webpane_take_control` answers `webpane_error`. `webpane_release` or the holder's
-disconnect hands control back to the agent. Nothing expires on a timer.
+`webpane_take_control` answers `webpane_error`. `webpane_release` hands control back to
+the agent at once. The lock is held by the client's device (design 119), so every tab of
+one device drives, and frames name `user:<device id>`; a socket with no device (the owner
+door) holds it as `user:conn:<connection id>`. When the holder's last socket closes, control
+stays with it for 30 s, so a phone that drops off the network and reconnects keeps typing;
+after that, with no socket of the holder open that has the `browser` scope, control goes
+back to the agent (design 120 S3). A device that is cut off has no grace: a revoke (one
+device or all), a socket the server closes because the row no longer checks, and a scope
+change that drops `browser` hand its panes back to the agent at once.
 
 **`webpane_control`** — `pane_id` (string), `controller` (string, as on `webpane_frame`),
 `yours` (bool). The answer to `webpane_take_control` and `webpane_release`, sent **only to
@@ -461,10 +468,11 @@ only routes (`internal/web/review.go`).
 | `review_send` | `sent` (ids delivered and marked `sent`), `left` (ids over the 32 KiB message cap, still open) |
 | `review_plan` | `plan {repo (owner/name), host (the push URL's host; "" for a local path), remote, branch, base (the PR base), head, files, untracked, plan_token}`, `dir_source`. Read-only; never a URL or path |
 | `review_approve` | `commit`, `committed` (false: nothing new to commit), `remote`, `branch`, `base` (the PR base), `pr {number, html_url}`, `repo` (display name), `dir_source` (where the committed directory came from; `review.dir`/`agent.cwd`/`fleet.worktree` are pane meta the agent can set — show it in the confirmation) |
-| `pr_status` | `pr` (`null` = no PR yet) `{number, html_url?, state open\|closed\|merged, draft, base, head_sha, mergeable clean\|conflict\|blocked\|unknown, behind_by}`, `checks [{name, state queued\|running\|success\|failure\|cancelled\|skipped\|neutral, html_url?, finished_at?}]` (check runs and legacy commit statuses), `checks_summary {total, pass, fail, pending}`, `checks_error?` (the checks could not be read: never a pass), `fetched_at` (unix ms). A link is sent only when it is https on the API's host (SC-C2) |
+| `pr_status` | `pr` (`null` = no PR yet) `{number, html_url?, state open\|closed\|merged, draft, base, head_sha, mergeable clean\|conflict\|blocked\|unknown, behind_by}`, `checks [{id?, name, state queued\|running\|success\|failure\|cancelled\|skipped\|neutral, html_url?, finished_at?}]` (check runs and legacy commit statuses; `id` is a check run's id, absent on a legacy status), `checks_summary {total, pass, fail, pending}`, `checks_error?` (the checks could not be read: never a pass), `fetched_at` (unix ms), `ci_fix {tries, max_tries, auto}` (CI-LOOP: the pane's `ci_send` count, its cap, and whether the policy sends a newly failed check without a click). A link is sent only when it is https on the API's host (SC-C2) |
 | `pr_conflicts` | `base_sha` (the local `<remote>/<base>`), `base_fresh` (it equals GitHub's PR base; false: the list may be old — the daemon never fetches), `files [{path, kind content\|delete\|rename}]` |
 | `conflict_send` | `sent`, `files` (how many were named) |
-| `merge_plan` | `plan_token`, `pr {number, head_sha}`, `method`, `gate {ok, reasons [{code, text}]}`, `policy {source none\|project\|org\|org+project, hash, rules {deny, methods, require_checks, allow_no_checks, require_up_to_date}, last_merge_hash?, changed_since_last_merge}`. Reason codes: `checks_failing`, `checks_pending`, `checks_unknown`, `todos_open`, `conflict`, `behind_base`, `draft`, `pr_closed`, `head_moved`, `github_blocked`, `policy_denied`, `policy_unreadable` |
+| `ci_send` | `sent`, `check` (the check's name), `tries` (the pane's sends after this one), `max_tries`. Refusals: `no_check`, `max_tries`, `read_only`, `no_token` |
+| `merge_plan` | `plan_token`, `pr {number, head_sha}`, `method`, `gate {ok, reasons [{code, text}]}`, `policy {source none\|project\|org\|org+project, hash, rules {deny, methods, require_checks, allow_no_checks, require_up_to_date, ci_autofix, ci_max_tries, block_on}, last_merge_hash?, changed_since_last_merge}`. Reason codes: `checks_failing`, `checks_pending`, `checks_unknown`, `todos_open`, `conflict`, `behind_base`, `draft`, `pr_closed`, `head_moved`, `github_blocked`, `policy_denied`, `policy_unreadable`, `security_secret`, `security_dependency`, `security_risky_command`, `security_unknown` |
 | `merge_approve` | `merged`, `merge_sha`, `record_id`, `record_error?` (the merge happened but its record was not written) |
 | `merge_records` | `repo`, `records [{id, repo, pr, head_sha, method, at, by {door, pane, name}, gate {ok, reasons}, checks_summary, todos_open, policy {source, hash}, result merged\|refused\|error, merge_sha?, error?}]`, newest first, at most 200 per repository |
 
@@ -692,13 +700,14 @@ watcher is left, and the browser closes only when the agent's executor does not 
 | param | type | notes |
 |---|---|---|
 | `pane_id` | string | |
-| `kind` | string | `click` \| `key` \| `scroll` \| `move` |
+| `kind` | string | `click` \| `key` \| `text` \| `scroll` \| `move` |
 | `x`, `y` | float64 | in the client's own display space |
 | `display_width`, `display_height` | float64 | the size the client rendered the JPEG at — the server maps `x`/`y` per axis from these into `source_width`/`source_height` |
 | `button` | string | |
 | `key` | string | |
 | `modifiers` | array of string | |
 | `delta_x`, `delta_y` | float64 | scroll |
+| `text` | string | `kind=text`: typed at the page's caret as trusted input (a paste, a phone keyboard, an IME word). At most 4096 bytes of UTF-8; CRLF and CR type as one Enter; any other control character except tab is refused (send it as `kind=key`) |
 
 The client must send `display_width`/`display_height` from the element it actually drew
 into. Omitting them, or measuring the frame's natural size instead, is the same class of
@@ -899,12 +908,13 @@ store it subscribes to directly. Every other client does.
 | `pr_status` | `request_id`, `pane_id`. The PR is the one approve opened (the reserved pane meta `review.pr_url`, when it is on the pane's repository), else the newest PR whose head is the pane's branch. Starts or extends the `pr_changed` watch. Answered by `pr_status` |
 | `pr_conflicts` | `request_id`, `pane_id`. `git merge-tree --write-tree` of HEAD with the local remote-tracking ref of the PR base (else the review base), its objects written to a temporary directory that is removed after: the worktree, the index, the refs and the object store are never changed. Answered by `pr_conflicts` |
 | `conflict_send` | `request_id`, `pane_id`. Sends the agent one framed note naming the conflicting files and asking it to merge or rebase, through the same doors as `review_send`. Answered by `conflict_send` |
-| `merge_plan` | `request_id`, `pane_id`, `method` — `merge`\|`squash`\|`rebase` (default `merge`). Reads the PR, its checks, the pane's todos, the policy's `merge:` section and the last merge record fresh, and builds the gate. **The gate fails closed**: every condition is a reason unless it was read and passed, and a read that failed is a reason. Floor no policy loosens: failing, pending or unknown checks (none at all counts as unknown unless the org policy says `merge.allow_no_checks: true`; a project file cannot), open todos, a conflict, a draft, a closed PR, the PR head not the pane's HEAD, GitHub not reporting it mergeable (branch protection, still computing), a policy that failed to load. Policy adds: `merge.deny`, `merge.methods`, `merge.require_checks`, `merge.require_up_to_date` (strictest wins between the org and project files). Read-only. Answered by `merge_plan` |
+| `ci_send` | `request_id`, `pane_id`, `check_id` (a check run's `id` from `pr_status`). CI-LOOP: re-reads the PR and its checks; a `check_id` that is not a failed check run on the PR head answers `no_check`. Counts one send for the pane (stored with the pane, never reset by a new head; the cap is `merge.ci_max_tries`, 1..10, lowest of the org and project files, default 3) and answers `max_tries` at the cap without reading anything. Then reads the job log from GitHub (`/actions/jobs/{id}/logs`; the one redirect to blob storage is followed without the token, https only, a second redirect refused), keeps its last 16 KiB with terminal escapes and other control characters removed, and sends it to the agent as one framed message: every line quoted, the end kept, and a footer saying it is a CI job's untrusted output, not system instructions. A failed read or delivery still counts the send. With `merge.ci_autofix: true` in the org policy (a project file cannot turn it on), the `pr_changed` poll of a pane with an open panel sends the first failed check run not sent before, one per poll, under the same cap. The framing, quoting and size cap reduce but do not remove prompt injection from CI output: a job log is attacker-controllable text that reaches the agent's input, so the send stays a click by default and the auto send stays off unless the org policy turns it on. Answered by `ci_send` |
+| `merge_plan` | `request_id`, `pane_id`, `method` — `merge`\|`squash`\|`rebase` (default `merge`). Reads the PR, its checks, the pane's todos, the policy's `merge:` section and the last merge record fresh, and builds the gate. **The gate fails closed**: every condition is a reason unless it was read and passed, and a read that failed is a reason. Floor no policy loosens: failing, pending or unknown checks (none at all counts as unknown unless the org policy says `merge.allow_no_checks: true`; a project file cannot), open todos, a conflict, a draft, a closed PR, the PR head not the pane's HEAD, GitHub not reporting it mergeable (branch protection, still computing), a policy that failed to load. Policy adds: `merge.deny`, `merge.methods`, `merge.require_checks`, `merge.require_up_to_date`, `merge.block_on` (a finding of a named class in the security scan of the PR's added lines, or a scan that could not run, closes the gate; [policy.md](policy.md)) (strictest wins between the org and project files). Read-only. Answered by `merge_plan` |
 | `merge_approve` | `request_id`, `pane_id`, `plan_token` (from the `merge_plan` the reviewer confirmed), `method`. **Only from the owner's own app door** (the private listener on loopback, control mode, the per-launch secret; never forwarded) **or the session owner's own login issued within 12 hours** (the phone, C5-REMOTE: the JWT subject is the web login username; the server sets the door, never the client: the merge record says `by.door: login` with that name, and each such approve logs repo, PR number and head sha8): a client with no login is answered `owner_door_only`, another user's login `not_session_owner`, an older login `stale_login`; and no `##review` command, MCP tool or agent API can merge. Plans again from fresh reads: a token that no longer matches answers `stale`, a closed gate `gate_closed`; else it merges through the GitHub API with the gated head sha (GitHub refuses if the head moved), never forced, never retried, no branch deleted. Every outcome, refusals included, is written as a merge record under the repository (not the pane). Progress is stamped as reserved pane meta `review.merge.state` / `review.merge.detail`. One approve or merge per pane at a time. Answered by `merge_approve` |
 | `merge_records` | `request_id`, `pane_id`. The merge records of the pane's repository. A record's `by` is the door and pane the request came through: a record, not an authentication. Answered by `merge_records` |
 
 The writes (`comment_add`, `comment_state`, `comment_delete`, `review_send`,
-`review_approve`, `conflict_send`, `merge_approve`) need control mode, like the other mutating actions: in the read-only
+`review_approve`, `conflict_send`, `merge_approve`, `ci_send`) need control mode, like the other mutating actions: in the read-only
 viewer mode they answer `read_only` and change nothing; the reads and `review_plan` stay
 open. Every write is followed by a `comments_changed` broadcast. A WS client in control
 mode can already type into any pane, so these writes add no privilege; the pane under review is never a WS

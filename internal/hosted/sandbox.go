@@ -47,6 +47,12 @@ type Sandbox struct {
 	// sign-in, made inside it. A bool only: no credential ever reaches rysh.
 	ClaudeSignin bool     `json:"claude_signin,omitempty"`
 	Agents       []string `json:"agents,omitempty"`
+	// WorkSession is whether the guest's `work` rysh session answers (up |
+	// starting), on a GET of one running sandbox only; absent = not known.
+	WorkSession string `json:"work_session,omitempty"`
+	// WebRelay: the server serves this sandbox's FL-3 web view (/fleet/) to
+	// the caller (SM-1 SR-5). A bool only: the client builds the link from ids.
+	WebRelay bool `json:"web_relay,omitempty"`
 }
 
 // SandboxCreateOptions is what a caller may choose at create.

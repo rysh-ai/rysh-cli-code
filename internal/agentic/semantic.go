@@ -157,3 +157,33 @@ func (s *Setup) recallBlock(ctx context.Context, prompt string) string {
 	}
 	return header + strings.TrimRight(b.String(), "\n")
 }
+
+// joinRecall puts two per-turn blocks together (MEM-HOSTED: auto-recall and
+// the hosted mate's memory block), skipping an empty one.
+func joinRecall(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + "\n\n" + b
+}
+
+// recallWithMemory is the recall provider of a pane with hosted memory:
+// auto-recall and the memory block, read side by side so a slow auto-recall
+// does not eat the memory read's share of the actor's recall time (cli-core
+// LOW on MEM-HOSTED), joined auto-recall first.
+func recallWithMemory(semantic, memory func(context.Context, string) string) func(context.Context, string) string {
+	return func(ctx context.Context, prompt string) string {
+		mem := make(chan string, 1)
+		go func() { mem <- memory(ctx, prompt) }()
+		a := semantic(ctx, prompt)
+		select {
+		case b := <-mem:
+			return joinRecall(a, b)
+		case <-ctx.Done(): // remember stays refused: Block cleared the gate first and a late read writes it only for its own turn
+			return a
+		}
+	}
+}

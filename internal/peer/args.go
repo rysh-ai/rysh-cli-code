@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -18,6 +19,8 @@ peer reply <root-id> [--id <uuid>] [--board <name>] [--json] -- <text>
 peer tail [--after <sequence>] [--limit 1..200] [--board <name>] [--json]
 rysh peer watch [--after <sequence>] [--board <name>] [--json]
 peer publish [<local-board> [--all]] | unpublish <local-board>
+peer guest link <root-id> [--ttl 1m..24h] [--board <name>] | links | revoke <link-id> [--json]
+peer guest held [--json] | approve <message-id> | deny <message-id>
 Native CLI: --session <name>, --as <pane-id> (defaults to RYSH_SESSION/RYSH_PANE).
 The key is read from the named rysh secret, or an environment variable of that name.
 Peer messages are shared workspace data; they never execute commands.
@@ -32,6 +35,10 @@ type Args struct {
 	// LocalBoard and All are publish/unpublish's local board and kinds (N3).
 	LocalBoard string
 	All        bool
+	// Guest, Target and TTL are "peer guest <sub> [<id>] [--ttl <d>]" (GUEST-LINK).
+	Guest  string
+	Target string
+	TTL    time.Duration
 }
 
 func Parse(args []string) (Args, error) {
@@ -62,6 +69,21 @@ func Parse(args []string) (Args, error) {
 		allowed["--all"] = true
 		allowed["--json"] = true
 	case "unpublish":
+	case "guest":
+		// GUEST-LINK: peer guest <sub> [<id>] [--ttl] [--board] [--json].
+		if len(args) < 2 {
+			return p, fmt.Errorf("peer guest needs link, links, revoke, held, approve or deny\n%s", Usage)
+		}
+		p.Guest = args[1]
+		args = append([]string{args[0]}, args[2:]...)
+		switch p.Guest {
+		case "link":
+			allowed["--ttl"], allowed["--board"], allowed["--json"] = true, true, true
+		case "links", "held", "revoke", "approve", "deny":
+			allowed["--json"] = true
+		default:
+			return p, fmt.Errorf("unknown peer guest command %q\n%s", p.Guest, Usage)
+		}
 	default:
 		return p, fmt.Errorf("unknown peer command %q\n%s", p.Verb, Usage)
 	}
@@ -101,6 +123,12 @@ func Parse(args []string) (Args, error) {
 			p.Workspace = v
 		case "--board":
 			p.Board = v
+		case "--ttl":
+			d, e := time.ParseDuration(v)
+			if e != nil || d < time.Minute || d > 24*time.Hour {
+				return p, fmt.Errorf("ttl must be a duration from 1m to 24h")
+			}
+			p.TTL = d
 		case "--id":
 			p.ID = v
 		case "--after":
@@ -166,6 +194,17 @@ func Parse(args []string) (Args, error) {
 		}
 		if p.All && p.LocalBoard == "" {
 			return p, fmt.Errorf("--all needs a local board")
+		}
+	case "guest":
+		needsID := p.Guest != "links" && p.Guest != "held"
+		if needsID != (len(positional) == 1) || len(positional) > 1 {
+			return p, fmt.Errorf("peer guest %s takes %s", p.Guest, map[bool]string{true: "one UUID", false: "no arguments"}[needsID])
+		}
+		if needsID {
+			p.Target = positional[0]
+			if id, e := uuid.Parse(p.Target); e != nil || id == uuid.Nil || id.String() != p.Target {
+				return p, fmt.Errorf("peer guest %s needs a canonical nonzero UUID", p.Guest)
+			}
 		}
 	default:
 		if len(positional) > 0 {

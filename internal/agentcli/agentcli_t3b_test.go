@@ -26,7 +26,7 @@ func TestAgentsAreTheTen(t *testing.T) {
 	}
 	for _, a := range Agents() {
 		switch a.Kind {
-		case "pi", "muse", "fx":
+		case "muse":
 			if !strings.Contains(a.Proxy, "cannot govern") || !strings.Contains(a.Proxy, "strict mode refuses ##"+a.Kind) {
 				t.Errorf("%s proxy line must say plainly it is not governed: %q", a.Kind, a.Proxy)
 			}

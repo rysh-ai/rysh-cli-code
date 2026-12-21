@@ -15,6 +15,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
 
 // ANSA — the Agent Nervous System Actor. One per SESSION, always on, a router.
@@ -210,6 +211,14 @@ type ansaTransport interface {
 // an id belongs, that is the bug — not the absence of uniqueness enforcement.
 type ansaRouter struct {
 	tr ansaTransport
+	// agentRefusal is why the workspace policy does not let an agent of kind
+	// start (ORG-POLICY a, managed.agents.allowed), or ""; every restart over
+	// this router asks it before it stops or starts anything. nil asks nothing.
+	agentRefusal func(kind string) string
+	// agentSandbox reads the workspace's sandbox settings with the org policy
+	// folded in (agentSandboxSettings), for a restart that types a plain,
+	// unsandboxed agent line (MC-1c). nil asks nothing.
+	agentSandbox func() (sandbox.Settings, error)
 	// lanes, when set, is the workspace's ANSA dispatcher: Keys takes the
 	// target pane's lane so its presses cannot land in the middle of a message
 	// being typed into the same composer by a worker (ansa_dispatch.go). Route
@@ -218,6 +227,9 @@ type ansaRouter struct {
 	// to cut in on a busy agent, type no text, and must not queue behind the
 	// very messages they may be stopping.
 	lanes *ansaDispatcher
+	// reviewState is where `##review pr` records its reviewers' launch
+	// sessions (reviewPRStateDir); "" checks none.
+	reviewState string
 }
 
 // lockLane takes paneID's lane when the router has a dispatcher; otherwise it
@@ -1676,4 +1688,12 @@ func (a *AgentNervousSystemActor) Receive(ctx actor.Context) {
 		slog.Warn("ansa: route dropped — sent without a reply subject; use a request, not a publish",
 			"to", m.To, "from", m.From)
 	}
+}
+
+// refuseAgent is agentRefusal's answer for kind, "" when there is no check.
+func (r *ansaRouter) refuseAgent(kind string) string {
+	if r == nil || r.agentRefusal == nil {
+		return ""
+	}
+	return r.agentRefusal(kind)
 }

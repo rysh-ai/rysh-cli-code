@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,8 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/mcpserve"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // --- stop_pane -------------------------------------------------------------------
@@ -235,8 +238,12 @@ func TestMCPHTTPStateFileIsPrivateAndReused(t *testing.T) {
 	if len(a.Token) < 64 || len(a.WebhookSecret) < 64 || a.Token == a.WebhookSecret {
 		t.Fatalf("token/secret not 32 random bytes each")
 	}
-	st, err := os.Stat(path)
-	if err != nil || st.Mode().Perm() != 0o600 {
+	if runtime.GOOS == "windows" {
+		// No POSIX bits there: privfile writes it owner-only by ACL.
+		if err := privfile.Check(path); err != nil {
+			t.Fatalf("state file not owner-only: %v", err)
+		}
+	} else if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("state file mode = %v (%v), want 0600", st.Mode().Perm(), err)
 	}
 	b, err := loadMCPHTTPState(path, false)
@@ -507,6 +514,7 @@ func TestMCPEventFieldsAreTheDocumentedOnes(t *testing.T) {
 	if got, want := strings.Join(keys, ","), "from,kind,name,pane,reason,time,to,type"; got != want {
 		t.Fatalf("event fields = %s, want %s (update docs/mcp-serve.md with any change)", got, want)
 	}
+	wintest.NeedRepoFile(t, filepath.Join("..", "..", "docs", "mcp-serve.md"))
 	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "mcp-serve.md"))
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // FS-1 (security-lead ledger 1137): /fs is rooted at the pane's folder with
@@ -85,7 +87,9 @@ func TestFSBrowseRefusesTheLoginFiles(t *testing.T) {
 // the control door's secret files.
 func TestFSBrowseRefusesSensitiveAndControlSecretPaths(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	// The deny list finds home with os.UserHomeDir, which reads USERPROFILE
+	// on Windows: HOME alone left the fake home outside it (G10 f030df4c).
+	wintest.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	cfg, err := os.UserConfigDir()
 	if err != nil {

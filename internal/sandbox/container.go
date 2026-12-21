@@ -74,6 +74,9 @@ func (c *Container) Prepare(s Spec) (*Plan, error) {
 	if err := CheckSpec(s); err != nil {
 		return nil, err
 	}
+	if err := s.macOSOnly(BackendContainer); err != nil {
+		return nil, err
+	}
 	tool, err := c.tool()
 	if err != nil {
 		return nil, err

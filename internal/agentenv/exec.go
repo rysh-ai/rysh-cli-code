@@ -170,7 +170,11 @@ run:
 	}
 	path, err := lookPath(args[0], env)
 	if err != nil {
-		fmt.Fprintf(stderr, "exec-clean: %v\n", err)
+		if kind == Claude && filepath.Base(args[0]) == "claude" {
+			fmt.Fprint(stderr, claudeNotFound)
+		} else {
+			fmt.Fprintf(stderr, "exec-clean: %v\n", err)
+		}
 		return 127
 	}
 	if openCodeHandoff != "" && kind == OpenCode {
@@ -189,6 +193,13 @@ run:
 	}
 	return 0 // only reached by a test double
 }
+
+// claudeNotFound is what ##claude says when the pane's PATH has no claude
+// (DESKTOP-FIRST-RUN): the plain reason and the official install line, never
+// only the internal exec-clean error.
+const claudeNotFound = "rysh: claude is not installed, or not on this pane's PATH.\n" +
+	"  Install it:  curl -fsSL https://claude.ai/install.sh | bash\n" +
+	"  Then open a new pane (or run: exec $SHELL -l) and start it again with ##claude.\n"
 
 // lookPath resolves name against the PATH of the FILTERED environment — the
 // one the agent will run with (PATH is never filtered, so this is the caller's).

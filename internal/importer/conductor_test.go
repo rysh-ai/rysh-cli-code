@@ -413,3 +413,26 @@ func TestParseConductor_NoSettingsSaysWhereTheyWent(t *testing.T) {
 		t.Errorf("notes = %q", p.Notes)
 	}
 }
+
+// sales-ch-conductor G1: Conductor's own prompt tells its agents not to write
+// .conductor/settings.toml, since current Conductor does not read it. Both
+// preview notes say so, and say the file is only for rysh to import.
+func TestParseConductor_SettingsFileNoteSaysConductorNoLongerReadsIt(t *testing.T) {
+	none := ConductorInput{Root: conductorRoot, Worktrees: porcelainFor(fixtureHome + "/conductor/workspaces/shop/paris")}
+	some := none
+	some.Settings = readFixture(t, "conductor-settings.toml")
+	for name, in := range map[string]ConductorInput{"no settings": none, "settings": some} {
+		p, err := ParseConductor(in, fixtureHome)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !hasNote(p, "Conductor no longer reads") || !hasNote(p, "only for rysh to import") || !hasNote(p, "by hand") {
+			t.Errorf("%s: notes = %q", name, p.Notes)
+		}
+		for _, n := range p.Notes {
+			if strings.Contains(n, "ask an agent in a Conductor workspace to write") || strings.Contains(n, "ask an agent in one of the Conductor workspaces to write") {
+				t.Errorf("%s: note still asks an agent to write the file as if Conductor reads it: %q", name, n)
+			}
+		}
+	}
+}

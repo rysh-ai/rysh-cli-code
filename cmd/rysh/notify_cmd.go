@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/gateway"
 	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
+	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/needsyou"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
@@ -95,6 +97,27 @@ func buildNeedsYouSinks(cfg config.Config, ryshDir string, session needsyou.Requ
 	return sinks, nil
 }
 
+// nudgeKeyGap lets the agent's TUI take each key (the interrupt first) before
+// the next arrives.
+const nudgeKeyGap = 400 * time.Millisecond
+
+// paneNudger types an AGENT-HEALTH nudge into a pane through its raw input:
+// the same path a person's keys take, nothing more.
+func paneNudger(c *cli.Client) func(string, needsyou.Nudge) error {
+	return func(paneID string, n needsyou.Nudge) error {
+		subject := msg.T("pane", paneID, "rawinput")
+		for i, k := range needsyou.NudgeKeys(n) {
+			if i > 0 {
+				time.Sleep(nudgeKeyGap)
+			}
+			if err := c.SendToSubject(subject, &msg.MsgRawKeyInput{PaneID: paneID, Data: k}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // mintDaemonID is the PWA account push's daemon id (tests stub it).
 var mintDaemonID = gateway.MintDaemonID
 
@@ -115,8 +138,19 @@ func startNeedsYouNotifier(cfg config.Config, sessionName string, natsPort int, 
 	for _, p := range n.Problems {
 		logger.Warn(progname.Rewrite("rysh: needs-you notifier config"), "problem", p)
 	}
+	daily := cfg.NotifyDailyReport
+	for _, p := range daily.Problems {
+		logger.Warn(progname.Rewrite("rysh: daily report config"), "problem", p)
+	}
 	if !n.Enabled() {
+		if daily.Enabled() && daily.Send {
+			logger.Warn(progname.Rewrite("rysh: notify.daily_report.send needs a notify.needs_you sink; the report is only written"))
+		}
 		return nil
+	}
+	dailyMarker := ""
+	if daily.Enabled() && daily.Send && cfg.RyshDir != "" {
+		dailyMarker = filepath.Join(cfg.RyshDir, "reports", ".last-daily")
 	}
 	c, err := cli.NewPersistentClient(natsPort, sessionName)
 	if err != nil {
@@ -135,7 +169,11 @@ func startNeedsYouNotifier(cfg config.Config, sessionName string, natsPort int, 
 		defer close(done)
 		err := needsyou.Run(ctx, subscribeExactClient{c}, needsyou.Options{
 			Session: sessionName, Host: notifyHost(), After: n.After, Cooldown: n.Cooldown,
-			DoneAfter: n.DoneAfter, Sinks: sinks, Logger: logger,
+			DoneAfter: n.DoneAfter, Spend: len(cfg.NotifySpend) > 0, SpendLevels: cfg.NotifySpend, Sinks: sinks, DailyMarker: dailyMarker, Logger: logger,
+			Health: needsyou.HealthConfig{NoOutput: n.AgentHealth.NoOutput, Idle: n.AgentHealth.Idle,
+				Repeat: n.AgentHealth.Repeat, Restart: n.AgentHealth.Restart},
+			Nudge: paneNudger(c),
+			Rules: needsYouRules(n.Rules),
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			logger.Warn(progname.Rewrite("rysh: needs-you notifier stopped"), "err", err)
@@ -146,7 +184,7 @@ func startNeedsYouNotifier(cfg config.Config, sessionName string, natsPort int, 
 		names = append(names, s.Name())
 	}
 	logger.Info(progname.Rewrite("rysh: needs-you notifier on"), "sinks", strings.Join(names, ","),
-		"after", n.After.String(), "cooldown", n.Cooldown.String(), "done_after", n.DoneAfter.String())
+		"after", n.After.String(), "cooldown", n.Cooldown.String(), "done_after", n.DoneAfter.String(), "rules", len(n.Rules))
 	return func() {
 		cancel()
 		select {
@@ -155,6 +193,16 @@ func startNeedsYouNotifier(cfg config.Config, sessionName string, natsPort int, 
 		}
 		c.Close()
 	}
+}
+
+// needsYouRules hands the parsed notify.rules to the notifier.
+func needsYouRules(in []config.NotifyRule) []needsyou.Rule {
+	out := make([]needsyou.Rule, 0, len(in))
+	for _, r := range in {
+		out = append(out, needsyou.Rule{Pane: r.Pane, BlockedAfter: r.BlockedAfter, On: r.On, Quiet: r.Quiet, HoldApprovals: r.HoldApprovals,
+			CostOverLevel: r.CostOverLevel})
+	}
+	return out
 }
 
 // notifyAssistantRequester connects `rysh notify test` to the running session,

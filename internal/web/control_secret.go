@@ -376,6 +376,10 @@ func (s *Server) hostOK(r *http.Request) bool {
 	if forwarded(r) {
 		return true
 	}
+	if arrivedLAN(r) {
+		_, port := s.LANAddr()
+		return bindHostOK(r.Host, port)
+	}
 	if arrivedShared(r) {
 		_, port := s.SharedAddr()
 		return bindHostOK(r.Host, port)

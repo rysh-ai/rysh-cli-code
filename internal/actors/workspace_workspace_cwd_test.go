@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
 )
@@ -90,8 +92,16 @@ func TestCmdWorkspaceCwdWritesConfig(t *testing.T) {
 	w.cmdWorkspaceCwd(&out, target)
 
 	raw, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(raw), "working_directory") || !strings.Contains(string(raw), target) {
-		t.Errorf("config not updated with workspace working_directory:\n%s", raw)
+	// Compare the parsed value: a double-quoted YAML scalar escapes the
+	// backslashes of a Windows path, so the raw text never holds target.
+	var got struct {
+		Workspace []struct {
+			Name             string `yaml:"name"`
+			WorkingDirectory string `yaml:"working_directory"`
+		} `yaml:"workspace"`
+	}
+	if err := yaml.Unmarshal(raw, &got); err != nil || len(got.Workspace) != 1 || got.Workspace[0].WorkingDirectory != target {
+		t.Errorf("config not updated with workspace working_directory %q (%v):\n%s", target, err, raw)
 	}
 	if !strings.Contains(out.String(), "written to") {
 		t.Errorf("output %q does not confirm config write", out.String())

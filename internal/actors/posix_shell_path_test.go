@@ -5,6 +5,7 @@ package actors
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -113,6 +114,9 @@ func TestAWindowsPaneClaudeCwdIsWrittenWithForwardSlashes(t *testing.T) {
 // UNIX IS UNCHANGED: a '\' in a unix name is a name character, not a
 // separator, and keeps its any-shell spelling.
 func TestUnixShellLinesKeepABackslashInAName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SKIP on windows (NOT a pass): '\\' is a path separator to the Windows path functions; this pins the unix spelling")
+	}
 	withShellSeparator(t, '/')
 	line := nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: goodSID, Cwd: `/tmp/a\b/`, Resume: true})
 	if !strings.Contains(line, `cd -- '/tmp/a'\\'b' && `) || !strings.Contains(line, `its directory /tmp/a'\\'b/ is missing`) {

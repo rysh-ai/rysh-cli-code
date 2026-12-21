@@ -49,6 +49,7 @@ func (p *PaneActor) lifecycleEvent(kind paneEventKind, program, reason string) {
 // Called wherever p.meta is written (mailbox goroutine).
 func (p *PaneActor) noteMetaChanged() {
 	p.sandboxedAtomic.Store(strings.TrimSpace(p.meta[metaAgentSandbox]) != "")
+	p.waitSID.Store(strings.TrimSpace(p.meta[metaClaudeSessionID]))
 	if p.pub != nil {
 		p.noteUsageLabels(p.pub.SendUsagePaneLabels)
 	}

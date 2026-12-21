@@ -4,19 +4,24 @@ package actors
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	sharedagentic "github.com/rysh-ai/rysh-cli-shared/agentic"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
+	"github.com/rysh-ai/rysh-cli-code/internal/policytest"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 )
 
 // loadPolicy loads the project policy and merges the org policy over it
@@ -46,7 +51,14 @@ const centralPolicyFile = "org-policy-central.yaml"
 // it reads only the config and centralPolicySeen, never actor state. The
 // same org-file choice as orgPolicyFile.
 func mergeRulesFor(ryshDir, orgFile string, central *atomic.Pointer[string]) func() policy.MergeRules {
-	return func() policy.MergeRules {
+	load := policyOnDiskFor(ryshDir, orgFile, central)
+	return func() policy.MergeRules { return load().MergeRules() }
+}
+
+// policyOnDiskFor reads the project and org policy files as they are on disk
+// now, with the same org-file choice as orgPolicyFile.
+func policyOnDiskFor(ryshDir, orgFile string, central *atomic.Pointer[string]) func() *policy.Policy {
+	return func() *policy.Policy {
 		org := strings.TrimSpace(orgFile)
 		if org == "" {
 			if p := central.Load(); p != nil {
@@ -55,8 +67,16 @@ func mergeRulesFor(ryshDir, orgFile string, central *atomic.Pointer[string]) fun
 				}
 			}
 		}
-		return policy.Merge(policy.LoadOrg(org), policy.Load(ryshDir)).MergeRules()
+		return policy.Merge(policy.LoadOrg(org), policy.Load(ryshDir))
 	}
+}
+
+// shellRulesFor is the shell verdict of the policy on disk now, from the same
+// files as mergeRulesFor: the SEC-REVIEW scan of a merge plan reads it off the
+// actor goroutine.
+func shellRulesFor(ryshDir, orgFile string, central *atomic.Pointer[string]) func() policy.ShellRules {
+	load := policyOnDiskFor(ryshDir, orgFile, central)
+	return func() policy.ShellRules { return load().ShellRules() }
 }
 
 // orgPolicyFile resolves which org policy the merge reads.
@@ -130,6 +150,9 @@ func (w *WorkspaceActor) applyCentralPolicy(body []byte) {
 //	                  org policy provenance when one is active)
 //	##policy reload   re-read .rysh/policy.yaml + the org policy file and
 //	                  re-apply (fail-closed)
+//	##policy test <file> [--since 7d] [--max n]
+//	                  dry-run a candidate policy against claude's shell
+//	                  calls in this workspace (POLICY-TEST); nothing applied
 func (w *WorkspaceActor) handlePolicyCommand(out *strings.Builder, paneID string, args []string) {
 	sub := ""
 	if len(args) > 0 {
@@ -146,6 +169,17 @@ func (w *WorkspaceActor) handlePolicyCommand(out *strings.Builder, paneID string
 		w.applyPolicy(out)
 		fmt.Fprintf(out, "%s", w.policy.Summary())
 		w.renderRequiredSecretStatus(out)
+	case "test":
+		org := policy.LoadOrg(w.orgPolicyFile())
+		if org != nil && org.Err != nil {
+			fmt.Fprintf(out, "##policy test: the org policy does not load: %v\n", org.Err)
+			w.failRysh("##policy test: the org policy does not load")
+			return
+		}
+		if err := runPolicyTest(out, args[1:], policyTestEnv{Current: w.policy, Org: org,
+			Workspace: w.browserWorkDir(), Now: time.Now(), Known: w.knownSecretValues()}); err != nil {
+			w.failRysh("##policy test: %v", err)
+		}
 	case "", "show", "status":
 		if w.policy == nil {
 			w.policy = policy.Empty()
@@ -154,9 +188,97 @@ func (w *WorkspaceActor) handlePolicyCommand(out *strings.Builder, paneID string
 		w.renderManaged(out)
 		w.renderRequiredSecretStatus(out)
 	default:
-		fmt.Fprintf(out, "usage: ##policy [show] | ##policy reload\n")
+		fmt.Fprint(out, policyUsage)
 		w.failRyshUsage("unknown ##policy subcommand: %q", sub)
 	}
+}
+
+const policyUsage = "usage: ##policy [show] | ##policy reload | ##policy test <file> [--since 7d] [--max n]\n"
+
+// policyTestEnv is what ##policy test reads from the actor (POLICY-TEST).
+type policyTestEnv struct {
+	Current, Org *policy.Policy
+	Workspace    string
+	Now          time.Time
+	Known        []string
+}
+
+// policyTestDefaults: a week of calls, ten rows of each change.
+const (
+	policyTestWindow = 7 * 24 * time.Hour
+	policyTestMax    = 10
+)
+
+// runPolicyTest is ##policy test, free of the actor: it dry-runs the
+// candidate file (relative to the workspace) against claude's shell calls in
+// the window, with the session's secret values redacted. It only reads.
+func runPolicyTest(out *strings.Builder, args []string, env policyTestEnv) error {
+	fail := func(err error) error {
+		fmt.Fprintf(out, "##policy test: %v\n", err)
+		return err
+	}
+	file, window, max := "", policyTestWindow, policyTestMax
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; a {
+		case "--since", "--max":
+			if i+1 >= len(args) {
+				return fail(fmt.Errorf("%s needs a value\n%s", a, strings.TrimSuffix(policyUsage, "\n")))
+			}
+			v := args[i+1]
+			i++
+			if a == "--since" {
+				d, err := parsePolicyTestWindow(v)
+				if err != nil {
+					return fail(err)
+				}
+				window = d
+			} else {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 1 {
+					return fail(fmt.Errorf("--max %q: want a whole number of at least 1", v))
+				}
+				max = n
+			}
+		default:
+			if strings.HasPrefix(a, "-") || file != "" {
+				return fail(fmt.Errorf("unexpected %q\n%s", a, strings.TrimSuffix(policyUsage, "\n")))
+			}
+			file = a
+		}
+	}
+	if file == "" {
+		return fail(errors.New(strings.TrimSuffix(policyUsage, "\n")))
+	}
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(env.Workspace, file)
+	}
+	current := env.Current
+	if current == nil {
+		current = policy.Empty()
+	}
+	known := env.Known
+	var b strings.Builder
+	err := policytest.Run(&b, policytest.Options{
+		Current: current, Org: env.Org, CandidatePath: file,
+		ProjectsDir: claudeProjectsDir(), Workspace: env.Workspace, Since: env.Now.Add(-window),
+		Redact: func(s string) string { return tools.RedactSecrets(s, known) }, Max: max,
+	})
+	if err != nil {
+		return fail(err)
+	}
+	out.WriteString(b.String())
+	return nil
+}
+
+// parsePolicyTestWindow reads --since: whole days ("7d") or a Go duration ("36h").
+func parsePolicyTestWindow(v string) (time.Duration, error) {
+	if n, err := strconv.Atoi(strings.TrimSuffix(v, "d")); err == nil && strings.HasSuffix(v, "d") && n > 0 {
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d, nil
+	}
+	return 0, fmt.Errorf("--since %q: want days like 7d or a duration like 36h", v)
 }
 
 // policyGateBlocked is the shared fail-closed check for every actor that
@@ -209,6 +331,7 @@ func (w *WorkspaceActor) syncPolicyGate() {
 		failed := policy.FailClosedFS(fmt.Sprintf("%s failed to load", path))
 		policy.SetActiveFS(failed)
 		w.publishSandboxRules(failed)
+		w.publishShellRules(policy.FailedShellRules(fmt.Sprintf("%s failed to load", path)))
 		// A broken policy applies no rules; the fail-closed gate above refuses
 		// execution anyway, so clear any previously-installed approval policy.
 		sharedagentic.SetApprovalPolicy(nil)
@@ -225,10 +348,12 @@ func (w *WorkspaceActor) syncPolicyGate() {
 			"missing", missing)
 		policy.SetBlocked("required secret(s) not registered for redaction: " +
 			strings.Join(missing, ", ") + " — add with `##secret new <NAME> <VALUE>` (clears automatically)")
+		w.publishShellRules(policy.FailedShellRules("required secret(s) not registered for redaction: " + strings.Join(missing, ", ")))
 		sharedagentic.SetApprovalPolicy(nil)
 		return
 	}
 	policy.ClearBlocked()
+	w.publishShellRules(w.policy.ShellRules())
 	w.installApprovalPolicy()
 }
 
@@ -388,6 +513,23 @@ func (w *WorkspaceActor) publishFSRules() {
 	r := w.policy.ResolveFS(filepath.Dir(w.cfg.RyshDir))
 	policy.SetActiveFS(r)
 	w.publishSandboxRules(r)
+}
+
+// publishShellRules writes this workspace's restrictive shell rules for a
+// hook process (CURSOR-GOV): a governed Cursor pane's `rysh hook emit` runs
+// outside this process and reads them from <rysh>/sandbox/shell-rules.json.
+// A failed write removes the file, and every command in such a pane is then
+// refused.
+func (w *WorkspaceActor) publishShellRules(r policy.ShellRules) {
+	if strings.TrimSpace(w.cfg.RyshDir) == "" {
+		return
+	}
+	path := policy.ShellRulesPath(w.cfg.RyshDir)
+	if err := policy.WriteShellRules(path, r); err != nil {
+		_ = os.Remove(path)
+		slog.Warn("policy: cannot publish the shell rules; governed Cursor panes will refuse every command",
+			"path", path, "err", err)
+	}
 }
 
 // publishSandboxRules writes this workspace's fs rules for the sandbox (design

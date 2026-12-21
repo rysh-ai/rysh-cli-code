@@ -528,10 +528,11 @@ func (w *WorkspaceActor) restoreFromState(ctx actor.Context, state workspaceKV) 
 		pid := ctx.Spawn(tabProps)
 
 		info := &tabInfo{
-			id:    tkvCopy.ID,
-			title: tkvCopy.Title,
-			actor: ta,
-			pid:   pid,
+			id:       tkvCopy.ID,
+			title:    tkvCopy.Title,
+			actor:    ta,
+			pid:      pid,
+			restored: true,
 		}
 		w.tabs = append(w.tabs, info)
 
@@ -540,6 +541,7 @@ func (w *WorkspaceActor) restoreFromState(ctx actor.Context, state workspaceKV) 
 			for _, gkv := range lkv.PaneGroups {
 				for _, pkv := range gkv.PaneRefs {
 					w.registerAlias(pkv.Title)
+					info.restoredPanes++
 				}
 			}
 		}

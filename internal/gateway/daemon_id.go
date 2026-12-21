@@ -125,7 +125,7 @@ func registerDaemon(ctx context.Context, cfg config.UpstreamConfig) (string, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	req.Header.Set("X-API-Key", cfg.APIKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := keyHTTPClient().Do(req) // carries the key: no redirect, no env proxy (15779)
 	if err != nil {
 		return "", errors.New("could not reach the server")
 	}

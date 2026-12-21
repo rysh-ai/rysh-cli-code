@@ -106,12 +106,25 @@ type ChannelConfig struct {
 	// signature validation possible (Twilio signs the URL it requested, so the
 	// adapter cannot reconstruct it from the loopback request alone).
 	//
-	// SMS/MMS only: voice calls are not handled. A voice webhook reaching this
-	// endpoint is logged and rejected rather than answered.
-	Number     string `json:"number,omitempty" yaml:"number"`
-	Provider   string `json:"provider,omitempty" yaml:"provider"`
-	AccountSID string `json:"account_sid,omitempty" yaml:"account_sid"`
-	AuthToken  string `json:"auth_token,omitempty" yaml:"auth_token"`
+	// Voice calls are off unless Voice is set (VOICE a): then a call from a
+	// number in VoiceCallers (exact E.164) is answered with speech input on the
+	// same signed webhook; any other call is rejected. VoiceMaxSeconds caps a
+	// call (0 = 300, at most 1800) and VoiceCallsPerDay the answered calls
+	// (0 = 10); one call at a time.
+	Number           string   `json:"number,omitempty" yaml:"number"`
+	Provider         string   `json:"provider,omitempty" yaml:"provider"`
+	AccountSID       string   `json:"account_sid,omitempty" yaml:"account_sid"`
+	AuthToken        string   `json:"auth_token,omitempty" yaml:"auth_token"`
+	Voice            bool     `json:"voice,omitempty" yaml:"voice"`
+	VoiceCallers     []string `json:"voice_callers,omitempty" yaml:"voice_callers"`
+	VoiceMaxSeconds  int      `json:"voice_max_seconds,omitempty" yaml:"voice_max_seconds"`
+	VoiceCallsPerDay int      `json:"voice_calls_per_day,omitempty" yaml:"voice_calls_per_day"`
+	// VoicePINs is each voice caller's DTMF PIN (6-12 digits), written in the
+	// skill file as a secret reference (${NAME}), never inline. Caller ID is
+	// spoofable, so a listed caller with no valid PIN is rejected
+	// (security-lead 15723 HIGH-1). Kept in JSON like AuthToken, so the
+	// create message and the registry KV carry it (15732 MED-1).
+	VoicePINs map[string]string `json:"voice_pins,omitempty" yaml:"voice_pins"`
 
 	// Microsoft Teams (Azure Bot Service / Bot Framework). AppID is the bot's
 	// Microsoft App (client) ID and AppSecret its client secret — the same

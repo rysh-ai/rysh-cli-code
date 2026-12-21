@@ -68,6 +68,9 @@ func runAssistant(cfg config.Config, configPath string, args []string) error {
 	if hasFlag(args, "--install-daemon") {
 		return installAssistantDaemon(cfg)
 	}
+	if len(args) > 0 && args[0] == "test" {
+		return runAssistantTest(args[1:], defaultDoctorDeps(cfg), os.Stdout)
+	}
 
 	return runAssistantWith(cfg, configPath, args, assistantEnv{
 		in:   bufio.NewReader(os.Stdin),
@@ -137,6 +140,7 @@ func printAssistantUsage() {
 	fmt.Println(progname.Rewrite("usage: rysh assistant                      guided bring-up (TTY)"))
 	fmt.Println(progname.Rewrite("       rysh assistant [flags]              scriptable, no TTY needed"))
 	fmt.Println(progname.Rewrite("       rysh assistant --install-daemon     write the OS auto-start unit (opt-in)"))
+	fmt.Println(progname.Rewrite("       rysh assistant test --channel <c>   check one channel's credentials, one JSON line, no value"))
 	fmt.Println()
 	fmt.Println(progname.Rewrite("provider flags (only needed when no provider is configured; same as rysh onboard):"))
 	fmt.Println("  --provider <name>        anthropic (default) | openai | ollama")
@@ -146,14 +150,19 @@ func printAssistantUsage() {
 	fmt.Println("  --no-validate            skip the live validation ping")
 	fmt.Println()
 	fmt.Println("assistant flags:")
-	fmt.Println("  --channel <preset>       slack (recommended) | telegram | discord | whatsapp | signal | imessage")
+	fmt.Println("  --channel <preset>       slack (recommended) | telegram | discord | email | whatsapp | signal | imessage")
 	fmt.Println("  --owner <id>             YOUR contact id on that channel — the ONLY allowlisted sender")
 	fmt.Println("                           (Slack member ID U…/W…; Discord/Telegram numeric user id;")
-	fmt.Println("                           WhatsApp/Signal +E.164 number; iMessage handle)")
+	fmt.Println("                           WhatsApp/Signal +E.164 number; e-mail: your bare address;")
+	fmt.Println("                           iMessage handle)")
 	fmt.Println("  --<cred> / --<cred>-env  per-preset credentials, e.g. --bot-token-env TG_TOKEN,")
 	fmt.Println("                           --phone <id> --api-key-env WHATSAPP_API_KEY, --sidecar-addr <addr>")
+	fmt.Println("  --relay                  WhatsApp through rysh-server: it serves Meta's webhook and keeps")
+	fmt.Println("                           the token; needs the [upstream] config, takes no WhatsApp credential")
 	fmt.Println("  --overwrite-profile      regenerate an existing SKILL.md (never done implicitly)")
 	fmt.Println("  --start                  spawn the session daemon + assistant now (headless consent)")
+	fmt.Println("  --restart                with --start: stop this directory's live session daemon first, so a")
+	fmt.Println("                           fresh one reads the current environment (a hosted run's new model key)")
 	fmt.Println("  --verify / --no-verify   wait for your first real message to arrive (default: on in a")
 	fmt.Println("                           TTY when a channel started; never blocks a scripted run)")
 	fmt.Println()
@@ -394,7 +403,15 @@ func ensureAssistantProfile(cfg config.Config, args []string, in *bufio.Reader, 
 	}
 	var fields []credField
 	var values []string
-	for attempt := 1; ; attempt++ {
+	if hasFlag(args, "--relay") {
+		if err := checkAssistantRelay(cfg, channel, args); err != nil {
+			return "", "", path, false, err
+		}
+		// The relay holds no platform credential: rysh-server serves the
+		// webhook and sends with the token it keeps (whatsapp-humanoid-testing.md).
+		fields, values = []credField{{Key: "relay", IsBool: true}}, []string{"true"}
+	}
+	for attempt := 1; fields == nil; attempt++ {
 		fields, values, err = collectAssistantCreds(channel, args, in, tty)
 		if err != nil {
 			return "", "", path, false, err
@@ -402,6 +419,7 @@ func ensureAssistantProfile(cfg config.Config, args []string, in *bufio.Reader, 
 		if hooks.checkCreds == nil || !hooks.checkCreds(channel, fields, values) || attempt >= maxCredAttempts {
 			break
 		}
+		fields = nil
 	}
 
 	owner = strings.TrimSpace(flagVal(args, "--owner"))
@@ -441,6 +459,26 @@ func ensureAssistantProfile(cfg config.Config, args []string, in *bufio.Reader, 
 	fmt.Printf("\nassistant profile written: %s\n", path)
 	fmt.Printf("  %s\n", preset.Note)
 	return channel, owner, path, created, nil
+}
+
+// checkAssistantRelay refuses a --relay run that cannot work: relay is the
+// WhatsApp path through rysh-server, it reaches the server only through the
+// [upstream] config, and a direct-mode credential flag beside it would be
+// silently ignored.
+func checkAssistantRelay(cfg config.Config, channel string, args []string) error {
+	if channel != "whatsapp" {
+		return fmt.Errorf("--relay is for --channel whatsapp only (got %s)", channel)
+	}
+	for _, f := range []string{"--phone", "--api-key", "--api-key-env", "--verify-token", "--verify-token-env", "--app-secret", "--app-secret-env"} {
+		if flagVal(args, f) != "" {
+			return fmt.Errorf("--relay takes no WhatsApp credential, but %s was given: rysh-server holds the token and the phone number id", f)
+		}
+	}
+	up := cfg.Upstream
+	if !up.Enabled || up.URL == "" || up.APIKey == "" {
+		return errors.New("--relay needs the upstream config (upstream: enabled, url, api_key, workspace in rysh.config.yaml): the relay reaches rysh-server through it")
+	}
+	return nil
 }
 
 // maxCredAttempts bounds how often a rejected credential is asked for again.
@@ -497,7 +535,7 @@ func pickPresetFrom(presets []assistantPreset, heading string, args []string, in
 // flag value is refused, as rysh setup refuses it: argv is visible to every
 // process. The value is never echoed back.
 func collectAssistantCreds(channel string, args []string, in *bufio.Reader, tty bool) ([]credField, []string, error) {
-	fields := channelCredFields(channel)
+	fields := assistantCredFields(channel)
 	for _, f := range fields {
 		flagName := "--" + strings.ReplaceAll(f.Key, "_", "-")
 		if f.EnvName != "" && flagVal(args, flagName) != "" {
@@ -600,10 +638,12 @@ func assistantChannelPolicy(path, channel string) (governance, replyMode string)
 // Step 4 — daemon + humanoid activation
 // ---------------------------------------------------------------------------
 
-// The daemon spawn and the ## command path ensureAssistantDaemon drives; tests
-// replace both, so no test starts a real daemon or reaches a real bus.
+// The daemon spawn, stop and the ## command path ensureAssistantDaemon drives;
+// tests replace them, so no test starts or signals a real daemon or reaches a
+// real bus.
 var (
 	assistantSpawnDaemon = spawnDaemon
+	assistantStopSession = stopSession
 	assistantRyshCommand = cli.RyshCommand
 )
 
@@ -667,6 +707,17 @@ func ensureAssistantDaemon(cfg config.Config, args []string, in *bufio.Reader, t
 		return "", err
 	}
 	live = ours
+	// --restart (design 144 D10 m3b): a daemon keeps the environment it was
+	// started with, so a hosted run's new model key (a fresh credentials-proxy
+	// placeholder after a sandbox resume) reaches it only through a new daemon.
+	// Only this directory's own daemon is stopped (checked just above).
+	if live && hasFlag(args, "--restart") {
+		fmt.Printf("restarting session daemon %q (--restart)…\n", sessionName)
+		if err := assistantStopSession(store, sessionName); err != nil {
+			return "", fmt.Errorf("restart: %w", err)
+		}
+		live = false
+	}
 	if !live {
 		fmt.Printf("spawning session daemon %q…\n", sessionName)
 		h, err := assistantSpawnDaemon(sessionName, cfg.LogLevel, "", false)
@@ -904,6 +955,12 @@ func checkAssistantChannel(profilePath, channel string, deps doctorDeps) *channe
 // credentials. No value is ever printed: an error text that echoes one is
 // redacted to its ${NAME} first.
 func checkChannelConfig(channel string, cc msg.ChannelConfig, deps doctorDeps) channelCheck {
+	if cc.Relay {
+		// Nothing to probe here: the platform token stays on rysh-server, and
+		// a local probe without it could only FAIL a channel that works.
+		return channelCheck{Status: doctorWarn,
+			Detail: fmt.Sprintf("%s — relay via rysh-server: the server holds the credentials, so they are checked when the channel starts", channel)}
+	}
 	resolved, missing, err := resolveChannelConfigRefs(cc, deps.lookupRef)
 	if err != nil {
 		return channelCheck{Status: doctorFail, Detail: fmt.Sprintf("%s — cannot resolve the channel config: %v", channel, err)}
@@ -1107,20 +1164,34 @@ func runBestEffort(name string, args ...string) {
 
 // readSecretInput reads one secret line. On a real terminal the echo is off
 // (term.ReadPassword) so the value never appears on screen or in a scrollback;
-// otherwise — piped input, tests — it reads the line from in. Tests replace it.
+// otherwise — piped input, tests — it reads the line from in. A value with
+// hidden characters (cleanSecretInput) is refused and asked for again; at the
+// end of input it returns "". Tests replace it.
 var readSecretInput = func(in *bufio.Reader, label string) string {
-	fmt.Printf("%s (input hidden): ", label)
 	fd := int(os.Stdin.Fd())
-	if term.IsTerminal(fd) {
-		b, err := term.ReadPassword(fd)
-		fmt.Println()
-		if err != nil {
-			return ""
+	for {
+		fmt.Printf("%s (input hidden): ", label)
+		var raw string
+		if term.IsTerminal(fd) {
+			b, err := term.ReadPassword(fd)
+			fmt.Println()
+			if err != nil {
+				return ""
+			}
+			raw = string(b)
+		} else {
+			line, err := in.ReadString('\n')
+			if err != nil && line == "" {
+				return ""
+			}
+			raw = line
 		}
-		return strings.TrimSpace(string(b))
+		v, err := cleanSecretInput(raw)
+		if err == nil {
+			return v
+		}
+		fmt.Println(err)
 	}
-	line, _ := in.ReadString('\n')
-	return strings.TrimSpace(line)
 }
 
 // promptLine reads one trimmed line with a default.

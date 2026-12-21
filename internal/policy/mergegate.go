@@ -26,7 +26,18 @@ type MergeSpec struct {
 	RequireChecks   []string `yaml:"require_checks"`
 	AllowNoChecks   *bool    `yaml:"allow_no_checks"`
 	RequireUpToDate *bool    `yaml:"require_up_to_date"`
+	// BlockOn names the security classes (SEC-REVIEW) whose findings in a
+	// pull request's diff close the merge gate.
+	BlockOn []string `yaml:"block_on"`
+	// CI-LOOP: ci_autofix sends a failed check's log to the agent without a
+	// click (org file only, like allow_no_checks); ci_max_tries caps the sends
+	// per pane (1..10, lowest wins).
+	CIAutofix  *bool `yaml:"ci_autofix"`
+	CIMaxTries *int  `yaml:"ci_max_tries"`
 }
+
+// SecurityClasses are the classes merge.block_on may name.
+var SecurityClasses = []string{"dependency", "risky_command", "secret"}
 
 // MergeMethods are GitHub's three, in the order rules list them.
 var MergeMethods = []string{"merge", "rebase", "squash"}
@@ -37,7 +48,7 @@ func parseMerge(node *yaml.Node) (MergeSpec, error) {
 		return spec, nil
 	}
 	if node.Kind != yaml.MappingNode {
-		return spec, errors.New("merge: must be a mapping with deny, methods, require_checks, allow_no_checks and require_up_to_date")
+		return spec, errors.New("merge: must be a mapping with deny, methods, require_checks, allow_no_checks, require_up_to_date, ci_autofix, ci_max_tries and block_on")
 	}
 	raw, err := yaml.Marshal(node)
 	if err != nil {
@@ -51,6 +62,14 @@ func parseMerge(node *yaml.Node) (MergeSpec, error) {
 	for _, m := range spec.Methods {
 		if !contains(MergeMethods, m) {
 			return MergeSpec{}, fmt.Errorf("merge.methods: %q is not merge, rebase or squash", m)
+		}
+	}
+	if spec.CIMaxTries != nil && (*spec.CIMaxTries < 1 || *spec.CIMaxTries > 10) {
+		return MergeSpec{}, fmt.Errorf("merge.ci_max_tries: %d is not 1..10", *spec.CIMaxTries)
+	}
+	for _, c := range spec.BlockOn {
+		if !contains(SecurityClasses, c) {
+			return MergeSpec{}, fmt.Errorf("merge.block_on: %q is not secret, dependency or risky_command", c)
 		}
 	}
 	return spec, nil
@@ -72,6 +91,10 @@ type MergeRules struct {
 	RequireChecks   []string `json:"require_checks"`
 	AllowNoChecks   bool     `json:"allow_no_checks"`
 	RequireUpToDate bool     `json:"require_up_to_date"`
+	BlockOn         []string `json:"block_on"` // security classes that close the gate
+	// CIAutofix and CIMaxTries are CI-LOOP's (0: the default cap).
+	CIAutofix  bool `json:"ci_autofix"`
+	CIMaxTries int  `json:"ci_max_tries"`
 	// Source is which files were read: none | project | org | org+project;
 	// Hash the sha256 of their bytes (org+project joined by "+").
 	Source string `json:"source"`
@@ -83,7 +106,8 @@ type MergeRules struct {
 // MergeRules resolves the merge: section, strictest wins: deny from either
 // file; methods intersect; require_checks union; allow_no_checks only when
 // the org file says true and no file says false; require_up_to_date from
-// either.
+// either; ci_autofix like allow_no_checks (org true, no file false);
+// ci_max_tries the lowest set.
 func (p *Policy) MergeRules() MergeRules {
 	r := MergeRules{Methods: append([]string(nil), MergeMethods...), Source: "none"}
 	if p == nil {
@@ -110,6 +134,7 @@ func (p *Policy) MergeRules() MergeRules {
 		r.Source, r.Hash = join(src, "+"), join(hash, "+")
 	}
 	allowSaid, allowFalse := false, false
+	autoSaid, autoFalse := false, false
 	for _, s := range specs {
 		if s.Deny != nil && *s.Deny {
 			r.Deny = true
@@ -124,6 +149,7 @@ func (p *Policy) MergeRules() MergeRules {
 			r.Methods = keep
 		}
 		r.RequireChecks = unionStrings(r.RequireChecks, s.RequireChecks)
+		r.BlockOn = unionStrings(r.BlockOn, s.BlockOn)
 		if s.AllowNoChecks != nil {
 			if *s.AllowNoChecks {
 				allowSaid = allowSaid || s.org
@@ -134,13 +160,26 @@ func (p *Policy) MergeRules() MergeRules {
 		if s.RequireUpToDate != nil && *s.RequireUpToDate {
 			r.RequireUpToDate = true
 		}
+		if s.CIAutofix != nil {
+			if *s.CIAutofix {
+				autoSaid = autoSaid || s.org
+			} else {
+				autoFalse = true
+			}
+		}
+		if s.CIMaxTries != nil && (r.CIMaxTries == 0 || *s.CIMaxTries < r.CIMaxTries) {
+			r.CIMaxTries = *s.CIMaxTries
+		}
 	}
 	r.AllowNoChecks = allowSaid && !allowFalse
+	r.CIAutofix = autoSaid && !autoFalse
 	if r.Methods == nil {
 		r.Methods = []string{}
 	}
 	r.RequireChecks = append([]string(nil), r.RequireChecks...)
 	sort.Strings(r.RequireChecks)
+	r.BlockOn = append([]string(nil), r.BlockOn...)
+	sort.Strings(r.BlockOn)
 	return r
 }
 

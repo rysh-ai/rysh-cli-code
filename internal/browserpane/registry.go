@@ -191,6 +191,22 @@ func (r *Registry) ReleaseControl(paneID, holder string) {
 	}
 }
 
+// ReleaseHolders hands every pane whose holder match accepts back to the
+// agent and returns those panes, sorted.
+func (r *Registry) ReleaseHolders(match func(holder string) bool) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for paneID, h := range r.ctl {
+		if match(h) {
+			delete(r.ctl, paneID)
+			out = append(out, paneID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Controller names who drives paneID: "agent" or "user:<holder>".
 func (r *Registry) Controller(paneID string) string {
 	r.mu.Lock()

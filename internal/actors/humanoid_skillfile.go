@@ -66,6 +66,8 @@ type humanoidFrontmatter struct {
 	// Role is the `role:` block (G15a); nil = not a role agent.
 	Role     *msg.HumanoidRole            `yaml:"role"`
 	Contacts map[string]msg.ChannelConfig `yaml:"contacts"`
+	// ChatTask is the `chat_task:` block (CHAT-TASK, design 073); nil = off.
+	ChatTask *chatTaskYAML `yaml:"chat_task"`
 }
 
 // humanoidDefinition holds the parsed result of a humanoid skill file.
@@ -180,6 +182,24 @@ func unresolvedCredentialRef(cc msg.ChannelConfig) error {
 // resolveChannelEnvVars resolves ${VAR} references in all string fields of a
 // ChannelConfig using the supplied expander, which applies the session →
 // config → environment secret precedence.
+// voicePINRef is the only form a voice_pins value takes in a skill file.
+var voicePINRef = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_]*\}$`)
+
+// voicePINRefs refuses an inline voice PIN (security-lead 15732 MED-1). The
+// error names the number by its last 4 digits and the key, never the value.
+func voicePINRefs(cc msg.ChannelConfig) error {
+	for number, ref := range cc.VoicePINs {
+		if !voicePINRef.MatchString(ref) {
+			tail := number
+			if len(tail) > 4 {
+				tail = tail[len(tail)-4:]
+			}
+			return fmt.Errorf("voice_pins for the number ending %s must be a secret reference like ${VOICE_PIN_NAME}, not a value", tail)
+		}
+	}
+	return nil
+}
+
 func resolveChannelEnvVars(cc msg.ChannelConfig, expand func(string) string) msg.ChannelConfig {
 	cc.Phone = expand(cc.Phone)
 	cc.APIKey = expand(cc.APIKey)
@@ -205,6 +225,14 @@ func resolveChannelEnvVars(cc msg.ChannelConfig, expand func(string) string) msg
 	cc.AccountSID = expand(cc.AccountSID)
 	cc.AuthToken = expand(cc.AuthToken)
 	cc.WebhookURL = expand(cc.WebhookURL)
+	// Voice PINs are secret references (checked at load, voicePINRefs).
+	if len(cc.VoicePINs) > 0 {
+		pins := make(map[string]string, len(cc.VoicePINs))
+		for number, ref := range cc.VoicePINs {
+			pins[number] = expand(ref)
+		}
+		cc.VoicePINs = pins
+	}
 	// Teams: app_id and tenant_id are identifiers rather than secrets, but they
 	// expand like every other field so a skill file can keep them alongside the
 	// client secret (cc.AppSecret, expanded above) instead of half in .rysh and
@@ -314,6 +342,9 @@ func parseHumanoidFile(path string, expand func(string) string) (*humanoidDefini
 	// Resolve secret placeholders in contact configs.
 	resolved := make(map[string]msg.ChannelConfig, len(fm.Contacts))
 	for channelType, cc := range fm.Contacts {
+		if err := voicePINRefs(cc); err != nil {
+			return nil, fmt.Errorf("humanoid %s: %s: %w", path, channelType, err)
+		}
 		cc = resolveChannelEnvVars(cc, expand)
 		// WhatsApp: fold the `mode:` alias into the canonical `relay:` switch
 		// (or fail loudly on a typo/conflict) — the adapter and the upstream

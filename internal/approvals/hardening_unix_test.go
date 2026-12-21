@@ -77,8 +77,7 @@ func TestRenamedTestBinaryNeverUsesTheRealHome(t *testing.T) {
 		fmt.Print("FILE=" + File() + "\n")
 		return
 	}
-	renamed := filepath.Join(t.TempDir(), "renamed-binary")
-	copyExecutable(t, os.Args[0], renamed)
+	renamed := renamedTestBinary(t)
 	home := t.TempDir()
 	got := childFile(t, renamed, "^TestRenamedTestBinaryNeverUsesTheRealHome$", childEnv, "HOME="+home)
 	if got == "" || strings.HasPrefix(got, home+string(filepath.Separator)) {
@@ -131,5 +130,30 @@ func copyExecutable(t *testing.T, from, to string) {
 	}
 	if err := dst.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// renamedTestBinary puts this test binary under another name and returns
+// its path: an APFS clone where it can (the same bytes and signature as the
+// running image), else a copy, in a kept fixture dir that outlives the test
+// (E-113).
+func renamedTestBinary(t *testing.T) string {
+	t.Helper()
+	renamed := filepath.Join(keptFixtureDir(t), "renamed-binary")
+	if err := cloneFile(os.Args[0], renamed); err != nil {
+		copyExecutable(t, os.Args[0], renamed)
+	}
+	return renamed
+}
+
+// E-113: the renamed binary is a new file macOS scans when it is exec'd;
+// removed with t.TempDir while syspolicyd still scans it, it crashes
+// syspolicyd (as the actors stand-ins did, E-110 / GK-ACTORS). So it
+// outlives its test.
+func TestRenamedTestBinaryOutlivesItsTest(t *testing.T) {
+	var p string
+	t.Run("use", func(t *testing.T) { p = renamedTestBinary(t) })
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("the renamed test binary was removed with its test, while syspolicyd may still scan it: %v", err)
 	}
 }

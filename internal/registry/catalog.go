@@ -19,6 +19,7 @@ type InstallResult struct {
 	Warnings  []string `json:"warnings,omitempty"`
 	Consent   string   `json:"consent"` // from the verified archive's manifest
 	Sensitive bool     `json:"sensitive"`
+	Signer    string   `json:"signer,omitempty"` // key id of a verified rysh.pkg.sig (design 126)
 }
 
 // ConsentError is a sensitive package refused because nobody consented. It
@@ -30,7 +31,7 @@ type ConsentError struct {
 }
 
 func (e *ConsentError) Error() string {
-	return "package requests sensitive capabilities (git_commit and/or env secrets) and is unsigned; re-run with --yes to accept or --force"
+	return "package requests sensitive capabilities (git_commit and/or env secrets); re-run with --yes to accept or --force"
 }
 
 // IndexURL resolves the index location: RYSH_REGISTRY_URL beats config, config
@@ -58,10 +59,11 @@ func InstallSpec(indexURL, spec, ryshDir string, opts Options) (*InstallResult, 
 	if err != nil {
 		return nil, err
 	}
-	_, _, art, err := idx.Resolve(spec)
+	name, _, art, err := idx.Resolve(spec)
 	if err != nil {
 		return nil, err
 	}
+	opts.ExpectName = name
 	m, warnings, err := InstallFromIndex(AbsoluteURL(indexURL, art.URL), art.Checksum, ryshDir, opts)
 	if err != nil {
 		return nil, err
@@ -71,6 +73,7 @@ func InstallSpec(indexURL, spec, ryshDir string, opts Options) (*InstallResult, 
 		Name: m.Name, Version: m.Version, Type: m.Type,
 		Path:     filepath.Join(td, InstallName(m.Name)),
 		Warnings: warnings, Consent: m.ConsentSummary(), Sensitive: m.Sensitive(),
+		Signer: m.Signer(),
 	}, nil
 }
 
@@ -93,6 +96,12 @@ func Uninstall(ryshDir, name string) error {
 	want := filepath.Join(td, InstallName(name))
 	if filepath.IsAbs(e.Path) || filepath.Clean(e.Path) != want {
 		return fmt.Errorf("%s: the lockfile path %q is not %s; refusing to delete it", name, e.Path, want)
+	}
+	if e.Type == "mcp" {
+		// Its own server entry and approval go first, so no store entry points at removed files.
+		if err := uninstallMCP(ryshDir, name); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	if err := os.RemoveAll(filepath.Join(ryshDir, want)); err != nil {
 		return fmt.Errorf("remove %s: %w", want, err)

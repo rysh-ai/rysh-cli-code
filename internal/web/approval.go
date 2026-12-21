@@ -91,6 +91,7 @@ func (s *Server) rememberApprovalType(requestID string, t msg.ApprovalType) {
 		oldest := s.approvalOrder[0]
 		s.approvalOrder = s.approvalOrder[1:]
 		delete(s.approvalTypes, oldest)
+		delete(s.approvalPanes, oldest)
 	}
 	// Taken IDs linger in the queue; compact it before it outgrows the map.
 	if len(s.approvalOrder) > 2*maxRememberedApprovalTypes {
@@ -111,7 +112,42 @@ func (s *Server) takeApprovalType(requestID string) msg.ApprovalType {
 	defer s.approvalTypesMu.Unlock()
 	t := s.approvalTypes[requestID]
 	delete(s.approvalTypes, requestID)
+	delete(s.approvalPanes, requestID)
 	return t
+}
+
+// rememberApprovalPane records the pane a remembered request was asked on.
+func (s *Server) rememberApprovalPane(requestID, paneID string) {
+	if requestID == "" || paneID == "" {
+		return
+	}
+	s.approvalTypesMu.Lock()
+	defer s.approvalTypesMu.Unlock()
+	if _, ok := s.approvalTypes[requestID]; !ok {
+		return
+	}
+	if s.approvalPanes == nil {
+		s.approvalPanes = make(map[string]string)
+	}
+	s.approvalPanes[requestID] = paneID
+}
+
+// claimOpenApproval reports whether requestID is a request this server
+// forwarded for paneID that is still open, and if so takes it, so of two
+// relayed answers racing on one request only one goes on (CHROME b A2-cli,
+// T2 ledger 1872 RW2-3).
+func (s *Server) claimOpenApproval(paneID, requestID string) bool {
+	s.approvalTypesMu.Lock()
+	defer s.approvalTypesMu.Unlock()
+	p, ok := s.approvalPanes[requestID]
+	if !ok || p != paneID {
+		return false
+	}
+	if _, done := s.resolvedApprovals[requestID]; done {
+		return false
+	}
+	delete(s.approvalPanes, requestID)
+	return true
 }
 
 // subscribeApprovalResponses tells every client that a request was answered or

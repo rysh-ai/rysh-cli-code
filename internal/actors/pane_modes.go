@@ -7,6 +7,9 @@ import (
 	"regexp"
 	"slices"
 
+	"github.com/asynkron/protoactor-go/actor"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/browserinstance"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
@@ -259,6 +262,20 @@ func (p *PaneActor) handleDisableMode(mode string, humanoid bool) {
 	p.kvDirty = true
 	p.notifyLayoutDirty()
 	_ = p.pub.SendPaneRyshOutput(p.id, fmt.Sprintf("[rysh] disabled mode %q\n", mode))
+}
+
+// applyEnableMode is the MsgPaneEnableMode handler. A web enable onto another
+// profile first retires a running headless executor (stop): it would keep
+// serving the pane in its own profile, maybe the one holding the user's
+// sessions, and with the app rebound two executors would answer
+// browser.request (security-lead 15452 MED-1).
+func (p *PaneActor) applyEnableMode(stop func(*actor.PID), m *msg.MsgPaneEnableMode) {
+	if m.Mode == "web" && p.headlessPID != nil && p.headlessProfile != browserinstance.SanitizeProfile(m.WebProfile) {
+		stop(p.headlessPID)
+		p.headlessPID = nil
+		p.headlessProfile = ""
+	}
+	p.handleEnableModeMsg(m)
 }
 
 // handleEnableModeMsg applies a MsgPaneEnableMode; with Activate it also

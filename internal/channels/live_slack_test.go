@@ -61,6 +61,7 @@ func TestLiveSlackRoundTrip(t *testing.T) {
 		"RYSH_LIVE_SLACK_USER_TOKEN",
 	)
 	channelID := strings.TrimSpace(env["RYSH_LIVE_SLACK_CHANNEL_ID"])
+	t.Chdir(t.TempDir()) // the adapter keeps its catch-up cursor in .rysh/channel-state
 	inboundWait := time.Duration(envInt("RYSH_LIVE_SLACK_TIMEOUT_SEC", 60)) * time.Second
 
 	adapter := NewSlackAdapter(msg.ChannelConfig{
@@ -165,6 +166,7 @@ func TestLiveSlackOutbound(t *testing.T) {
 		"RYSH_LIVE_SLACK_CHANNEL_ID",
 	)
 	channelID := strings.TrimSpace(env["RYSH_LIVE_SLACK_CHANNEL_ID"])
+	t.Chdir(t.TempDir()) // the adapter keeps its catch-up cursor in .rysh/channel-state
 
 	adapter := NewSlackAdapter(msg.ChannelConfig{
 		Enabled:   true,

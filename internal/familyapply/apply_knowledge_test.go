@@ -22,7 +22,7 @@ func TestToolsFor(t *testing.T) {
 		"parenting": "family_ask,family_reply,family_status,parenting_stage,bedtime_story,kids_food,kids_clothing,kids_activity,show_picture,show_me,find_guide,get_guide",
 		"diy":       "family_ask,family_reply,family_status,find_guide,get_guide,show_me",
 		"garden":    "family_ask,family_reply,family_status,plant_care,diagnose_plant,garden_jobs,show_picture,show_me,find_guide,get_guide",
-		"travel":    "family_ask,family_reply,family_status,city_plan",
+		"travel":    "family_ask,family_reply,family_status,city_plan,show_place",
 		"routes":    "family_ask,family_reply,family_status,transit_guide",
 		"work":      "family_ask,family_reply,family_status",
 		"elder":     "family_ask,family_reply,family_status",
@@ -97,5 +97,52 @@ func TestApply_KnowledgeKindsGetTheirTools(t *testing.T) {
 	}
 	if p := w.pane(r0.Avatars[idAda]); p.id != "" && p.meta[domain.PaneMetaAgentTools] != "family_ask,family_reply,family_status" {
 		t.Errorf("retired cook pane tools %q", p.meta[domain.PaneMetaAgentTools])
+	}
+}
+
+// ROUTE-P2: a routes avatar the server marks live_tools also gets the live
+// stop tools; live_tools on any other kind is refused.
+func TestAvatarToolsLiveRoutes(t *testing.T) {
+	r := Avatar{ID: "a1", Name: "Rory", Kind: "routes", Prompt: "p"}
+	if got := strings.Join(AvatarTools(r), ","); got != "family_ask,family_reply,family_status,transit_guide" {
+		t.Errorf("routes without live_tools: %s", got)
+	}
+	r.LiveTools = true
+	if got := strings.Join(AvatarTools(r), ","); got != "family_ask,family_reply,family_status,transit_guide,nearby_stops,line_stops" {
+		t.Errorf("routes with live_tools: %s", got)
+	}
+	ok := `{"fleet":"family-0123456789ab","avatars":[{"id":"00000000-0000-4000-8000-000000000001","name":"Rory","kind":"routes","prompt":"p","live_tools":true}]}`
+	m, err := Parse(strings.NewReader(ok))
+	if err != nil || !m.Avatars[0].LiveTools {
+		t.Fatalf("routes live_tools manifest: %v", err)
+	}
+	bad := strings.Replace(ok, `"kind":"routes"`, `"kind":"cook"`, 1)
+	if _, err := Parse(strings.NewReader(bad)); err == nil {
+		t.Error("live_tools on a cook was accepted")
+	}
+}
+
+// ROUTE-P2: apply sets a live routes avatar's pane to its live allow-list,
+// and back when the server stops marking it.
+func TestApply_LiveRouteTools(t *testing.T) {
+	w := newWorld(t, paneFirst)
+	m := family()
+	m.Avatars[0].Kind = "routes"
+	m.Avatars[0].LiveTools = true
+	r0, _, err := w.run(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := "family_ask,family_reply,family_status,transit_guide,nearby_stops,line_stops"
+	if got := w.pane(r0.Avatars[idAda]).meta[domain.PaneMetaAgentTools]; got != live {
+		t.Errorf("live routes pane tools %q, want %q", got, live)
+	}
+	m.Avatars[0].LiveTools = false
+	r, _, err := w.run(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := w.pane(r0.Avatars[idAda]).meta[domain.PaneMetaAgentTools]; !eq(r.Updated, []string{idAda}) || got != "family_ask,family_reply,family_status,transit_guide" {
+		t.Errorf("live off: %+v, tools %q", r, got)
 	}
 }

@@ -12,8 +12,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
 // ---- T3-6: which machine a history batch comes from, and its limits ------
@@ -79,7 +82,15 @@ func machineSecret(path string) ([]byte, error) {
 		if !fi.Mode().IsRegular() {
 			return nil, errors.New("gateway: machine secret is not a regular file")
 		}
-		if fi.Mode().Perm()&0o077 != 0 {
+		if runtime.GOOS == "windows" {
+			// MS-1 on Windows: no mode bits there (every file reads 0666, so
+			// the mode test refused every existing secret and the key was ""
+			// from the second start on: G10 Windows run). The owner-only
+			// rule is the DACL, which privfile.Check reads (WIN-P).
+			if err := privfile.Check(path); err != nil {
+				return nil, fmt.Errorf("gateway: machine secret is readable by others: %w", err)
+			}
+		} else if fi.Mode().Perm()&0o077 != 0 {
 			// MS-1: a secret others can read is not a secret.
 			return nil, errors.New("gateway: machine secret is readable by others (want mode 0600)")
 		}
@@ -106,16 +117,14 @@ func machineSecret(path string) ([]byte, error) {
 	// same directory, then hard-link it to path. Link fails when path exists,
 	// so two daemons still agree on one secret, and nobody ever reads a short
 	// file left by a crash or a half-done write.
-	f, err := os.CreateTemp(filepath.Dir(path), "."+machineSecretFile+"-*")
+	// privfile: 0600 on unix as before, and owner-only by DACL on Windows,
+	// where the check above reads the DACL (an inherited one can fail it).
+	f, err := privfile.CreateTemp(filepath.Dir(path), "."+machineSecretFile+"-*")
 	if err != nil {
 		return nil, err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	if err := writeSecret(f, hex.EncodeToString(s)); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("gateway: writing the machine secret: %w", err)

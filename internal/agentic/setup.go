@@ -115,6 +115,11 @@ type Setup struct {
 	// against them in-process; they are never logged or shown.
 	KnownSecrets func() []string
 
+	// TeamMemory returns the workspace's team entries with the read checks
+	// applied (memory.Team.List), installed by the WorkspaceActor when team
+	// memory is on; nil or an empty answer injects no team block.
+	TeamMemory func() []memory.TeamEntry
+
 	// mem is the cross-session memory wiring (crossmemory.go).
 	mem *memoryState
 
@@ -670,6 +675,17 @@ func (s *Setup) CreateLLMPromptExecutionActor(
 	for _, e := range tools.NewKnowledgeTools(nc, paneID) {
 		optIn.Register(e.Spec().Name, e)
 	}
+	// ROUTE-P2: the routes mate's live stop tools, only when this rysh talks
+	// to a family gateway (a hosted container); they call it with its key.
+	for _, e := range tools.NewLiveRouteTools(cfg.APIURL, cfg.APIKey) {
+		optIn.Register(e.Spec().Name, e)
+	}
+	// MEM-HOSTED (design 128 section 12): a hosted mate's memory, only when
+	// this rysh talks to a family gateway; the block joins each turn's recall.
+	if mem := tools.NewMemoryTools(cfg.APIURL, cfg.APIKey, tools.PaneMemoryAvatar(pub, paneID)); mem != nil {
+		optIn.Register(tools.RememberToolName, mem.Remember())
+		llm.SetRecallProvider(recallWithMemory(s.recallBlock, mem.Block))
+	}
 	llm.SetOptInTools(optIn)
 	return llm
 }
@@ -814,6 +830,8 @@ type HumanoidChannelTools struct {
 	// CompanyRead is the read-only company tool of a role agent on a company
 	// workspace (G15b).
 	CompanyRead tools.ToolExecutor
+	// Calendar is the hosted assistant's calendar tool (S4-D2 m3d); nil = none.
+	Calendar tools.ToolExecutor
 
 	// SlackHumanGoverned / EmailHumanGoverned / WhatsAppHumanGoverned gate
 	// slack_send, email_send and whatsapp_send (and whatsapp_send_template):
@@ -916,6 +934,9 @@ func (s *Setup) CreateHumanoidLLMWithChannelTools(
 	}
 	if ct.CompanyRead != nil {
 		perRegistry.Register("company_read", ct.CompanyRead)
+	}
+	if ct.Calendar != nil { // S4-D2 m3d: the hosted assistant's calendar
+		perRegistry.Register("calendar", ct.Calendar)
 	}
 
 	if ct.WhatsApp != nil {

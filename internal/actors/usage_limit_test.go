@@ -138,6 +138,16 @@ func TestLimitResumeDue(t *testing.T) {
 	}
 }
 
+// needReadDeadline skips the test where a pipe takes no read deadline
+// (Windows): its "nothing was typed" reads would block for ever. G10 run
+// f030df4c hung the package here for 9 minutes. The skip is not a pass.
+func needReadDeadline(t *testing.T, r *os.File) {
+	t.Helper()
+	if err := r.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Skipf("SKIP (NOT a pass): read deadlines unsupported: %v", err)
+	}
+}
+
 // The resume path end to end inside the pane: the timer fires, the mailbox
 // message types the text ONCE, and a pane the user typed into is left alone.
 func TestResumeAfterLimitTypesOnce(t *testing.T) {
@@ -147,6 +157,7 @@ func TestResumeAfterLimitTypesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { r.Close(); w.Close() })
+		needReadDeadline(t, r)
 		p := &PaneActor{id: "resume-pane", ptyFile: w}
 		p.programAtomic.Store("codex")
 		p.setMeta(domain.PaneMetaUsageLimitResume, "on")
@@ -216,6 +227,7 @@ func TestResumeRefusesAnInvalidStoredText(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close(); w.Close() })
+	needReadDeadline(t, r)
 	p := &PaneActor{id: "resume-pane", ptyFile: w}
 	p.programAtomic.Store("claude")
 	p.setMeta(domain.PaneMetaUsageLimitResume, "on")

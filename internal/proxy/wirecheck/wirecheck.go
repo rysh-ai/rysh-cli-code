@@ -194,6 +194,11 @@ func Run(ctx context.Context, binary string, timeout time.Duration, scratchBase 
 	res.Planted = strings.Count(captured, PlantedSecret())
 	res.Tokens = len(snatToken.FindAllString(captured, -1))
 
+	// pi and fx take their endpoint from the adapter's files, not an env name.
+	endpoint := prof.BaseURLEnv
+	if endpoint == "" {
+		endpoint = "the endpoint its adapter set"
+	}
 	switch {
 	case requests == 0 && res.CLIError != "":
 		// The CLI fell over before it could call anything. Its silence says
@@ -203,11 +208,11 @@ func Run(ctx context.Context, binary string, timeout time.Duration, scratchBase 
 		// Node 20) never reached the point of making a request.
 		res.Inconclusive = true
 		res.Reason = "the CLI did not run to completion and made no request, so this " +
-			"proves nothing about whether it honours " + prof.BaseURLEnv +
+			"proves nothing about whether it honours " + endpoint +
 			" — fix the CLI, then re-check (" + res.CLIError + ")"
 	case requests == 0:
 		res.Reason = "no request reached the proxy — the CLI ignored " +
-			prof.BaseURLEnv + " and talked to the provider directly, or never called one"
+			endpoint + " and talked to the provider directly, or never called one"
 		if prof.Note != "" {
 			res.Reason += " (" + prof.Note + ")"
 		}

@@ -13,10 +13,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 120 S3 (B-5): the pane browser's egress proxy resolves each host
@@ -332,8 +335,31 @@ func TestEgressAuditFileIsOwnerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := fi.Mode().Perm(); m != 0o600 {
+	if m := fi.Mode().Perm(); wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Errorf("browser.jsonl mode %o, want 600", m)
+	}
+}
+
+// G10 (Windows): a Close right after Start, before the Serve goroutine has
+// run, still stops the listener. http.Server.Close alone closes only the
+// listeners Serve registered, so the port stayed open after a failed launch.
+func TestEgressCloseBeforeServeStopsListening(t *testing.T) {
+	hold := make(chan struct{})
+	orig := serve
+	serve = func(srv *http.Server, ln net.Listener) { <-hold; orig(srv, ln) }
+	t.Cleanup(func() { serve = orig })
+	p, err := Start(Config{Rules: func() Rules { return Rules{Mode: Off} }})
+	if err != nil {
+		close(hold)
+		t.Fatal(err)
+	}
+	addr := p.Addr()
+	_ = p.Close()
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	close(hold)
+	if err == nil {
+		c.Close()
+		t.Fatalf("proxy still listening on %s after Close (Serve had not started)", addr)
 	}
 }
 
@@ -455,7 +481,29 @@ func TestEgressAuditRotates(t *testing.T) {
 		t.Fatalf("browser.jsonl.1 = %v, %v; want the full old file", old, err)
 	}
 	fi, err := os.Stat(r.audit)
-	if err != nil || fi.Size() == 0 || fi.Size() > 4096 || fi.Mode().Perm() != 0o600 {
+	if err != nil || fi.Size() == 0 || fi.Size() > 4096 || wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Fatalf("new browser.jsonl = %v, %v; want one fresh owner-only line", fi, err)
+	}
+}
+
+// E-108: a Close straight after Start leaves the port refusing. Close used to
+// stop only the http.Server, which closes only the listeners Serve has
+// registered; when Close won the race with the Serve goroutine, the listener
+// stayed open (accepting) until that goroutine ran.
+func TestEgressCloseRightAfterStartClosesThePort(t *testing.T) {
+	// One P: the Serve goroutine Start spawns cannot run before this one
+	// blocks, so Close reliably wins the race the old code lost.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for i := 0; i < 200; i++ {
+		p, err := Start(Config{Rules: func() Rules { return Rules{Mode: Off} }, Audit: NewAudit(t.TempDir())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := p.Addr()
+		_ = p.Close()
+		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+			_ = c.Close()
+			t.Fatalf("start/close %d: %s still accepts after Close", i, addr)
+		}
 	}
 }

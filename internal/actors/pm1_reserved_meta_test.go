@@ -30,6 +30,8 @@ var pm1ReservedKeys = []string{
 	domain.PaneMetaUsageLimitResumeText,
 	// G3b (PM-1b): the approve status only ##review approve writes.
 	"review.pr_url",
+	// Design 139 r4 (row 15847 MED-1): the reviewer mark only ##review pr writes.
+	"review.pr",
 	"review.approve.state",
 	"review.approve.detail",
 	"review.approve.anything",
@@ -162,9 +164,17 @@ func TestPM1BirthMetaDropsReservedKeys(t *testing.T) {
 }
 
 // PM-1a: ##rysh restore (and the start-up heal) never write a reserved key
-// from a file.
+// from a file. The reviewer mark is the one reserved key here that comes back
+// when well formed, as the session ids and the Boat link do (design 139 N-5,
+// TestRestoreKeepsTheReviewerMark): a bad mark is refused.
 func TestPM1aRestoreSkipsEveryReservedKey(t *testing.T) {
 	for _, k := range pm1ReservedKeys {
+		if k == reviewMetaPR {
+			if ok, why := restorableMeta(k, "x"); ok || !strings.Contains(why, "not a well-formed reviewer mark") {
+				t.Errorf("restore would write a bad reviewer mark (ok=%v, why=%q)", ok, why)
+			}
+			continue
+		}
 		if ok, why := restorableMeta(k, "x"); ok || !strings.Contains(why, "never by a file") {
 			t.Errorf("restore would write reserved key %q (ok=%v, why=%q)", k, ok, why)
 		}

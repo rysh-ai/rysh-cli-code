@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,7 +54,16 @@ type Slack struct {
 	// lastTop is each user's latest top-level DM ts, the thread a
 	// PushDMThreadReply answers in.
 	lastTop map[string]string
+	// history is every message in order (pushed, stored or posted by the
+	// bot), served by conversations.list (types=im) and conversations.history.
+	history []slackHist
+	// usersInfoGate, when set, holds every users.info answer until it is
+	// closed; usersInfoIn is told when one is held (HoldUsersInfo).
+	usersInfoGate chan struct{}
+	usersInfoIn   chan struct{}
 }
+
+type slackHist struct{ channel, user, botID, text, ts, threadTS string }
 
 // NewSlack starts a fake Slack on 127.0.0.1.
 func NewSlack(botToken, appToken string) *Slack {
@@ -73,6 +83,19 @@ func NewSlack(botToken, appToken string) *Slack {
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
+}
+
+// HoldUsersInfo makes every later users.info answer wait until release is
+// called; held is told each time an answer starts waiting. It keeps an
+// adapter's event goroutine busy (the user-name lookup takes no context) so a
+// test can call Stop while that goroutine is still working.
+func (f *Slack) HoldUsersInfo() (held <-chan struct{}, release func()) {
+	gate, in := make(chan struct{}), make(chan struct{}, 1)
+	f.mu.Lock()
+	f.usersInfoGate, f.usersInfoIn = gate, in
+	f.mu.Unlock()
+	var once sync.Once
+	return in, func() { once.Do(func() { close(gate) }) }
 }
 
 // URL is the root to put in ChannelConfig.APIBase.
@@ -132,6 +155,29 @@ func (f *Slack) PushDMReplyIn(userID, threadTS, text string) string {
 	return f.push(f.DMChannel(userID), "im", userID, text, threadTS)
 }
 
+// StoreDM keeps a 1:1 message from userID in the DM history without
+// delivering it over Socket Mode: a message that arrived while no adapter was
+// connected. It returns its ts.
+func (f *Slack) StoreDM(userID, text string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextTS++
+	ts := fmt.Sprintf("%d.000100", f.nextTS)
+	f.lastTop[userID] = ts
+	f.history = append(f.history, slackHist{channel: f.DMChannel(userID), user: userID, text: text, ts: ts})
+	return ts
+}
+
+// StoreBotDM keeps a message the bot itself wrote in userID's DM history.
+func (f *Slack) StoreBotDM(userID, text string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextTS++
+	ts := fmt.Sprintf("%d.000200", f.nextTS)
+	f.history = append(f.history, slackHist{channel: f.DMChannel(userID), user: f.BotID, botID: "BFAKE01", text: text, ts: ts})
+	return ts
+}
+
 func (f *Slack) push(channel, channelType, userID, text, threadTS string) string {
 	f.mu.Lock()
 	f.nextTS++
@@ -140,6 +186,7 @@ func (f *Slack) push(channel, channelType, userID, text, threadTS string) string
 	if channelType == "im" && threadTS == "" {
 		f.lastTop[userID] = ts
 	}
+	f.history = append(f.history, slackHist{channel: channel, user: userID, text: text, ts: ts, threadTS: threadTS})
 	env := fmt.Sprintf("env-%d", f.nextEv)
 	evID := fmt.Sprintf("Ev%06d", f.nextEv)
 	f.mu.Unlock()
@@ -216,11 +263,40 @@ func (f *Slack) serve(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, map[string]any{"ok": true, "url": "https://fake.slack.invalid/", "team": "fake",
 			"user": "rysh", "team_id": "TFAKE01", "user_id": f.BotID, "bot_id": "BFAKE01"})
 	case "users.info":
+		f.mu.Lock()
+		gate, in := f.usersInfoGate, f.usersInfoIn
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case in <- struct{}{}:
+			default:
+			}
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+			}
+		}
 		id := r.Form.Get("user")
 		writeJSON(rw, map[string]any{"ok": true, "user": map[string]any{
 			"id": id, "name": "u" + id, "real_name": "User " + id,
 			"profile": map[string]any{"display_name": "u" + id, "real_name": "User " + id},
 		}})
+	case "conversations.list":
+		var chans []map[string]any
+		if strings.Contains(r.Form.Get("types"), "im") {
+			seen := map[string]bool{}
+			f.mu.Lock()
+			for _, h := range f.history {
+				if strings.HasPrefix(h.channel, "D") && !seen[h.channel] {
+					seen[h.channel] = true
+					chans = append(chans, map[string]any{"id": h.channel, "is_im": true, "user": strings.TrimPrefix(h.channel, "D")})
+				}
+			}
+			f.mu.Unlock()
+		}
+		writeJSON(rw, map[string]any{"ok": true, "channels": chans, "response_metadata": map[string]any{"next_cursor": ""}})
+	case "conversations.history":
+		writeJSON(rw, f.historyReply(r.Form.Get("channel"), r.Form.Get("oldest"), r.Form.Get("limit")))
 	case "conversations.info":
 		id := r.Form.Get("channel")
 		writeJSON(rw, map[string]any{"ok": true, "channel": map[string]any{"id": id, "name": strings.ToLower(id)}})
@@ -236,6 +312,7 @@ func (f *Slack) serve(rw http.ResponseWriter, r *http.Request) {
 		ts := fmt.Sprintf("%d.000200", f.nextTS)
 		s.TS = ts
 		f.sends = append(f.sends, s)
+		f.history = append(f.history, slackHist{channel: s.Channel, user: f.BotID, botID: "BFAKE01", text: s.Text, ts: ts, threadTS: s.ThreadTS})
 		f.mu.Unlock()
 		writeJSON(rw, map[string]any{"ok": true, "channel": s.Channel, "ts": ts})
 	default:
@@ -295,4 +372,36 @@ func (f *Slack) socket(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// historyReply answers conversations.history: top-level messages of channel
+// newer than oldest (exclusive), newest first, at most limit (default 100).
+func (f *Slack) historyReply(channel, oldest, limit string) map[string]any {
+	n, err := strconv.Atoi(limit)
+	if err != nil || n <= 0 {
+		n = 100
+	}
+	from, _ := strconv.ParseFloat(oldest, 64)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var msgs []map[string]any
+	for i := len(f.history) - 1; i >= 0; i-- {
+		h := f.history[i]
+		if h.channel != channel || (h.threadTS != "" && h.threadTS != h.ts) {
+			continue
+		}
+		if ts, _ := strconv.ParseFloat(h.ts, 64); oldest != "" && ts <= from {
+			continue
+		}
+		m := map[string]any{"type": "message", "user": h.user, "text": h.text, "ts": h.ts}
+		if h.botID != "" {
+			m["bot_id"] = h.botID
+		}
+		msgs = append(msgs, m)
+	}
+	more := len(msgs) > n
+	if more {
+		msgs = msgs[:n]
+	}
+	return map[string]any{"ok": true, "messages": msgs, "has_more": more, "response_metadata": map[string]any{"next_cursor": ""}}
 }

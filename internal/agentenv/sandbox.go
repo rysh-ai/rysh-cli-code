@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/hooks"
+	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
 
@@ -69,6 +71,14 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 		cfgDir = ".claude"
 	case Codex:
 		cfgDir = ".codex"
+	case Cursor:
+		// CURSOR-GOV: Cursor reads its user hooks from $HOME/.cursor, the
+		// sandbox home's; nothing is copied from the host's ~/.cursor.
+		cfgDir = ".cursor"
+	case Kiro:
+		// KIRO-GOV: Kiro CLI V3 reads global hooks from $HOME/.kiro/hooks,
+		// the sandbox home's; nothing is copied from the host's ~/.kiro.
+		cfgDir = ".kiro"
 	case ACP:
 		// T3 (b1): rysh does not know what the agent is, so it gets a home of
 		// its own (acpAgentName) with nothing copied into it.
@@ -103,6 +113,9 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 	if err != nil {
 		return fail(err)
 	}
+	if governedKind(kind) && backend.Name() != sandbox.BackendMacOS {
+		return fail(fmt.Errorf("sandbox: a governed ##%s pane needs a profile with backend: macos for now (its hook runs this rysh binary on the host's filesystem); profile %q uses %s", kind, prof.Name, backend.Name()))
+	}
 	if err := backend.Available(); err != nil {
 		return fail(err)
 	}
@@ -112,6 +125,13 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 	rules, err := sandbox.LoadRules(ryshDir)
 	if err != nil {
 		return fail(err)
+	}
+	if governedKind(kind) {
+		// The shell rules the pane's hook will read: refused here, before the
+		// home is touched, when the daemon never published them or they failed.
+		if _, err := policy.LoadShellRules(policy.ShellRulesPath(ryshDir)); err != nil {
+			return fail(fmt.Errorf("sandbox: %w", err))
+		}
 	}
 	spec := sandbox.Spec{
 		Profile:      prof,
@@ -137,6 +157,22 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 		// copy_config names claude's entries; codex gets its own fixed set.
 		copyConfig = sandbox.DefaultCopyConfigFor(string(Codex))
 		spec.SetEnv = []string{"CODEX_HOME=" + filepath.Join(spec.Home, cfgDir)}
+	case Cursor, Kiro:
+		copyConfig = nil
+		bin := Binary()
+		if bin == "" {
+			return fail(fmt.Errorf("sandbox: the %s hook runs rysh, and this rysh cannot find its own binary", kind))
+		}
+		spec.ReadFiles = []string{bin}
+	}
+	if backend.Name() == sandbox.BackendMacOS && kind != ACP {
+		// Every agent in this profile's home shares it with governed Cursor
+		// and Kiro panes (CURSOR-GOV, KIRO-GOV): on macOS none of them can
+		// change their hooks or the rules snapshot they read.
+		spec.HomeReadOnly, spec.HomePinned = governedHookPaths(spec.Home)
+		if governedKind(kind) {
+			spec.HomePinned = append([]string{spec.Home}, spec.HomePinned...)
+		}
 	}
 	// Validate before touching the disk: a refused spec creates no home.
 	if err := sandbox.CheckSpec(spec); err != nil {
@@ -157,6 +193,16 @@ func runSandboxed(kind Kind, req sandboxRequest, argv, env []string, stderr io.W
 	}
 	if err := sandbox.PrepareHomeFor(spec.Home, filepath.Join(spec.HostHome, cfgDir), cfgDir, copyConfig); err != nil {
 		return fail(err)
+	}
+	switch kind {
+	case Cursor:
+		if err := prepareCursorGate(spec.Home, ryshDir, Binary()); err != nil {
+			return fail(err)
+		}
+	case Kiro:
+		if err := prepareKiroGate(spec.Home, ryshDir, Binary()); err != nil {
+			return fail(err)
+		}
 	}
 	plan, err := backend.Prepare(spec)
 	if err != nil {
@@ -265,6 +311,14 @@ func newSandboxID() string {
 func SandboxedTypedLine(kind Kind, profile, ryshDir, workspace, cmd string, busDataDirs ...string) string {
 	bin := Binary()
 	msg := "rysh: cannot start the sandboxed agent: the rysh binary is missing on this host (the agent was not started)"
+	switch kind {
+	case Cursor:
+		// A governed ##cursor line is checked for the refusal wording
+		// ("not started"); this branch only runs on a host without rysh.
+		msg = "rysh: cannot start the governed Cursor agent: the rysh binary is missing on this host, so nothing ran"
+	case Kiro:
+		msg = "rysh: cannot start the governed Kiro agent: the rysh binary is missing on this host, so nothing ran"
+	}
 	if bin == "" {
 		return "printf '%s\\n' " + quoteAnyShell(msg) + " >&2"
 	}
@@ -276,4 +330,115 @@ func SandboxedTypedLine(kind Kind, profile, ryshDir, workspace, cmd string, busD
 		busDataDirFlags(busDataDirs) +
 		" -- " + cmd +
 		" || test -x " + q + " || printf '%s\\n' " + quoteAnyShell(msg) + " >&2"
+}
+
+// cursorGateDir holds, in the sandbox home, the snapshot a governed Cursor
+// pane's hook reads (hooks.WriteGate); the agent can read it, not write it.
+const cursorGateDir = ".rysh-gate"
+
+// prepareCursorGate writes the gate snapshot and the sandbox home's
+// .cursor/hooks.json (CURSOR-GOV). It runs on the host before the sandbox
+// starts; another agent sharing this profile's home could have left a link
+// where a directory belongs, so neither directory may be a symlink.
+func prepareCursorGate(home, ryshDir, ryshBin string) error {
+	cursorDir := filepath.Join(home, ".cursor")
+	gate := filepath.Join(home, cursorGateDir)
+	if fi, err := os.Lstat(cursorDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("sandbox: %s is not a directory", cursorDir)
+	}
+	if fi, err := os.Lstat(gate); err == nil && !fi.IsDir() {
+		if err := os.Remove(gate); err != nil {
+			return fmt.Errorf("sandbox: %s is not a directory and cannot be removed: %w", gate, err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("sandbox: %s: %w", gate, err)
+	}
+	if err := hooks.WriteGate(ryshDir, gate); err != nil {
+		return fmt.Errorf("sandbox: the Cursor hook's rules: %w", err)
+	}
+	data, err := hooks.CursorHooksJSON(ryshBin, gate)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(cursorDir, ".hooks.json.*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(cursorDir, "hooks.json"))
+}
+
+// governedKind are the kinds rysh governs through the agent's own shell hook
+// in a sandbox (CURSOR-GOV, KIRO-GOV): their model calls never reach the proxy.
+func governedKind(kind Kind) bool { return kind == Cursor || kind == Kiro }
+
+// kiroHookFile is the governed Kiro pane's hook, in the sandbox home's
+// ~/.kiro/hooks (loaded by Kiro CLI V3 in every workspace).
+const kiroHookFile = "rysh-gate.json"
+
+// governedHookPaths are, for a sandbox home, the files no agent there may
+// write (the gate snapshot and each governed agent's hook file) and the
+// directories none may rename or replace (the ones that hold those hooks).
+func governedHookPaths(home string) (readOnly, pinned []string) {
+	kiroHooks := filepath.Join(home, ".kiro", "hooks")
+	readOnly = []string{
+		filepath.Join(home, cursorGateDir),
+		filepath.Join(home, ".cursor", "hooks.json"),
+		filepath.Join(kiroHooks, kiroHookFile),
+	}
+	pinned = []string{filepath.Join(home, ".cursor"), filepath.Join(home, ".kiro"), kiroHooks}
+	return readOnly, pinned
+}
+
+// prepareKiroGate writes the gate snapshot and the sandbox home's
+// .kiro/hooks/rysh-gate.json (KIRO-GOV), as prepareCursorGate does for
+// Cursor: on the host, before the sandbox starts, refusing a symlink where a
+// directory belongs.
+func prepareKiroGate(home, ryshDir, ryshBin string) error {
+	kiroDir := filepath.Join(home, ".kiro")
+	hooksDir := filepath.Join(kiroDir, "hooks")
+	gate := filepath.Join(home, cursorGateDir)
+	if fi, err := os.Lstat(kiroDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("sandbox: %s is not a directory", kiroDir)
+	}
+	if err := os.Mkdir(hooksDir, 0o700); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("sandbox: %s: %w", hooksDir, err)
+	}
+	if fi, err := os.Lstat(hooksDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("sandbox: %s is not a directory", hooksDir)
+	}
+	if fi, err := os.Lstat(gate); err == nil && !fi.IsDir() {
+		if err := os.Remove(gate); err != nil {
+			return fmt.Errorf("sandbox: %s is not a directory and cannot be removed: %w", gate, err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("sandbox: %s: %w", gate, err)
+	}
+	if err := hooks.WriteGate(ryshDir, gate); err != nil {
+		return fmt.Errorf("sandbox: the Kiro hook's rules: %w", err)
+	}
+	data, err := hooks.KiroHooksJSON(ryshBin, gate)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(hooksDir, "."+kiroHookFile+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(hooksDir, kiroHookFile))
 }

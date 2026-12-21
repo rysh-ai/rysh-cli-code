@@ -42,7 +42,7 @@ const (
 // would put them back on for a sandboxed agent.
 func paneMetaReserved(key string) string {
 	if strings.HasPrefix(key, metaAgentSandbox) {
-		return fmt.Sprintf("meta key %q is reserved: it is set only by ##claude, ##codex or ##acp --sandbox", key)
+		return fmt.Sprintf("meta key %q is reserved: it is set only by ##claude, ##codex, ##cursor, ##kiro or ##acp --sandbox", key)
 	}
 	if domain.IsPaneAgentProfileKey(key) {
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##pane profile", key)
@@ -97,8 +97,13 @@ func nativeAgentSandboxed(s nativeAgentSpec, cmd string) string {
 		return "printf '%s\\n' " + shellQuoteAnyShell("rysh: sandbox "+s.Sandbox+": "+why+" (the agent was not started)") + " >&2"
 	}
 	kind := agentenv.Claude
-	if nativeAgentKind(s.Kind) == nativeAgentCodex {
+	switch nativeAgentKind(s.Kind) {
+	case nativeAgentCodex:
 		kind = agentenv.Codex
+	case nativeAgentCursor:
+		kind = agentenv.Cursor
+	case nativeAgentKiro:
+		kind = agentenv.Kiro
 	}
 	ws := strings.TrimSpace(s.Workspace)
 	dir := strings.TrimSpace(s.SandboxRyshDir)
@@ -166,7 +171,7 @@ func resolveNativeAgentSandbox(flag string, noSandbox bool, sticky string, set s
 	if flag != "" && noSandbox {
 		return "", fmt.Errorf("%s and %s contradict each other", nativeAgentSandboxFlag, nativeAgentNoSandboxFlag)
 	}
-	required := fmt.Errorf("this workspace requires a sandbox (sandbox.yaml: required: true) — start the agent with %s <profile>", nativeAgentSandboxFlag)
+	required := fmt.Errorf("this workspace requires a sandbox (%s) — start the agent with %s <profile>", set.RequiredReason(), nativeAgentSandboxFlag)
 	switch {
 	case noSandbox:
 		if set.Required {
@@ -202,6 +207,9 @@ type nativeSandboxPolicy struct {
 	// ProxyAdapterLogin is why a pane's adapter home cannot govern a CLI, or
 	// "" (GH-1: a login in it); nil checks nothing.
 	ProxyAdapterLogin func(paneID, binary string) string
+	// AgentRefusal is why the workspace policy does not let kind start
+	// (ORG-POLICY a, managed.agents.allowed), or ""; nil checks nothing.
+	AgentRefusal func(kind string) string
 }
 
 // nativeAgentNotStarted is a pane line that starts nothing and says why.

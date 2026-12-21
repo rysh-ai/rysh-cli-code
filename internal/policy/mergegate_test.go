@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -130,5 +131,55 @@ func TestMergeRulesFailClosedOnAMissingOrgFile(t *testing.T) {
 	r := Merge(LoadOrg(filepath.Join(t.TempDir(), "gone.yaml")), Load(t.TempDir())).MergeRules()
 	if r.Err == nil {
 		t.Fatal("a configured, missing org file must fail the merge rules")
+	}
+}
+
+// CI-LOOP (sprint 0.2.26): merge.ci_autofix sends a failed check's log to the
+// agent without a click. It counts only from the org file (the project file
+// is agent-writable, as for allow_no_checks); ci_max_tries is 1..10 and the
+// lowest set value wins; 0 means the review package's default.
+func TestCIAutofixOnlyFromTheOrgFile(t *testing.T) {
+	if r := Load(mergeDir(t, "merge:\n  ci_autofix: true\n")).MergeRules(); r.Err != nil || r.CIAutofix {
+		t.Errorf("project ci_autofix: true gave %v (err %v); a project file must not turn it on", r.CIAutofix, r.Err)
+	}
+	orgPath := filepath.Join(t.TempDir(), "org.yaml")
+	if err := os.WriteFile(orgPath, []byte("merge:\n  ci_autofix: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := Merge(LoadOrg(orgPath), Load(t.TempDir())).MergeRules(); !r.CIAutofix {
+		t.Error("org ci_autofix: true with no project file must count")
+	}
+	if r := Merge(LoadOrg(orgPath), Load(mergeDir(t, "merge:\n  ci_autofix: false\n"))).MergeRules(); r.CIAutofix {
+		t.Error("a project false must win over the org true")
+	}
+	if r := Merge(LoadOrg(orgPath), Load(mergeDir(t, "merge:\n  methods: [squash]\n"))).MergeRules(); !r.CIAutofix {
+		t.Error("a project file that does not mention it leaves the org's true")
+	}
+	if r := Load(t.TempDir()).MergeRules(); r.CIAutofix || r.CIMaxTries != 0 {
+		t.Errorf("no file: ci_autofix %v, ci_max_tries %d; want off, 0", r.CIAutofix, r.CIMaxTries)
+	}
+}
+
+func TestCIMaxTriesLowestWinsAndIsBounded(t *testing.T) {
+	if r := Load(mergeDir(t, "merge:\n  ci_max_tries: 2\n")).MergeRules(); r.Err != nil || r.CIMaxTries != 2 {
+		t.Errorf("project ci_max_tries 2 gave %d (err %v)", r.CIMaxTries, r.Err)
+	}
+	for _, c := range []struct{ org, project, want int }{{5, 2, 2}, {2, 5, 2}, {4, 0, 4}} {
+		orgPath := filepath.Join(t.TempDir(), "org.yaml")
+		if err := os.WriteFile(orgPath, []byte("merge:\n  ci_max_tries: "+strconv.Itoa(c.org)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj := t.TempDir()
+		if c.project != 0 {
+			proj = mergeDir(t, "merge:\n  ci_max_tries: "+strconv.Itoa(c.project)+"\n")
+		}
+		if r := Merge(LoadOrg(orgPath), Load(proj)).MergeRules(); r.CIMaxTries != c.want {
+			t.Errorf("org %d project %d: ci_max_tries %d, want %d", c.org, c.project, r.CIMaxTries, c.want)
+		}
+	}
+	for _, doc := range []string{"merge:\n  ci_max_tries: 0\n", "merge:\n  ci_max_tries: 11\n", "merge:\n  ci_max_tries: -1\n", "merge:\n  ci_autofix: maybe\n"} {
+		if p := Load(mergeDir(t, doc)); p.Err == nil {
+			t.Errorf("%q loaded; want a policy error (fails closed)", doc)
+		}
 	}
 }

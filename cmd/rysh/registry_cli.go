@@ -106,7 +106,11 @@ func runRegistryList(cfg config.Config) error {
 	fmt.Printf("Installed packages (%d):\n", len(names))
 	for _, n := range names {
 		e := lock.Packages[n]
-		fmt.Printf("  %-32s %-10s %s\n", n, e.Version, e.Type)
+		signed := ""
+		if e.Signer != "" {
+			signed = "  signed " + e.Signer
+		}
+		fmt.Printf("  %-32s %-10s %s%s\n", n, e.Version, e.Type, signed)
 	}
 	return nil
 }

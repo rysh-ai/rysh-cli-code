@@ -92,6 +92,13 @@ func startOwnChild(t *testing.T, exe string, argv []string) int {
 func stopOwnChild(t *testing.T, cmd *exec.Cmd, exe string) {
 	t.Helper()
 	pid := cmd.Process.Pid
+	// GK-ACTORS: gone before its test stopped it means killed by something
+	// else, and every check the test made on its pid proved nothing.
+	if err := standInGone(pid, exe); err != nil {
+		_ = cmd.Wait()
+		t.Errorf("%v; exit: %v", err, cmd.ProcessState)
+		return
+	}
 	if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	} else if want, err := filepath.EvalSymlinks(exe); err == nil && processRealExe(pid) == want {
@@ -106,7 +113,7 @@ func stopOwnChild(t *testing.T, cmd *exec.Cmd, exe string) {
 // Setpgid, so it shares this test's group) is stopped by its pid alone, and
 // the test's own group, which a group kill would hit, survives.
 func TestStopOwnChildSignalsOnlyThePidWithoutAnOwnGroup(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "ryshnogroup")
+	exe := filepath.Join(keptFixtureDir(t), "ryshnogroup")
 	buildSleeper(t, exe)
 	cmd := &exec.Cmd{Path: exe, Args: []string{"ryshnogroup", "60"}}
 	if err := cmd.Start(); err != nil {
@@ -140,7 +147,7 @@ func TestStopOwnChildSignalsOnlyThePidWithoutAnOwnGroup(t *testing.T) {
 // Records which path this pane takes: does cmd.Start with Setpgid succeed,
 // and does the child then lead its own group?
 func TestOwnProcessGroupIsAvailableHere(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "ryshpgidprobe")
+	exe := filepath.Join(keptFixtureDir(t), "ryshpgidprobe")
 	buildSleeper(t, exe)
 	cmd := &exec.Cmd{Path: exe, Args: []string{"ryshpgidprobe", "60"}}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -162,7 +169,7 @@ func isKnownCLI(name string) bool {
 // something else. Not identified.
 func TestIdentityArgv0DecoyIsNotIdentified(t *testing.T) {
 	const name = "ryshdecoy"
-	pid := startProgramAs(t, filepath.Join(t.TempDir(), name), "", "claude", name)
+	pid := startProgramAs(t, filepath.Join(keptFixtureDir(t), name), "", "claude", name)
 
 	if got := foregroundCLI(pid); isKnownCLI(got) {
 		t.Fatalf("foregroundCLI = %q for a %s binary whose argv[0] is \"claude\": "+
@@ -174,7 +181,7 @@ func TestIdentityArgv0DecoyIsNotIdentified(t *testing.T) {
 // identified: the as-invoked path is the launcher's choice too.
 func TestIdentityCLINamedSymlinkToAnotherBinaryIsNotIdentified(t *testing.T) {
 	const name = "ryshother"
-	root := t.TempDir()
+	root := keptFixtureDir(t)
 	pid := startProgramAs(t, filepath.Join(root, name), filepath.Join(root, "claude"), "claude", name)
 
 	if got := foregroundCLI(pid); isKnownCLI(got) {
@@ -188,7 +195,7 @@ func TestIdentityCLINamedSymlinkToAnotherBinaryIsNotIdentified(t *testing.T) {
 // launcher's choice. Linux gives a symlink's name the same way, which is how
 // the dev-host runner found it (infra-ops 11-06).
 func TestIdentityBinaryNamedLikeACLIIsNotIdentified(t *testing.T) {
-	pid := startProgramAs(t, filepath.Join(t.TempDir(), "claude"), "", "claude", "claude")
+	pid := startProgramAs(t, filepath.Join(keptFixtureDir(t), "claude"), "", "claude", "claude")
 
 	if got := foregroundCLI(pid); isKnownCLI(got) {
 		t.Fatalf("foregroundCLI = %q for a binary named claude outside its install "+
@@ -244,7 +251,7 @@ func TestIdentityRealCLIThroughAnOtherNamedSymlinkIsIdentified(t *testing.T) {
 func TestIdentityCopyOutsideInstallLocationsIsNotIdentified(t *testing.T) {
 	const version = "9.9.992"
 	home, real := installedClaude(t, version)
-	elsewhere := filepath.Join(t.TempDir(), "claude", "versions")
+	elsewhere := filepath.Join(keptFixtureDir(t), "claude", "versions") // outlives the test: syspolicyd may still scan the copy (E-110)
 	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -290,7 +297,7 @@ func TestIdentityInterpreterRunningALookAlikeScriptIsNotIdentified(t *testing.T)
 // for its LAST argument) under a fresh fake home.
 func interpreterHome(t *testing.T) (home, python string) {
 	t.Helper()
-	home = t.TempDir()
+	home = keptFixtureDir(t)
 	python = filepath.Join(home, "py", "bin", "python3.12")
 	if err := os.MkdirAll(filepath.Dir(python), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -329,25 +336,10 @@ func copyExecutable(t *testing.T, src, dst string) {
 	}
 }
 
-// buildLastArgSleeper compiles a program that sleeps for its LAST argument's
-// seconds, so it can stand in for an interpreter whose argv[1] is a script.
+// buildLastArgSleeper places a program that sleeps for its LAST argument's
+// seconds, so it can stand in for an interpreter whose argv[1] is a script. It
+// is this test binary (placeStandIn), which sleeps for its last argument.
 func buildLastArgSleeper(t *testing.T, dst string) {
 	t.Helper()
-	dir := t.TempDir()
-	files := map[string]string{
-		"go.mod": "module sleeper\n\ngo 1.21\n",
-		"main.go": "package main\n\nimport (\n\t\"os\"\n\t\"strconv\"\n\t\"time\"\n)\n\n" +
-			"func main() {\n\tn, _ := strconv.Atoi(os.Args[len(os.Args)-1])\n\ttime.Sleep(time.Duration(n) * time.Second)\n}\n",
-	}
-	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	cmd := exec.Command("go", "build", "-o", dst, ".")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("cannot build the stand-in interpreter: %v\n%s", err, out)
-	}
+	placeStandIn(t, dst)
 }

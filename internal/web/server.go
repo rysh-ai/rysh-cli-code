@@ -127,6 +127,9 @@ type Server struct {
 	webPaneLaunch func(dir, url string) (browserpane.Browser, error)
 	unOwnPrivate  func()
 	unOwnShared   func()
+	// webPaneControlGrace: how long a disconnected controller keeps the pane's
+	// control lock (design 120 S3); 0 → webPaneControlGraceDefault. Tests only.
+	webPaneControlGrace time.Duration
 
 	// controlSecret is the control door's per-launch secret (control_secret.go);
 	// "" keeps the door shut. ownSecretFile is the file this server wrote for a
@@ -151,6 +154,8 @@ type Server struct {
 	// artifactRead serves the E7-ART artifact API (GET /api/panes/:id/artifacts…).
 	// Injected by the WorkspaceActor via SetArtifactReader; op is "list" or "read".
 	artifactRead func(op, paneID, name string) (any, string, string)
+	// mcpApps serves MCP-APPS (mcp_apps_api.go), injected via SetMCPApps.
+	mcpApps func(ctx context.Context, op, target, tool string, args json.RawMessage) (any, string, string)
 
 	// review serves the diff-review reads (review.go), injected by the
 	// WorkspaceActor via SetReview. nil ⇒ the actions answer "disabled".
@@ -175,7 +180,9 @@ type Server struct {
 	// internal/voice provider call).
 	voice VoiceSettings
 	// voiceDoor is the VO-3 check for /api/voice/transcribe; nil = privateDoorOpen (tests set it).
-	voiceDoor       func(*http.Request) bool
+	voiceDoor func(*http.Request) bool
+	// voiceLimit holds each paired device's transcriptions per window (VOICE-PANE).
+	voiceLimit      voiceLimiter
 	bashCompletion  bool
 	wsPath          string
 	wsName          string
@@ -196,6 +203,9 @@ type Server struct {
 	approvalTypesMu sync.Mutex
 	approvalTypes   map[string]msg.ApprovalType
 	approvalOrder   []string // request IDs in insertion order, oldest first
+	// approvalPanes: the pane each remembered request was asked on, so a
+	// relayed answer must name it (CHROME b A2-cli). Same keys as approvalTypes.
+	approvalPanes map[string]string
 	// resolvedApprovals: request ids already answered or withdrawn (C6), so a
 	// late answer is refused visibly instead of reaching nobody. Bounded like
 	// approvalTypes, under approvalTypesMu.
@@ -255,6 +265,11 @@ type Server struct {
 	// WebSocket-client count on every connect/disconnect. The daemon wires it
 	// to the session registry so app sessions can show "attached (app)".
 	onClientCount func(n int)
+
+	// lan is the third door: the shared door's routes on a LAN address over
+	// TLS with the session's own certificate (lan.go, design 119 S2). nil ⇒
+	// closed. Guarded by mu.
+	lan *lanDoor
 }
 
 // SetClientCountListener registers fn to receive the live WebSocket-client
@@ -450,6 +465,8 @@ func (s *Server) Start() error {
 	r.StaticFS("/static", http.FS(staticFS))
 	// The SS-5 LAN probe (route_probe.go), public like /health.
 	s.registerRouteProbe(r)
+	// The route list (lan.go), behind the login like any session data.
+	s.registerRoutesAPI(r)
 	r.GET("/health", func(c *gin.Context) {
 		h := gin.H{"status": "ok"}
 		if stamp := webBundleStamp(); stamp != "" {
@@ -471,6 +488,8 @@ func (s *Server) Start() error {
 	s.registerDevicesAPI(r)
 	// Design 120 S2 ports API: the ports scope.
 	s.registerPortsAPI(r)
+	// PREVIEW-2: click a preview to comment (owner door only).
+	s.registerCommentAPI(r)
 	r.GET("/ws", s.handleWebSocket)
 	// File browser for the web UI (mobile drill-down's file viewer): list a
 	// directory / read a text-or-image file, sandboxed to the pane's cwd.
@@ -543,6 +562,9 @@ func (s *Server) Stop() error {
 		s.sharedHost, s.sharedPort = "", 0
 	}
 	releaseOwn(&s.unOwnShared)
+	if lanSrv := s.closeLANLocked(); lanSrv != nil {
+		_ = lanSrv.Close()
+	}
 	if s.approRespSub != nil {
 		_ = s.approRespSub.Unsubscribe()
 		s.approRespSub = nil
@@ -868,6 +890,7 @@ func (s *Server) subscribeApprovalRequests() {
 		}
 
 		s.rememberApprovalType(req.RequestID, req.Type)
+		s.rememberApprovalPane(req.RequestID, paneID)
 
 		data, err := json.Marshal(map[string]interface{}{
 			"type": "approval_request",

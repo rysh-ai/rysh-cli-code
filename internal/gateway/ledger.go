@@ -170,6 +170,14 @@ type LedgerClient struct {
 	limitsSource  func() []sharedmsg.GatewayLimitReading // T3-6
 	pendingLimits []sharedmsg.GatewayLimitReading
 	machineKey    string
+	// TEAM-INSIGHTS (ledger_insights.go): pane-active seconds per day and
+	// merged-PR URL hashes, under the same switch as the days.
+	activitySource  func(days int) []sharedmsg.GatewayActivityDay
+	pendingActivity []sharedmsg.GatewayActivityDay
+	pendingPRs      []sharedmsg.GatewayMergedPR
+	// insightsDo is the manager page's upstream read (ledger_insights_fetch.go):
+	// no redirects, no proxy from the environment.
+	insightsDo func(*http.Request) (*http.Response, error)
 
 	stop chan struct{}
 	done chan struct{}
@@ -190,15 +198,16 @@ func (c *LedgerClient) SetPolicyHook(fn func([]byte)) {
 // conditionals.
 func New(cfg config.UpstreamConfig, daemonID string, pub *msg.NATSPublisher) *LedgerClient {
 	c := &LedgerClient{
-		cfg:      cfg,
-		daemonID: daemonID,
-		pub:      pub,
-		httpDo:   (&http.Client{Timeout: httpTimeout}).Do,
-		now:      time.Now,
-		pending:  map[rollupKey]*sharedmsg.GatewayUsageRollup{},
-		leases:   map[string]*lease{},
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		cfg:        cfg,
+		daemonID:   daemonID,
+		pub:        pub,
+		httpDo:     keyHTTPClient().Do,
+		insightsDo: insightsHTTPClient().Do,
+		now:        time.Now,
+		pending:    map[rollupKey]*sharedmsg.GatewayUsageRollup{},
+		leases:     map[string]*lease{},
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	c.publish = func(b *sharedmsg.MsgGatewayUsageBatch) error {
 		c.mu.Lock()
@@ -432,6 +441,12 @@ func (c *LedgerClient) Record(rec msg.MsgUsageRecord) {
 	r.CacheWrite += int64(rec.CacheWrite)
 	r.CostMicroUSD += rec.CostMicroUSD
 	r.Calls++
+	if rec.RequestedModel != "" { // ROUTE: a call a routing rule sent elsewhere
+		r.RoutedCalls++
+		if rec.RoutedSavingMicroUSD > 0 {
+			r.RoutedSavingMicroUSD += rec.RoutedSavingMicroUSD
+		}
+	}
 	c.calls++
 	if rec.CostMicroUSD > 0 {
 		c.unreportedMicroUSD += rec.CostMicroUSD
@@ -456,7 +471,8 @@ func (c *LedgerClient) Flush() {
 		return
 	}
 	c.mu.Lock()
-	if len(c.pending) == 0 && len(c.pendingDays) == 0 && len(c.pendingLimits) == 0 {
+	if len(c.pending) == 0 && len(c.pendingDays) == 0 && len(c.pendingLimits) == 0 &&
+		len(c.pendingActivity) == 0 && len(c.pendingPRs) == 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -481,15 +497,18 @@ func (c *LedgerClient) Flush() {
 	c.calls = 0
 	days, limits := c.pendingDays, c.pendingLimits
 	c.pendingDays, c.pendingLimits = nil, nil
+	activity, prs := c.pendingActivity, c.takeMergedPRs()
+	c.pendingActivity = nil
 	machine := ""
-	if len(days) > 0 || len(limits) > 0 {
+	if len(days) > 0 || len(limits) > 0 || len(activity) > 0 {
 		machine = c.machineKey
 	}
 	c.mu.Unlock()
 
 	batch := &sharedmsg.MsgGatewayUsageBatch{
 		DaemonID: c.daemonID, Seq: seq, WorkspaceID: c.cfg.Workspace,
-		Rollups: rollups, ModelDays: days, MachineKey: machine, Limits: limits, SentAt: c.now(),
+		Rollups: rollups, ModelDays: days, MachineKey: machine, Limits: limits,
+		ActivityDays: activity, MergedPRs: prs, SentAt: c.now(),
 	}
 	err := c.publish(batch)
 	if err == nil {
@@ -512,6 +531,8 @@ func (c *LedgerClient) Flush() {
 				cur.CacheWrite += r.CacheWrite
 				cur.CostMicroUSD += r.CostMicroUSD
 				cur.Calls += r.Calls
+				cur.RoutedCalls += r.RoutedCalls
+				cur.RoutedSavingMicroUSD += r.RoutedSavingMicroUSD
 				continue
 			}
 			c.pending[k] = r
@@ -521,6 +542,12 @@ func (c *LedgerClient) Flush() {
 		}
 		if c.pendingLimits == nil && c.historyOn {
 			c.pendingLimits = limits // newest readings: the same rule
+		}
+		if c.pendingActivity == nil && c.historyOn {
+			c.pendingActivity = activity // day totals: the same rule
+		}
+		if c.historyOn {
+			c.pendingPRs = append(prs, c.pendingPRs...) // events: put back first, never dropped silently
 		}
 		c.seq-- // the batch never went out; do not burn the sequence number
 		c.mu.Unlock()

@@ -125,13 +125,27 @@ func (s *Server) browsers() *browserpane.Registry {
 }
 
 // webPaneHolder names a ws client for the pane control lock and the watcher
-// list. Until devices exist (design 119 S1) it is the connection id.
+// list: its device (design 119 S1, design 120 S3), so every tab of one device
+// is one holder and a device that reconnects is still the holder. A socket
+// with no device (the owner door) is "conn:" and its connection id, which can
+// never equal a device id (T2 ledger 1562 LOW-H).
 func webPaneHolder(c *wsClient) string {
-	if c == nil || c.sizeClientID == "" {
-		return "web"
+	if c == nil {
+		return "conn:web"
 	}
-	return c.sizeClientID
+	if id := c.deviceID(); id != "" {
+		return id
+	}
+	if c.sizeClientID == "" {
+		return "conn:web"
+	}
+	return "conn:" + c.sizeClientID
 }
+
+// webPaneControlGraceDefault is how long a controller that disconnects keeps
+// the pane's control lock (design 120 "Take control"): a phone that drops off
+// the network and comes back keeps typing, and the agent waits at most this.
+const webPaneControlGraceDefault = 30 * time.Second
 
 // handleWebPaneCommand dispatches the webpane_* ws commands. All work that
 // can block (launching Chromium, navigation, screenshots) runs off the
@@ -243,20 +257,104 @@ func (s *Server) webPaneNoteControl(c *wsClient, paneID string) {
 	c.controlPanes[paneID] = true
 }
 
-// releaseWebPanes drops a closing connection's watches and control locks.
+// releaseWebPanes drops a closing connection's watches at once, and its
+// control locks after the grace (releaseWebPaneControlLater). A device whose
+// row no longer checks (revoked, expired) or lost the browser scope was cut
+// off, not dropped: its locks go at once.
 func (s *Server) releaseWebPanes(c *wsClient) {
 	if c == nil {
 		return
 	}
 	holder := webPaneHolder(c)
+	cutOff := false
+	if id := c.deviceID(); id != "" {
+		if dev, err := s.devices().Check(id); err != nil || !dev.Has("browser") {
+			cutOff = true
+		}
+	}
+	panes := map[string]bool{}
 	for paneID, un := range c.watchedPanes {
 		un()
-		s.browsers().ReleaseControl(paneID, holder)
+		panes[paneID] = true
 	}
 	for paneID := range c.controlPanes {
-		s.browsers().ReleaseControl(paneID, holder)
+		panes[paneID] = true
 	}
 	c.watchedPanes, c.controlPanes = nil, nil
+	for paneID := range panes {
+		if s.browsers().Controller(paneID) != "user:"+holder {
+			continue
+		}
+		if cutOff {
+			s.browsers().ReleaseControl(paneID, holder)
+			s.webPanePushFrameFor(paneID)
+			continue
+		}
+		s.releaseWebPaneControlLater(paneID, holder)
+	}
+}
+
+// releaseDeviceWebPanes hands every pane device id controls back to the agent
+// at once, with no grace ("" = every device): a revoke, a watch close or a
+// lost browser scope cuts a device off, so neither the owner nor the agent
+// waits on it (security-lead-rysh-code 15440 MED-1, T2 ledger 1562 M-1, M-2).
+// On a close it runs before the sockets close.
+func (s *Server) releaseDeviceWebPanes(id string) {
+	ids := map[string]bool{}
+	if id != "" {
+		ids[id] = true
+	} else {
+		if rows, err := s.devices().List(); err == nil {
+			for _, d := range rows {
+				ids[d.ID] = true
+			}
+		}
+		for _, c := range s.deviceConns() {
+			if d := c.deviceID(); d != "" {
+				ids[d] = true
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	for _, paneID := range s.browsers().ReleaseHolders(func(h string) bool { return ids[h] }) {
+		s.webPanePushFrameFor(paneID)
+	}
+}
+
+// releaseWebPaneControlLater hands paneID's control back to the agent once the
+// grace has passed with no open socket of holder. A device that came back (or
+// still has another tab open) keeps it and is checked again a grace later; a
+// release or a new taker in between ends the wait.
+func (s *Server) releaseWebPaneControlLater(paneID, holder string) {
+	grace := s.webPaneControlGrace
+	if grace <= 0 {
+		grace = webPaneControlGraceDefault
+	}
+	time.AfterFunc(grace, func() {
+		if s.browsers().Controller(paneID) != "user:"+holder {
+			return
+		}
+		if s.webPaneHolderConnected(holder) {
+			s.releaseWebPaneControlLater(paneID, holder)
+			return
+		}
+		s.browsers().ReleaseControl(paneID, holder)
+		s.webPanePushFrameFor(paneID)
+	})
+}
+
+// webPaneHolderConnected reports whether a socket of holder that may still
+// drive (browser scope, T2 ledger 1562 M-2) is open. Only a device comes back
+// under the same holder; a connection id never does.
+func (s *Server) webPaneHolderConnected(holder string) bool {
+	for _, c := range s.deviceConns() {
+		if c.deviceID() == holder && c.may("browser") {
+			return true
+		}
+	}
+	return false
 }
 
 // webPaneCloseIfUnwatched closes the web pane's session once no viewer is

@@ -76,9 +76,18 @@ func QRHalfBlocks(payload string) (string, error) {
 // "data:image/png;base64,…" URI an <img> can show directly. This is the
 // theme-independent, guaranteed-scannable form carried to the web dashboard.
 func QRPNGDataURI(payload string) (string, error) {
+	png, err := QRPNG(payload)
+	if err != nil {
+		return "", err
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), nil
+}
+
+// QRPNG renders payload as a black-on-white PNG QR (the bytes of a .png file).
+func QRPNG(payload string) ([]byte, error) {
 	code, err := qr.Encode(payload, qrLevel)
 	if err != nil {
-		return "", fmt.Errorf("qr encode: %w", err)
+		return nil, fmt.Errorf("qr encode: %w", err)
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(code.PNG()), nil
+	return code.PNG(), nil
 }

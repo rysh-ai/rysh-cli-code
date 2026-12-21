@@ -3,11 +3,16 @@
 package msg
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Messages for `rysh mcp serve` (design 067): an outside MCP client driving a
@@ -50,12 +55,190 @@ type MsgCLIMCPGate struct {
 // gate request itself is given this plus a margin.
 const MCPApprovalWaitMax = 300 * time.Second
 
+// MCPGateArgs is the one form an MCP call's args take on both sides of the
+// gate: what json.Marshal makes of a json.RawMessage, which is what
+// MsgCLIMCPGate's JSON trip delivers to the daemon. That form is compact JSON
+// with < > & U+2028 U+2029 written as \u escapes. The args are never decoded
+// and re-encoded, so values, keys, key order and duplicate keys stay as sent
+// (security-lead 15446 F-2). No args (empty or blank) is nil. Args that are
+// not JSON are an error, never passed on raw (F-1).
+func MCPGateArgs(args []byte) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(args)) == 0 {
+		return nil, nil
+	}
+	if !json.Valid(args) {
+		return nil, errors.New("the arguments are not JSON")
+	}
+	if err := mcpShowable(args); err != nil {
+		return nil, err
+	}
+	wire, err := json.Marshal(json.RawMessage(args))
+	if err != nil {
+		return nil, err
+	}
+	bad := ""
+	mcpEscapes(wire, func(hex string) {
+		if !mcpWireEscapes[strings.ToLower(hex)] && !mcpControlEscape(hex) && bad == "" {
+			bad = hex
+		}
+	})
+	if bad != "" {
+		// The approval pane shows the args as text: a character spelled as an
+		// escape is one the human cannot read (security-lead 1565 MG-3).
+		return nil, fmt.Errorf("the arguments spell a character as the escape u%s; send it as itself", bad)
+	}
+	return wire, nil
+}
+
+// mcpWireEscapes are the backslash-u escapes json.Marshal itself writes in
+// MCPGateArgs (by hex, lower case). Args may hold no other, but for escapes
+// of control characters (mcpControlEscape).
+var mcpWireEscapes = map[string]bool{"003c": true, "003e": true, "0026": true, "2028": true, "2029": true}
+
+// mcpControlEscape reports whether hex names a control character (Unicode
+// Cc). JSON must escape those, they spell no word, and the card shows them as
+// escapes, so an approved write may carry ESC or Ctrl-C (land AFFECTED
+// caa39f9e, actors TestMCPApprovalTextIsEscaped).
+func mcpControlEscape(hex string) bool {
+	v, err := strconv.ParseUint(hex, 16, 32)
+	return err == nil && unicode.Is(unicode.Cc, rune(v))
+}
+
+// mcpShownEscapes are the wire escapes the approval pane turns back into
+// their characters. U+2028 and U+2029 stay escaped there, so they show as
+// marks and never break a line (security-lead 1568 MG-4).
+var mcpShownEscapes = map[string]string{"003c": "<", "003e": ">", "0026": "&"}
+
+// mcpEscapes calls fn with the hex of each backslash-u escape inside a JSON
+// string of valid JSON text b, in order; an escaped backslash is not one.
+func mcpEscapes(b []byte, fn func(hex string)) {
+	in := false
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case !in:
+			in = c == '"'
+		case c == '"':
+			in = false
+		case c == '\\' && i+1 < len(b) && b[i+1] == 'u' && i+6 <= len(b):
+			fn(string(b[i+2 : i+6]))
+			i += 5
+		case c == '\\':
+			i++
+		}
+	}
+}
+
+// mcpShowable refuses valid JSON text the approval pane cannot show truly:
+// a key repeated inside one object, at any depth, as the pane would show
+// both values while Go runs the last (security-lead 1565 MG-3; keys compare
+// as decoded); and a Unicode format character (category Cf: bidi controls,
+// zero-width, BOM, soft hyphen) in any key or string, which is invisible or
+// reorders the text around it (1568 MG-4).
+func mcpShowable(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		d, ok := tok.(json.Delim)
+		if !ok {
+			if str, ok := tok.(string); ok {
+				return mcpNoFormatChar(str)
+			}
+			return nil
+		}
+		switch d {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				k, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, _ := k.(string)
+				if err := mcpNoFormatChar(key); err != nil {
+					return err
+				}
+				if seen[key] {
+					return fmt.Errorf("the arguments repeat the key %q", key)
+				}
+				seen[key] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = dec.Token()
+		return err
+	}
+	return walk()
+}
+
+// mcpNoFormatChar refuses s if it holds a Unicode format character.
+func mcpNoFormatChar(s string) error {
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("the arguments hold the invisible format character U+%04X; send the text without it", r)
+		}
+	}
+	return nil
+}
+
+// MCPArgsShown is args as the approval pane shows them: the MCPGateArgs form
+// with the < > & escapes json.Marshal wrote turned back into those
+// characters, so a redirect reads as written (security-lead 15454 LOW-2);
+// U+2028 and U+2029 stay escaped (1568 MG-4). Display only: the digest is
+// over the MCPGateArgs form. Args MCPGateArgs refuses are shown as given.
+func MCPArgsShown(args []byte) string {
+	wire, err := MCPGateArgs(args)
+	if err != nil {
+		return string(args)
+	}
+	var out strings.Builder
+	last := 0
+	in := false
+	for i := 0; i < len(wire); i++ {
+		switch c := wire[i]; {
+		case !in:
+			in = c == '"'
+		case c == '"':
+			in = false
+		case c == '\\' && i+1 < len(wire) && wire[i+1] == 'u' && i+6 <= len(wire):
+			if ch, ok := mcpShownEscapes[strings.ToLower(string(wire[i+2:i+6]))]; ok {
+				out.Write(wire[last:i])
+				out.WriteString(ch)
+				last = i + 6
+			}
+			i += 5
+		case c == '\\':
+			i++
+		}
+	}
+	out.Write(wire[last:])
+	return out.String()
+}
+
 // MCPGateDigest names one MCP write exactly: the tool, the target pane, its
-// arguments as sent and the shell line, each length-prefixed so no two writes
-// share a digest.
+// args in their MCPGateArgs form and the shell line, each length-prefixed so
+// no two writes share a digest. Args that are not JSON have no digest (""),
+// and both sides refuse a call without one.
 // The approval pane shows it and the daemon answers an approval with it; the
-// MCP server runs the call only if its own digest matches (AW-2).
+// MCP server runs the call only if its own digest matches (AW-2). Before
+// MCPGateArgs the two sides digested the args before and after the JSON trip,
+// and every approved write holding a redirect was refused (T3-5b live run 2).
 func MCPGateDigest(tool, target string, args []byte, shell string) string {
+	args, err := MCPGateArgs(args)
+	if err != nil {
+		return ""
+	}
 	h := sha256.New()
 	for _, part := range [][]byte{[]byte(tool), []byte(target), args, []byte(shell)} {
 		h.Write([]byte(strconv.Itoa(len(part)) + ":"))

@@ -610,3 +610,113 @@ func TestImportT3CodePreviewShowsCommandsUnrewritten(t *testing.T) {
 		}
 	}
 }
+
+// copyTree copies the importer testdata dir src into dst (IMPORT-PACK).
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		if fi.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), b, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportCursorDryRunWritesNothing(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
+	root, run, calls := importTestEnv(t)
+	copyTree(t, filepath.Join("..", "..", "internal", "importer", "testdata", "cursor"), root)
+	before := listFiles(t, root)
+	out, err := run("cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"preview", "AGENTS.md", ".rysh/mcp.json", "TRACKER_TOKEN", "STRIPE_SECRET_KEY"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("preview lacks %q:\n%s", want, shown(out))
+		}
+	}
+	for _, never := range []string{"placeholder-value", "not-a-real-value-123"} {
+		if strings.Contains(out, never) {
+			t.Fatalf("preview shows a credential value")
+		}
+	}
+	if after := listFiles(t, root); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Errorf("preview wrote files: %q -> %q", before, after)
+	}
+	if *calls != 0 {
+		t.Errorf("cursor import ran tmux %d times", *calls)
+	}
+	if _, err := run("cursor", "--apply"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "AGENTS.md")); !strings.Contains(string(b), importer.CursorBegin) {
+		t.Errorf("apply did not write the section:\n%s", shown(b))
+	}
+	if _, err := run("--undo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Error("undo must remove the AGENTS.md the import created")
+	}
+}
+
+func TestImportVibeKanbanFileAndDatabase(t *testing.T) {
+	wintest.NeedSourceTree(t) // reads repository files
+	root := t.TempDir()
+	rows, err := os.ReadFile(filepath.Join("..", "..", "internal", "importer", "testdata", "vibe-kanban-rows.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDB, gotQuery string
+	deps := importDeps{
+		home: "/fixture-home",
+		sqlite: func(db, query string) (string, error) {
+			gotDB, gotQuery = db, query
+			return string(rows), nil
+		},
+	}
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runImport(append([]string{"--dir", root}, args...), &out, deps)
+		return out.String(), err
+	}
+
+	// A file argument (an export) is read; no database is opened.
+	file := filepath.Join(t.TempDir(), "rows.json")
+	if err := os.WriteFile(file, rows, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("vibe-kanban", file, "--project", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDB != "" || !strings.Contains(out, ".rysh/imports/vibe-kanban-shop.rysh") || !strings.Contains(out, "Fix checkout total") {
+		t.Errorf("db=%q preview:\n%s", gotDB, shown(out))
+	}
+	if files := listFiles(t, root); len(files) != 0 {
+		t.Errorf("preview wrote %q", files)
+	}
+
+	// Without a file: the fixed read-only query against Vibe Kanban's db.sqlite.
+	if _, err := run("vibe-kanban"); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(gotDB) != "db.sqlite" || !strings.Contains(gotDB, "vibe-kanban") || gotQuery != importer.VibeKanbanQuery {
+		t.Errorf("sqlite called with db=%q query=%q", gotDB, gotQuery)
+	}
+	if strings.Contains(gotDB, "credentials") {
+		t.Error("the import must not read Vibe Kanban's credentials file")
+	}
+}

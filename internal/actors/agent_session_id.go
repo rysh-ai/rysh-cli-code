@@ -53,8 +53,26 @@ func restorableMeta(k, v string) (bool, string) {
 			return false, "is not a well-formed Boat id"
 		}
 		return true, ""
+	case reviewMetaPR:
+		// Reserved, but a well-formed mark is restored — granted — or a
+		// restored reviewer would lose the gate it is resumed under (N-5).
+		if _, _, ok := reviewPRParseMark(strings.TrimSpace(v)); !ok {
+			return false, "is not a well-formed reviewer mark"
+		}
+		return true, ""
 	case domain.PaneMetaUsageLimitResume, domain.PaneMetaUsageLimitResumeText:
 		return false, "is set by the pane's driver (##limit resume), never by a file"
+	case domain.PaneMetaUsageLimitRotate, domain.PaneMetaUsageLimitRotateContext:
+		return false, "is set by the pane's driver (##limit rotate), never by a file"
+	case domain.PaneMetaUsageLimitRotatedFrom, domain.PaneMetaUsageLimitRotatedSID,
+		domain.PaneMetaUsageLimitRotatedModel, domain.PaneMetaUsageLimitRotatedAt,
+		domain.PaneMetaUsageLimitRotatedReset, domain.PaneMetaUsageLimitRotatedHead:
+		// Reserved, but a well-formed record is restored (granted) or a
+		// restart would lose the session ##limit back resumes.
+		if !rotateRecordRestorable(k, v) {
+			return false, "is not a well-formed rotation record"
+		}
+		return true, ""
 	}
 	if metaKeyReserved(k) != "" {
 		// Reserved keys (the sandbox stamp, the agent profile) are set only by

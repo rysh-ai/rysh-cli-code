@@ -48,6 +48,8 @@ func (b *Browser) Do(action string, rawParams json.RawMessage) (json.RawMessage,
 		return nil, "", fmt.Errorf("paste is only available in the desktop app's embedded browser panes (Electron native paste); in CLI-owned headless Chromium use type/keystrokes instead")
 	case "press_key":
 		return b.doPressKey(p)
+	case "insert_text":
+		return b.doInsertText(p)
 	case "drag_drop":
 		return b.doDragDrop(p)
 	case "scroll":
@@ -375,6 +377,31 @@ func (b *Browser) doType(p actionParams) (json.RawMessage, string, error) {
 		}
 	}
 	return json.RawMessage(fmt.Sprintf(`{"typed":%d,"trusted":true,"keystrokes":%t}`, len(p.Text), p.Keystrokes)), "", nil
+}
+
+// doInsertText types text at the page's caret as trusted input, the way a
+// keyboard would (design 120 S3, web pane typing: a viewer's paste, phone
+// keyboard or IME word): Input.insertText per line with a real Enter between
+// lines. Unlike doType it focuses and selects nothing, so the text goes where
+// the viewer put the caret.
+func (b *Browser) doInsertText(p actionParams) (json.RawMessage, string, error) {
+	if p.Text == "" {
+		return nil, "", fmt.Errorf("insert_text requires params.text")
+	}
+	lines := strings.Split(p.Text, "\n")
+	for i, line := range lines {
+		if line != "" {
+			if _, err := b.Page("Input.insertText", map[string]any{"text": line}); err != nil {
+				return nil, "", err
+			}
+		}
+		if i < len(lines)-1 {
+			if err := b.pressRawKey("Enter", 0); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	return json.RawMessage(fmt.Sprintf(`{"typed":%d,"trusted":true}`, len(p.Text))), "", nil
 }
 
 // pressRawKey sends one trusted keyDown/keyUp pair through CDP.

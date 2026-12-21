@@ -113,6 +113,9 @@ type PRStatus struct {
 	ChecksSummary ChecksSummary `json:"checks_summary"`
 	ChecksError   string        `json:"checks_error,omitempty"`
 	FetchedAt     int64         `json:"fetched_at"`
+	// CIFix is CI-LOOP's send count for the pane (set by the daemon's
+	// pr_status, not by ReadPRStatus).
+	CIFix *CIFixState `json:"ci_fix,omitempty"`
 }
 
 // ReadPRStatus reads PR n (n == 0: no PR) and its head's checks.
@@ -323,6 +326,10 @@ type PlanInput struct {
 	Rules   policy.MergeRules
 	Todos   func() ([]string, error)
 	Records *Records
+	// ShellDeny is the policy's shell verdict for the security scan: an added
+	// line of an executable file it denies is a risky command. nil: built-in
+	// rules only.
+	ShellDeny func(cmd string) (rule string, denied bool)
 }
 
 // PlanMerge reads everything fresh (never a cache) and builds the gate and
@@ -347,6 +354,14 @@ func PlanMerge(ctx context.Context, in PlanInput) (MergePlan, error) {
 		g.TodosErr = errors.New("no comment store")
 	} else {
 		g.TodosOpen, g.TodosErr = in.Todos()
+	}
+	if in.Rules.Err == nil && len(in.Rules.BlockOn) > 0 {
+		if files, err := in.GH.PRFiles(ctx, pr.Number); err != nil {
+			g.SecurityErr = err
+		} else {
+			s := ScanPR(files, in.ShellDeny)
+			g.Security = &s
+		}
 	}
 	p.Gate = EvaluateGate(g)
 	p.PR.Number, p.PR.HeadSHA, p.Method = pr.Number, pr.HeadSHA, in.Method

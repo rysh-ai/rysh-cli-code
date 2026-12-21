@@ -1,0 +1,11 @@
+{
+  "name": "review-my-pr",
+  "title": "Review my pull request",
+  "panes": [
+    {
+      "agent": "claude",
+      "prompt": "Review the changes on this branch against its base branch. List real problems first (bugs, missing tests, security), each with the file and line, then smaller suggestions. Do not change any file.",
+      "worktree": false
+    }
+  ]
+}

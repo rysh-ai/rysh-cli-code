@@ -255,7 +255,7 @@ func TestApplyWritesTheChangeModeAndUndoRestoresTheOldOne(t *testing.T) {
 		t.Errorf("undo must remove the created script: %v", err)
 	}
 	fi, err := os.Stat(replaced)
-	if err != nil || fi.Mode().Perm() != 0o644 {
+	if err != nil || wintest.PermDiffers(t, fi.Mode(), 0o644) {
 		t.Fatalf("replaced file after undo: %v %v", fi, err)
 	}
 	if got, _ := os.ReadFile(replaced); string(got) != "old\n" {

@@ -18,6 +18,7 @@ import (
 
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/eval"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
@@ -232,6 +233,45 @@ func TestWriteRunAudit_RoundTrips(t *testing.T) {
 	if back.Session != "run-3" || len(back.ToolCalls) != 2 || len(back.Approvals) != 1 ||
 		back.Approvals[0].PolicyRule != "bash.deny[1]" {
 		t.Fatalf("round-trip lost facts: %+v", back)
+	}
+}
+
+// EVAL-CMP (design 127): a run record names the model that ran, so
+// `rysh eval compare` can show it. A replay serves recorded turns and asks no
+// model, so it records none; an empty model is left out of the JSON, which
+// keeps older records and the schema version as they are.
+func TestRunAuditCarriesModel(t *testing.T) {
+	cfg := config.Config{DefaultModel: "claude-haiku-5-5"}
+	if got := runAuditModel(cfg, ""); got != "claude-haiku-5-5" {
+		t.Fatalf("live run model = %q; want claude-haiku-5-5", got)
+	}
+	if got := runAuditModel(cfg, t.TempDir()); got != "" {
+		t.Fatalf("replay run model = %q; want empty", got)
+	}
+
+	a := assembleRunAudit(scriptedAuditCollector(t), runOptions{Prompt: "p", AuditModel: "claude-haiku-5-5"},
+		"anthropic", "run-m", runOutcome{Status: "done"}, eval.Result{}, auditDiff{}, time.Now(), time.Now())
+	if a.Model != "claude-haiku-5-5" {
+		t.Fatalf("audit model = %q; want the run's model", a.Model)
+	}
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"model":"claude-haiku-5-5"`) {
+		t.Fatalf("audit JSON has no model: %s", b)
+	}
+	if a.SchemaVersion != runAuditSchemaVersion || runAuditSchemaVersion != 1 {
+		t.Fatalf("schema version %d; the field is additive, want 1", a.SchemaVersion)
+	}
+
+	a.Model = ""
+	b, err = json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"model"`) {
+		t.Fatalf("a run with no model writes a model key: %s", b)
 	}
 }
 

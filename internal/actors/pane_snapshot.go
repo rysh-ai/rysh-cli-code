@@ -448,7 +448,7 @@ func (p *PaneActor) FlushKV() {
 // ".llm_session" is the agentic session (rysh-shared SessionMemory, written by
 // the pane's LLM execution child); it was missing here, so every closed pane
 // that ever ran a prompt left its whole conversation in KV for good (F-69).
-var paneKVSuffixes = []string{"", ".private", ".public", ".llm_conversation", ".llm_session", paneMetaKVSuffix, review.StoreSuffix}
+var paneKVSuffixes = []string{"", ".private", ".public", ".llm_conversation", ".llm_session", paneMetaKVSuffix, review.StoreSuffix, review.CIFixSuffix}
 
 // DeleteKV marks the pane removed and deletes everything it persisted. Called
 // by the parent that is closing the pane, just before it stops the actor.

@@ -59,3 +59,12 @@ func EnvSecretMayGoTo(serverURL string) bool {
 	envURL := env("RYSH_UPSTREAM_URL")
 	return envURL != "" && sameURL(serverURL, envURL)
 }
+
+// ProviderStoreKeyMayGoTo reports whether a provider key read from OUTSIDE the
+// config file (the ##secret store, the environment) may be sent to apiURL for
+// provider: only while apiURL is empty or one of that provider's official
+// URLs, the same rule the environment tier follows. A custom URL (a proxy, a
+// gateway) gets only the key configured for it (LOW-AK1).
+func ProviderStoreKeyMayGoTo(provider, apiURL string) bool {
+	return providerKeyFamilyOf(provider).envAllowed(apiURL)
+}

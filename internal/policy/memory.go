@@ -57,7 +57,9 @@ type MemorySpec struct {
 	Inject         *bool         `yaml:"inject"`
 	MaxInjectBytes int           `yaml:"max_inject_bytes"`
 	Semantic       *SemanticSpec `yaml:"semantic"`
-	set            bool
+	// Team is memory.team (design 010 §3b): the opt-in team scope.
+	Team *bool `yaml:"team"`
+	set  bool
 }
 
 // MemoryRules is the resolved memory policy.
@@ -69,6 +71,9 @@ type MemoryRules struct {
 	Reason string
 	// Semantic is the resolved semantic-recall policy (design 010 §3).
 	Semantic SemanticRules
+	// Team is the team scope (design 010 §3b): on only when a file turns it
+	// on, none turns it off and memory itself is on.
+	Team bool
 }
 
 // SemanticRules is the resolved memory.semantic policy. The zero value is off.
@@ -165,6 +170,14 @@ func (p *Policy) MemoryRules() MemoryRules {
 		r.Inject = false
 	}
 	r.Semantic = resolveSemantic(p.Memory.Semantic, p.OrgMemory.Semantic, r.Enabled)
+	teamOn, teamOff := false, false
+	for _, s := range []MemorySpec{p.Memory, p.OrgMemory} {
+		if s.Team != nil {
+			teamOn = teamOn || *s.Team
+			teamOff = teamOff || !*s.Team
+		}
+	}
+	r.Team = r.Enabled && teamOn && !teamOff
 	return r
 }
 

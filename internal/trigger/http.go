@@ -143,6 +143,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Ticket, why = MatchJira(spec, body)
 		case SourceGitLabIssues:
 			req.Ticket, why = MatchGitLab(spec, r.Header.Get(GitLabEventHeader), body)
+		case SourceForgejoIssues:
+			req.Ticket, why = MatchForgejo(spec, forgejoHeader(r, ForgejoEventHeader, GiteaEventHeader), body)
+		case SourceAzureDevOps:
+			req.Ticket, why = MatchAzureDevOps(spec, body)
 		default:
 			req.Ticket, why = MatchGitHub(spec, r.Header.Get(GitHubEventHeader), body)
 		}
@@ -240,6 +244,10 @@ func (h *Handler) authentic(spec Spec, bound bool, secret, body []byte, r *http.
 					r.Header.Get(WebhookSignatureHeader), body, h.now())
 		}
 		return VerifyToken(secret, r.Header.Get(GitLabTokenHeader))
+	case SourceForgejoIssues:
+		return VerifyHex(secret, body, forgejoHeader(r, ForgejoSignatureHeader, GiteaSignatureHeader))
+	case SourceAzureDevOps:
+		return VerifyBasicPassword(secret, r.Header.Get("Authorization"))
 	default: // GitHub Issues
 		sig := r.Header.Get(SignatureHeader)
 		if sig == "" {
@@ -262,6 +270,10 @@ func deliveryID(spec Spec, bound bool, r *http.Request) string {
 				return r.Header.Get(WebhookIDHeader)
 			}
 			return r.Header.Get(GitLabDeliveryHeader)
+		case SourceForgejoIssues:
+			return forgejoHeader(r, ForgejoDeliveryHeader, GiteaDeliveryHeader)
+		case SourceAzureDevOps:
+			return "" // no delivery header; the per-trigger rate limit still holds
 		}
 	}
 	if d := r.Header.Get(DeliveryHeader); d != "" {

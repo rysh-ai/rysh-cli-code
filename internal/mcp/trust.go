@@ -2,7 +2,11 @@
 
 package mcp
 
-import "github.com/rysh-ai/rysh-cli-code/internal/approvals"
+import (
+	"errors"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/approvals"
+)
 
 // MC-4 (security-lead ledger 324 note): whether rysh may start a server is
 // never read from the project's .rysh/mcp.json — a cloned repository can ship
@@ -39,6 +43,29 @@ func trusted(workDir string, def ServerDef) (bool, string) {
 // recordApproval stores the user's approval of def as it is now.
 func recordApproval(workDir string, def ServerDef) error {
 	return approvals.Record(approvalKind, StorePath(workDir), def.Name, launchHash(def))
+}
+
+// ForgetApproval drops the approval of a server removed from workDir's store by another package (registry uninstall
+// of a type-mcp package, SKILL-STORE).
+// With no user state to keep approvals in, nothing is trusted, so there is nothing to forget.
+func ForgetApproval(workDir, name string) error {
+	if err := forgetApproval(workDir, name); err != nil && !errors.Is(err, approvals.ErrNoUserState) {
+		return err
+	}
+	return nil
+}
+
+// Approve records an approval of def in workDir's store as it is now, with no user act. For tests only (the SKILL-STORE
+// registry upgrade test); production approves through `##mcp approve` in this package. TestApproveIsCalledOnlyByTests
+// fails on any call from a non-test file outside internal/mcp (security-lead-rysh-code 15828 LOW-1).
+func Approve(workDir string, def ServerDef) error {
+	return recordApproval(workDir, def)
+}
+
+// Trusted reports whether def in workDir's store may start.
+func Trusted(workDir string, def ServerDef) bool {
+	ok, _ := trusted(workDir, def)
+	return ok
 }
 
 // forgetApproval drops the approval of a removed server.

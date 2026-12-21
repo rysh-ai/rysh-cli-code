@@ -1,0 +1,4 @@
+{"mcpServers":{
+ "mine":{"command":"x"},
+ "tracker":{"command":"npx","args":["-y","tracker-mcp"],"env":{"TRACKER_TOKEN":"placeholder-value"}},
+ "docs":{"url":"https://docs.example.com/mcp"}}}

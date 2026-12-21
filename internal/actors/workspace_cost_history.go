@@ -225,16 +225,20 @@ func costHistoryResult(opts usagehist.Options, by, reports string, ledger []usag
 // workspace and the proxy cross-check). A scan that fails sends nothing.
 // limits gives the limit readings of the last scan days made (T3-6), so one
 // read of the records serves both.
-func usageHistoryFeed(pub *msg.NATSPublisher, workspace string) (days func(int) []sharedmsg.GatewayModelDay, limits func() []sharedmsg.GatewayLimitReading) {
+func usageHistoryFeed(pub *msg.NATSPublisher, workspace string) (days func(int) []sharedmsg.GatewayModelDay, limits func() []sharedmsg.GatewayLimitReading, activity func(int) []sharedmsg.GatewayActivityDay) {
 	var mu sync.Mutex
 	var last []sharedmsg.GatewayLimitReading
+	var lastActivity []sharedmsg.GatewayActivityDay
 	days = func(n int) []sharedmsg.GatewayModelDay {
 		opts := usageHistoryOptions()
 		opts.Days = n
 		scan, err := readUsageHistory(opts)
 		mu.Lock()
-		last = nil
+		last, lastActivity = nil, nil
 		if err == nil {
+			for _, a := range scan.Activity {
+				lastActivity = append(lastActivity, sharedmsg.GatewayActivityDay{Date: a.Day, ActiveSeconds: a.Seconds})
+			}
 			for _, l := range scan.Limits {
 				last = append(last, sharedmsg.GatewayLimitReading{Harness: sharedmsg.ModelDayLabel(l.Harness), Window: sharedmsg.ModelDayLabel(l.Window),
 					WindowMinutes: l.WindowMinutes, UsedPercent: l.UsedPercent, ResetsAt: l.ResetsAt, ObservedAt: l.ObservedAt})
@@ -251,7 +255,14 @@ func usageHistoryFeed(pub *msg.NATSPublisher, workspace string) (days func(int) 
 		defer mu.Unlock()
 		return last
 	}
-	return days, limits
+	// TEAM-INSIGHTS: agent-active seconds per day from the same scan, after
+	// days like the limits (the ledger calls it right after days).
+	activity = func(int) []sharedmsg.GatewayActivityDay {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastActivity
+	}
+	return days, limits, activity
 }
 
 // usageMachineKey is this machine's key in the upstream workspace (T3-6),

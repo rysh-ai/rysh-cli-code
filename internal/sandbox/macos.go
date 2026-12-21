@@ -157,7 +157,13 @@ func scriptInterpreter(script string, env []string, resolve func(string, []strin
 // symlinks on the way. Shared by the backends that expose files by path
 // (macOS, bwrap). It refuses an agent whose install would expose $HOME or a
 // sensitive path.
-func agentReadPaths(s Spec, resolve func(string, []string) (string, error)) (agent string, readDirs, readLits []string, err error) {
+//
+// outsideHomeReadable: the backend already lets the agent read everything
+// outside the host home (macOS: the profile denies reads only under it), so a
+// script's interpreter there needs no read rule. Without it, #!/usr/bin/env
+// bash resolving to /bin/bash would ask to read /, which holds the home
+// (CURSOR-GOV: cursor-agent is such a script).
+func agentReadPaths(s Spec, resolve func(string, []string) (string, error), outsideHomeReadable bool) (agent string, readDirs, readLits []string, err error) {
 	agent, err = resolve(s.Argv[0], s.Env)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("sandbox: agent %q: %w", s.Argv[0], err)
@@ -171,7 +177,7 @@ func agentReadPaths(s Spec, resolve func(string, []string) (string, error)) (age
 		readLits = append(readLits, agent)
 	}
 	if interp := scriptInterpreter(real, s.Env, resolve); interp != "" {
-		if ri, err := filepath.EvalSymlinks(interp); err == nil {
+		if ri, err := filepath.EvalSymlinks(interp); err == nil && (!outsideHomeReadable || within(ri, s.HostHome)) {
 			readDirs = append(readDirs, filepath.Dir(filepath.Dir(ri)))
 			if ri != interp {
 				readLits = append(readLits, interp)
@@ -198,7 +204,7 @@ func (m *MacOS) Prepare(s Spec) (*Plan, error) {
 	if err := m.Available(); err != nil {
 		return nil, err
 	}
-	agent, readDirs, readLits, err := agentReadPaths(s, m.resolve)
+	agent, readDirs, readLits, err := agentReadPaths(s, m.resolve, true)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +308,17 @@ func (m *MacOS) Prepare(s Spec) (*Plan, error) {
 		if err := rule("allow "+readOps+" file-write*", "subpath", []string{s.Home}); err != nil {
 			return nil, err
 		}
+	}
+	// After the home allow: these stay readable but cannot be written,
+	// renamed or replaced (subpath also covers the path itself).
+	if err := rule("deny file-write*", "subpath", s.HomeReadOnly); err != nil {
+		return nil, err
+	}
+	if err := rule("deny file-write*", "literal", s.HomePinned); err != nil {
+		return nil, err
+	}
+	if err := rule("allow "+readOps, "literal", s.ReadFiles); err != nil {
+		return nil, err
 	}
 	for _, h := range hidden {
 		if err := rule("deny "+readOps+" file-write*", "subpath", []string{h}); err != nil {

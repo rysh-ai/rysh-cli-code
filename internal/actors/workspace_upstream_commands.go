@@ -42,6 +42,8 @@ func (w *WorkspaceActor) handleUpstreamCommand(out *strings.Builder, paneID stri
 		fmt.Fprintf(out, "\n[rysh] follow %s (share %s)\n", state, share)
 	case "connect":
 		w.handleUpstreamConnect(out, args[1:])
+	case "login":
+		w.handleUpstreamLogin(out, paneID, args[1:])
 	case "status":
 		if !w.cfg.Upstream.Enabled {
 			// Answering "it is off" IS the status. Only ACTIONS that need
@@ -103,6 +105,8 @@ func (w *WorkspaceActor) handleUpstreamCommand(out *strings.Builder, paneID stri
 			"##upstream connect <url> <api-key>  connect this session to a rysh server",
 			"  (resolves the workspace id from the key and writes rysh.config.yaml;",
 			"   leaves upstream.governance off — that is a separate opt-in)",
+			"##upstream login [server]      sign this computer in from your phone (shows a code + QR)",
+			"##upstream login cancel        stop a waiting sign-in",
 			"##upstream status              show upstream configuration and status",
 			"##upstream my-shares           list shares published from this session",
 			"##upstream list-remote         list all shares in the workspace (from server)",

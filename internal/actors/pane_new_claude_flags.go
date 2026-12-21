@@ -71,6 +71,16 @@ func validPaneNewClaudeCwd(v string) bool {
 	return true
 }
 
+// paneNewClaudeCwdRule says what a --cwd must look like on this host — one
+// sentence for `##pane new --claude --cwd` and `##claude --cwd` alike, so the
+// two never describe the same check differently.
+func paneNewClaudeCwdRule() string {
+	if paneCwdWindows {
+		return fmt.Sprintf("must be a drive-absolute, clean Windows path of at most %d characters (C:\\..., A-Z a-z 0-9 . _ - \\, no part starting with -)", maxPaneNewClaudeCwd)
+	}
+	return fmt.Sprintf("must be an absolute, clean path of at most %d characters (A-Z a-z 0-9 . _ / -)", maxPaneNewClaudeCwd)
+}
+
 func parsePaneNewClaudeArgs(args []string) (paneNewClaudeOptions, error) {
 	var o paneNewClaudeOptions
 	i := 0
@@ -105,10 +115,7 @@ flags:
 				return o, err
 			}
 			if !validPaneNewClaudeCwd(v) {
-				if paneCwdWindows {
-					return o, fmt.Errorf("--cwd %q must be a drive-absolute, clean Windows path of at most %d characters (C:\\..., A-Z a-z 0-9 . _ - \\, no part starting with -)", v, maxPaneNewClaudeCwd)
-				}
-				return o, fmt.Errorf("--cwd %q must be an absolute, clean path of at most %d characters (A-Z a-z 0-9 . _ / -)", v, maxPaneNewClaudeCwd)
+				return o, fmt.Errorf("--cwd %q %s", v, paneNewClaudeCwdRule())
 			}
 			o.Cwd = v
 		case strings.HasPrefix(a, "--"):
@@ -128,4 +135,6 @@ flags:
 type claudePaneLaunch struct {
 	SessionID, PromptFile, ExtraArgs, Cwd string
 	Resume                                bool
+	// PromptOnce: the line removes PromptFile once it has read it.
+	PromptOnce bool
 }

@@ -149,7 +149,7 @@ func (r *reader) piFile(path string) error {
 		// A fork keeps its entries' ids and timestamps; short ids need the
 		// timestamp and model to stay apart across sessions.
 		key := "pi\x00" + p.ID + "\x00" + p.Timestamp.UTC().Format(time.RFC3339Nano) + "\x00" + model
-		r.add(key, reply{day: day, harness: HarnessPi, model: model, cwd: cwd,
+		r.add(key, reply{day: day, harness: HarnessPi, model: model, cwd: cwd, at: p.Timestamp, src: r.file,
 			in: in, out: out, cacheRead: cr, cacheWrite: cw, reported: cost})
 	})
 }
@@ -233,7 +233,7 @@ func (r *reader) grokFile(path string) error {
 				key = "grok\x00" + g.Params.SessionID + "\x00" + g.Params.Update.PromptID + "\x00" + strconv.FormatInt(int64(ms), 10) + "\x00" + m
 			}
 			cost := usdMicro(mu.Ticks / 1e10)
-			r.add(key, reply{day: day, harness: HarnessGrok, model: m,
+			r.add(key, reply{day: day, harness: HarnessGrok, model: m, at: ts, src: r.file,
 				in: in, out: out, cacheRead: cr, cacheWrite: cw, reported: cost})
 		}
 	})
@@ -329,7 +329,7 @@ func (r *reader) museFile(path string) error {
 		if key != "" {
 			key = "muse\x00" + key
 		}
-		r.add(key, reply{day: day, harness: HarnessMuse, model: museModel(ev.Model),
+		r.add(key, reply{day: day, harness: HarnessMuse, model: museModel(ev.Model), at: time.UnixMicro(m.RecordedAt), src: r.file,
 			in: in - cr - cw, out: out, cacheRead: cr, cacheWrite: cw})
 	})
 }

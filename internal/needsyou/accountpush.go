@@ -120,6 +120,9 @@ func NewAccountPushSink(conn PushConn, daemonID string, waits *Waits) *AccountPu
 // Name implements Sink.
 func (s *AccountPushSink) Name() string { return "account-push" }
 
+// Takes reports whether the sink sends event (eventTaker).
+func (s *AccountPushSink) Takes(event string) bool { return event != EventHealth }
+
 type notifyDoc struct {
 	Kind       string `json:"kind"`
 	PaneID     string `json:"pane_id"`
@@ -150,6 +153,12 @@ func (s *AccountPushSink) Send(ctx context.Context, a Alert) error {
 // sendCounted is Send plus the server's device counts (nil when it gave
 // none). A 200 that reached no device (sent 0) is an error: no phone got it.
 func (s *AccountPushSink) sendCounted(ctx context.Context, a Alert) (*Deliveries, error) {
+	// The account route answers needs_you and done only: the daily report's
+	// digest goes to the browsers (PushSink) and the other sinks, and a spend
+	// alert is not sent as either (SPEND-ALERT; the server part adds a spend kind).
+	if e := a.event(); e == EventDigest || e == EventSpend {
+		return nil, errQuiet
+	}
 	// SC-E9 gate here, not in Send: notify test (Probe) calls sendCounted
 	// directly, and local-only mode must stop that send too.
 	if err := localonly.Check("phone-push"); err != nil {

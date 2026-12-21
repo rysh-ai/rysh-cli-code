@@ -3,6 +3,7 @@
 package agentic
 
 import (
+	"encoding/json"
 	"sync"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
@@ -26,6 +27,12 @@ type memoryState struct {
 	// applied (tests, hosts that never call ApplyPrompts).
 	fallbackBase    string
 	fallbackWorkDir string
+
+	// lastKey / lastBlock reuse the rendered block while its inputs are the
+	// same: the team fence is random per render, and a prompt that changed on
+	// every rebuild would be re-broadcast to every pane.
+	lastKey   string
+	lastBlock string
 }
 
 // startupMemoryRules resolves the memory policy before the WorkspaceActor
@@ -117,7 +124,35 @@ func (s *Setup) crossSessionMemoryBlock() string {
 	if err != nil {
 		return ""
 	}
-	return memory.InjectionBlock(list, rules.MaxInjectBytes)
+	var team []memory.TeamEntry
+	if s.TeamMemory != nil {
+		team = s.TeamMemory()
+	}
+	if len(team) == 0 {
+		return memory.InjectionBlock(list, rules.MaxInjectBytes)
+	}
+	key, _ := json.Marshal(struct {
+		L   []memory.Entry
+		T   []memory.TeamEntry
+		W   []string
+		Max int
+	}{list, team, teamWithheld(team), rules.MaxInjectBytes})
+	s.mem.mu.Lock()
+	defer s.mem.mu.Unlock()
+	if string(key) != s.mem.lastKey {
+		s.mem.lastKey, s.mem.lastBlock = string(key), memory.InjectionBlocks(list, team, rules.MaxInjectBytes)
+	}
+	return s.mem.lastBlock
+}
+
+// teamWithheld carries each entry's read-check result into the cache key
+// (Withheld is not serialised with the entry).
+func teamWithheld(team []memory.TeamEntry) []string {
+	out := make([]string, len(team))
+	for i, e := range team {
+		out[i] = e.Withheld
+	}
+	return out
 }
 
 // withCrossSessionMemory appends the block to a prompt.

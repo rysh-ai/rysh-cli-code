@@ -3,11 +3,13 @@
 package actors
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // T3 (b1): ##acp --sandbox. rysh's ACP client stays on the host; only the
@@ -45,17 +47,20 @@ func TestACPLaunchArgsTakeSandboxFlagsBeforeTheAgentOnly(t *testing.T) {
 }
 
 func TestACPSandboxedLineRunsOnlyTheAgentInTheSandbox(t *testing.T) {
-	line := simpleAgentCommand(nativeAgentSpec{Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: "/r/.rysh", Workspace: "/w"})
+	// Absolute on the host OS: the line refuses a relative directory, and
+	// "/w" is not absolute on Windows (G10 f030df4c).
+	rd, ws, r, sd := wintest.AbsPath("/r/.rysh"), wintest.AbsPath("/w"), wintest.AbsPath("/r"), wintest.AbsPath("/s")
+	line := simpleAgentCommand(nativeAgentSpec{Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: rd, Workspace: ws})
 	acp := strings.Index(line, " acp -- ")
 	inner := strings.Index(line, "exec-clean --agent acp --sandbox")
-	if acp < 0 || inner < acp || !strings.Contains(line[inner:], "-- kiro-cli acp") || !strings.Contains(line, "/r/.rysh") || !strings.Contains(line, "/w") {
+	if acp < 0 || inner < acp || !strings.Contains(line[inner:], "-- kiro-cli acp") || !pathInLine(line, rd) || !pathInLine(line, ws) {
 		t.Fatalf("line = %s", line)
 	}
 	for name, s := range map[string]nativeAgentSpec{
-		"secret-env": {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: "/r", Workspace: "/w", SecretEnv: []string{"CURSOR_API_KEY"}, SecretDir: "/s"},
-		"no dir":     {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: "/r"},
-		"no rysh":    {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", Workspace: "/w"},
-		"grok":       {Kind: nativeAgentGrok, Sandbox: "box", SandboxRyshDir: "/r", Workspace: "/w"},
+		"secret-env": {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: r, Workspace: ws, SecretEnv: []string{"CURSOR_API_KEY"}, SecretDir: sd},
+		"no dir":     {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", SandboxRyshDir: r},
+		"no rysh":    {Kind: nativeAgentACP, Args: "kiro-cli acp", Sandbox: "box", Workspace: ws},
+		"grok":       {Kind: nativeAgentGrok, Sandbox: "box", SandboxRyshDir: r, Workspace: ws},
 	} {
 		if got := simpleAgentCommand(s); strings.Contains(got, "exec-clean") {
 			t.Errorf("%s started something: %s", name, got)
@@ -63,9 +68,17 @@ func TestACPSandboxedLineRunsOnlyTheAgentInTheSandbox(t *testing.T) {
 	}
 }
 
+// pathInLine finds a directory in a shell line as written, in forward
+// slashes, or with its backslashes in their any-shell spelling (Windows).
+func pathInLine(line, p string) bool {
+	return strings.Contains(line, p) || strings.Contains(line, filepath.ToSlash(p)) ||
+		strings.Contains(line, strings.Trim(shellQuoteAnyShell(p), "'"))
+}
+
 func TestACPRestoreKeepsItsSandbox(t *testing.T) {
+	rd, ws := wintest.AbsPath("/r/.rysh"), wintest.AbsPath("/w")
 	run := func(meta map[string]string, pol nativeSandboxPolicy) string {
-		m := map[string]string{metaAgentNative: "1", metaAgentKind: nativeAgentACP, metaAgentCwd: "/w", metaAgentArgs: "kiro-cli acp"}
+		m := map[string]string{metaAgentNative: "1", metaAgentKind: nativeAgentACP, metaAgentCwd: ws, metaAgentArgs: "kiro-cli acp"}
 		for k, v := range meta {
 			m[k] = v
 		}
@@ -77,10 +90,10 @@ func TestACPRestoreKeepsItsSandbox(t *testing.T) {
 		}
 		return d[0].Command
 	}
-	if c := run(map[string]string{metaAgentSandbox: "box", metaAgentSandboxDir: "/r/.rysh"}, nativeSandboxPolicy{}); !strings.Contains(c, "exec-clean --agent acp --sandbox") {
+	if c := run(map[string]string{metaAgentSandbox: "box", metaAgentSandboxDir: rd}, nativeSandboxPolicy{}); !strings.Contains(c, "exec-clean --agent acp --sandbox") {
 		t.Errorf("stamped restore = %s", c)
 	}
-	if c := run(nil, nativeSandboxPolicy{RyshDir: "/r/.rysh", Settings: sandbox.Settings{Required: true, Default: "box"}}); !strings.Contains(c, "exec-clean --agent acp --sandbox") {
+	if c := run(nil, nativeSandboxPolicy{RyshDir: rd, Settings: sandbox.Settings{Required: true, Default: "box"}}); !strings.Contains(c, "exec-clean --agent acp --sandbox") {
 		t.Errorf("required-default restore = %s", c)
 	}
 	if c := run(nil, nativeSandboxPolicy{Settings: sandbox.Settings{Required: true}}); strings.Contains(c, "exec-clean") {
@@ -89,7 +102,7 @@ func TestACPRestoreKeepsItsSandbox(t *testing.T) {
 	if c := run(nil, nativeSandboxPolicy{}); strings.Contains(c, "--sandbox") || !strings.Contains(c, "exec-clean") {
 		t.Errorf("plain restore = %s", c)
 	}
-	g := ansaPane{ID: "pane-g", Meta: map[string]string{metaAgentNative: "1", metaAgentKind: nativeAgentGrok, metaAgentCwd: "/w", metaAgentSandbox: "box"}}
+	g := ansaPane{ID: "pane-g", Meta: map[string]string{metaAgentNative: "1", metaAgentKind: nativeAgentGrok, metaAgentCwd: ws, metaAgentSandbox: "box"}}
 	d, _, _ := nativeResumePlanWith([]ansaPane{g}, func(string) (string, error) { return "", nil }, func(string) bool { return true }, nil, nativeSandboxPolicy{})
 	if len(d) != 1 || strings.Contains(d[0].Command, "exec-clean") {
 		t.Errorf("a sandbox-stamped grok came back: %+v", d)

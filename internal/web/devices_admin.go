@@ -24,6 +24,9 @@ import (
 type RemoteRules struct {
 	RequireDeviceApproval bool
 	MaxScope              []string
+	// LAN is the policy's yes for the lan door (design 119 S2):
+	// remote.lan in every file AND lan among remote.routes.
+	LAN bool
 }
 
 // allRemoteScopes is every scope a device can hold, the default max_scope.
@@ -53,12 +56,20 @@ const (
 )
 
 // SetRemoteRules installs the policy's remote rules. Until it is called the
-// defaults hold: approval required, every scope allowed.
+// defaults hold: approval required, every scope allowed, no lan door. Rules
+// without lan close an open lan door (a reload that drops it, or a broken
+// policy).
 func (s *Server) SetRemoteRules(r RemoteRules) {
 	r.MaxScope = append([]string(nil), r.MaxScope...)
 	s.reach.mu.Lock()
 	s.reach.rules = &r
 	s.reach.mu.Unlock()
+	if !r.LAN {
+		if _, port := s.LANAddr(); port > 0 {
+			_ = s.StopLAN()
+			s.remoteAuditLog().Write(AuditEntry{Route: "lan", Action: "route_closed", Result: "ok", Detail: "the policy no longer allows lan"})
+		}
+	}
 }
 
 // RemoteRules is the remote rules in force (the defaults until
@@ -103,9 +114,12 @@ func (s *Server) remoteAuditLog() *remoteAudit {
 	return s.reach.audit
 }
 
-// routeOf names the door a request came through, for the registry and audit.
-// S2/S3 add tailscale, lan and relay.
+// routeOf names the door a request came through, for the registry and audit:
+// lan (S2), shared or private; relay frames are audited by the upstream actor.
 func routeOf(r *http.Request) string {
+	if arrivedLAN(r) {
+		return "lan"
+	}
 	if arrivedShared(r) {
 		return "shared"
 	}
@@ -216,9 +230,11 @@ func (s *Server) deviceConns() []*wsClient {
 }
 
 // closeDeviceConns closes the sockets and port forwards of device id (""
-// closes every device's: revoke --all).
+// closes every device's: revoke --all), after handing its web pane control
+// locks back to the agent.
 func (s *Server) closeDeviceConns(id string) {
 	s.closeDeviceForwards(id)
+	s.releaseDeviceWebPanes(id)
 	for _, c := range s.deviceConns() {
 		if id == "" || c.deviceID() == id {
 			c.conn.Close()
@@ -229,7 +245,8 @@ func (s *Server) closeDeviceConns(id string) {
 // watchDeviceConns re-checks every device socket each deviceConnCheckEvery:
 // the login file changed (a new key), or the row is no longer usable
 // (revoked by another daemon, idle, expired), closes it; otherwise the
-// socket takes the row's current scopes.
+// socket takes the row's current scopes. Either way a device that may no
+// longer drive loses its web pane control locks at once.
 func (s *Server) watchDeviceConns(ctx context.Context) {
 	t := time.NewTicker(deviceConnCheckEvery)
 	defer t.Stop()
@@ -249,12 +266,18 @@ func (s *Server) watchDeviceConns(ctx context.Context) {
 		for _, c := range conns {
 			dev, err := devs.Check(c.deviceID())
 			if err != nil || !c.tokenStillVerifies(creds, now) {
+				if id := c.deviceID(); id != "" {
+					s.releaseDeviceWebPanes(id)
+				}
 				c.conn.Close()
 				continue
 			}
 			c.devMu.Lock()
 			c.device = dev
 			c.devMu.Unlock()
+			if !dev.Has("browser") {
+				s.releaseDeviceWebPanes(dev.ID) // M-2: may no longer drive a pane
+			}
 		}
 	}
 }
@@ -324,6 +347,18 @@ func (a *DeviceAdmin) approve(id, code string, scopes []string, by Approver, rou
 	}
 	a.audit.Write(AuditEntry{Device: id, Route: route, Source: source, Action: "approve", Result: "ok", Detail: strings.Join(dev.Scopes, ",")})
 	return dev, nil
+}
+
+// Pair makes a host pairing code for scopes (##rysh web pair); the audit
+// line names the pairing, never the code.
+func (a *DeviceAdmin) Pair(scopes []string) (Pairing, string, error) {
+	p, code, err := a.devs.NewPairing(scopes, a.max)
+	if err != nil {
+		a.audit.Write(AuditEntry{Route: "host", Action: "pair", Result: "refused", Detail: err.Error()})
+		return Pairing{}, "", err
+	}
+	a.audit.Write(AuditEntry{Route: "host", Action: "pair", Result: "ok", Detail: p.ID + " " + strings.Join(p.Scopes, ",")})
+	return p, code, nil
 }
 
 // Revoke revokes one device and closes its open sockets.

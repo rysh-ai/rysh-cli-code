@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -59,6 +60,9 @@ const (
 	KindCmd
 	// KindPOSIX is a POSIX shell built for Windows (Git Bash, MSYS2).
 	KindPOSIX
+	// KindWSL is wsl.exe: the pane runs in a WSL distro, and so does the agent
+	// it starts (WSL-PANES).
+	KindWSL
 )
 
 // Shell is the program a pane runs and the arguments it needs.
@@ -75,11 +79,25 @@ type Shell struct {
 // normal case on Windows and names nothing there. Otherwise the order is
 // PowerShell 7, Windows PowerShell, %ComSpec%, cmd.exe.
 //
+// "wsl" is the default WSL distro and "wsl:<distro>" a named one; a missing
+// wsl.exe is an error, never a quiet fall back to PowerShell.
+//
 // interactive is the pane's InteractiveShell setting. Only a POSIX shell gets
 // -i for it: PowerShell is interactive by default and cmd has no such flag,
 // and the actor's unconditional `-i` (pane_shell.go) is wrong for both.
 func ResolveShell(configured string, interactive bool, getenv func(string) string,
 	lookPath func(string) (string, error)) (Shell, error) {
+	if c := strings.TrimSpace(configured); len(c) >= 4 && strings.EqualFold(c[:4], "wsl:") {
+		distro := c[4:]
+		if !wslDistro.MatchString(distro) {
+			return Shell{}, fmt.Errorf("conpty: WSL distro %q is not a plain name (letters, digits, . _ -; \"wsl\" alone is the default distro)", distro)
+		}
+		p, err := lookPath("wsl.exe")
+		if err != nil {
+			return Shell{}, fmt.Errorf("conpty: configured shell %q: wsl.exe not found: %w", c, err)
+		}
+		return Shell{Path: p, Args: []string{"-d", distro}, Kind: KindWSL}, nil
+	}
 	if c := strings.TrimSpace(configured); c != "" && !strings.HasPrefix(c, "/") {
 		path := c
 		if !strings.ContainsAny(c, `\/:`) {
@@ -117,6 +135,8 @@ func shellFor(path string, interactive bool) Shell {
 		return Shell{Path: path, Args: []string{"-NoLogo"}, Kind: KindPowerShell}
 	case "cmd":
 		return Shell{Path: path, Kind: KindCmd}
+	case "wsl":
+		return Shell{Path: path, Kind: KindWSL}
 	case "bash", "sh", "zsh", "dash", "fish":
 		s := Shell{Path: path, Kind: KindPOSIX}
 		if interactive {
@@ -182,6 +202,50 @@ func ShellHook(s Shell, interactive bool) (Shell, []string) {
 		return out, []string{"PS1=$ "}
 	}
 	return out, nil
+}
+
+// wslDistro is what "wsl:<distro>" accepts: a plain distro name, never a flag
+// or anything a shell would read.
+var wslDistro = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// wslEnvName is a name WSLEnv forwards: a plain variable name, so no ':' or
+// '/' can add an entry or a flag of its own to WSLENV.
+var wslEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// wslEnvNever are the names WSLEnv never forwards: WSL builds its own PATH,
+// and a Windows PWD is no Linux working directory.
+var wslEnvNever = map[string]bool{"PATH": true, "PWD": true}
+
+// WSLEnv returns the WSLENV entry that makes a WSL process see names (each
+// with /u: Windows to WSL only), after the entries existing already holds, or
+// "" when nothing is to be forwarded. A WSL process sees only the Windows
+// variables WSLENV names, so without it a WSL pane would lose its identity,
+// TERM and proxy base URLs.
+func WSLEnv(existing string, names []string) string {
+	var out []string
+	have := map[string]bool{}
+	for _, e := range strings.Split(existing, ":") {
+		if e == "" {
+			continue
+		}
+		out = append(out, e)
+		n, _, _ := strings.Cut(e, "/")
+		have[strings.ToUpper(n)] = true
+	}
+	added := false
+	for _, n := range names {
+		u := strings.ToUpper(n)
+		if !wslEnvName.MatchString(n) || have[u] || wslEnvNever[u] || u == "WSLENV" {
+			continue
+		}
+		have[u] = true
+		out = append(out, n+"/u")
+		added = true
+	}
+	if !added {
+		return ""
+	}
+	return "WSLENV=" + strings.Join(out, ":")
 }
 
 // encodePowerShell encodes a script for -EncodedCommand: base64 of UTF-16LE.

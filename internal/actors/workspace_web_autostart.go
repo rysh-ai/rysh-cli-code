@@ -37,8 +37,9 @@ func (w *WorkspaceActor) autoStartWebServer() {
 	w.wireWebGuestOf()
 	w.armWebRouteProbe() // SS-5 LAN probe, if the session is shared by relay
 	w.webServer.SetFSBrowser(w.webFSBrowser())
-	w.webServer.SetPortRoots(w.webPortRoots()) // design 120 S2
+	w.webServer.SetPortRoots(w.webPortRoots())           // design 120 S2
 	w.webServer.SetArtifactReader(w.webArtifactReader()) // E7-ART
+	w.webServer.SetMCPApps(w.webMCPApps())               // MCP-APPS
 	w.wireWebPackages()
 	w.wireWebReview()
 	if settings.Host != "" {

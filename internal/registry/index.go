@@ -20,11 +20,11 @@ package registry
 // What this deliberately does NOT do:
 //   - no search (that is a service concern, not a resolution concern);
 //   - no dependency resolution — packages are flat, as design 005 requires;
-//   - no signature *enforcement*. Signatures are carried and surfaced by the
-//     existing consent gate; making the index the trust root would be worse
-//     than the status quo, because a compromised index could then vouch for
-//     anything. Trust stays with the checksum in the index plus the manifest
-//     gate at install time.
+//   - no signatures in the index. A package's signature travels inside it
+//     (rysh.pkg.sig, design 126) and is checked at install against keys rysh
+//     already has; making the index the trust root would let a compromised
+//     index vouch for anything. The index only says where the bytes are and
+//     what their checksum is.
 
 import (
 	"bytes"

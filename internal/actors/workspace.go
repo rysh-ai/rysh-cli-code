@@ -3,6 +3,7 @@
 package actors
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"github.com/rysh-ai/rysh-cli-code/internal/browserpane"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/activation"
 	"github.com/rysh-ai/rysh-cli-code/internal/agentic"
+	"github.com/rysh-ai/rysh-cli-code/internal/autoplan"
 	"github.com/rysh-ai/rysh-cli-code/internal/bridge"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
@@ -28,6 +30,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/llms"
 	"github.com/rysh-ai/rysh-cli-code/internal/meeting"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/paneports"
 	coord "github.com/rysh-ai/rysh-cli-code/internal/peercoord"
 	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/proxy"
@@ -46,6 +49,11 @@ type tabInfo struct {
 	title string
 	actor *TabActor
 	pid   *actor.PID
+	// restored marks a tab spawned from a stored layout; restoredPanes is
+	// that layout's pane count. initResourceCounts reads it rather than
+	// asking the tab, which may not answer yet.
+	restored      bool
+	restoredPanes int
 }
 
 // WorkspaceActor is the root actor for the session. It manages tabs, routes
@@ -53,10 +61,19 @@ type tabInfo struct {
 //
 // All fields are unguarded -- the proto.actor mailbox guarantees sequential Receive().
 type WorkspaceActor struct {
+	// upstreamLoginCancel stops the running `##upstream login` poll; nil when
+	// none runs (PHONE-SIGNIN, E-142). Touched on the mailbox only.
+	upstreamLoginCancel context.CancelFunc
+	upstreamLoginPane   string
 	// browserReg is the pane browser registry the MCP gate consults (design
 	// 120 B-3); nil → browserpane.Default. Tests only.
 	browserReg  *browserpane.Registry
 	peerRuntime *coord.Runtime
+
+	// previewListeners lists a pane's TCP listeners for ##preview
+	// (workspace_preview.go); nil → the snapshot shell pid + paneports scan.
+	previewListeners func(paneID string) ([]paneports.Listener, error)
+
 	// review serves ##review and the web panel's diff_files / diff_file /
 	// comment_list (review.go); made on first use.
 	review *reviewService
@@ -148,6 +165,11 @@ type WorkspaceActor struct {
 	// on the same exec ID replaces (stops) the previous loop. See
 	// workspace_auto_loop.go.
 	autoLoops map[string]*actor.PID
+	// SWARM b (workspace_swarm.go) test seams: nil/false = the planner seat,
+	// ##task start, and planning on its own goroutine.
+	swarmPlanner func() autoplan.Planner
+	swarmStart   func(out *strings.Builder, srcPane, me, id string) error
+	swarmInline  bool
 	// autoQueues holds pending --each fan-out items per exec target;
 	// autoChainDepth guards on_success chains against cycles. Both live in
 	// workspace_auto_chain.go.
@@ -219,6 +241,9 @@ type WorkspaceActor struct {
 	activationTried    map[string]bool
 	activationReporter *activation.Reporter
 	activationWG       sync.WaitGroup
+	// templatePanes maps a pane an onboarding template opened to that
+	// template's name until its agent starts (ONBOARD-2, workspace_onboard.go).
+	templatePanes map[string]string
 
 	// KV persistence debounce. persistToKV marks the workspace dirty and writes
 	// at most once per workspaceKVInterval, coalescing bursts of structural
@@ -337,6 +362,8 @@ type WorkspaceActor struct {
 	spendAt       time.Time
 	// digestChecked guards the once-per-session weekly-digest write.
 	digestChecked bool
+	// dailyCheckedAt is when the daily report's clock was last looked at.
+	dailyCheckedAt time.Time
 
 	// Proxy audit-plane actor (design 001 §4.5) — durable JetStream-backed trail
 	// of governed proxy traffic. Singleton per session; always spawned so audit
@@ -508,8 +535,20 @@ type WorkspaceActor struct {
 	// triggerReplySend, when set, catches the result instead of the mailbox (tests).
 	triggerReplier   triggerReplier
 	triggerReplySend func(*triggerReplyMsg)
+	// triggerFiler files ##trigger issue issues (nil: the real trackers).
+	triggerFiler triggerFiler
+	// triggerIssueHost lists and assigns issues (nil: the real hosts);
+	// triggerIssuesSend, when set, catches list results (tests). ISSUE-BROWSE.
+	triggerIssueHost  triggerIssueHost
+	triggerIssuesSend func(*triggerIssuesMsg)
+	// issueCache is the last issue list per trigger name.
+	issueCache map[string]*issueCacheEntry
 	// triggerReplyLimit caps progress and --ack notes per ticket (SC-E5).
 	triggerReplyLimit trigger.ReplyLimiter
+
+	// limitRotated is the limit each pane last rotated away from (pane id ->
+	// the limit's since): LIMIT-ROTATE switches once per limit (design 135).
+	limitRotated map[string]time.Time
 }
 
 // NewWorkspaceActor creates a new WorkspaceActor. It is spawned as a child of
@@ -598,6 +637,7 @@ func (w *WorkspaceActor) hasRichRenderer() bool {
 
 // Receive implements actor.Actor.
 func (w *WorkspaceActor) Receive(ctx actor.Context) {
+	defer w.notePaneVisit(w.activePaneID, ctx.Message())
 	switch m := ctx.Message().(type) {
 	case *peerHostRequest:
 		ctx.Respond(w.peerHost(m.Request))
@@ -607,8 +647,14 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		w.handlePeerFeedAlert(m.conn, m.message)
 	case *boatMovedMsg:
 		w.onBoatMoved(m)
+	case *boatBackMsg:
+		w.onBoatBack(m)
 	case *boatFleetMovedMsg:
 		w.onBoatFleetMoved(m)
+
+	case *swarmSplitMsg:
+		// SWARM b: the planner seat's split for an async ##swarm.
+		w.handleSwarmSplit(m)
 
 	case *autoRunDoneMsg:
 		// Supervised ##auto run ended — advance the --each queue or fire the
@@ -848,6 +894,7 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 				// does the right thing across org and project policy.
 				ua.SetTenantCeilings(proxy.Ceilings(w.cfg.Proxy.Tenants))
 				ua.SetTenantCeilings(tenantCeilingsFromPolicy(w.policy.BudgetCeilings))
+				ua.SetSpendLevels(w.cfg.NotifySpend) // SPEND-ALERT levels (notify.spend)
 				return ua
 			})
 			w.usagePID = ctx.Spawn(usageProps)
@@ -930,6 +977,9 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 
 	case *triggerReplyMsg:
 		w.handleTriggerReplyMsg(m)
+
+	case *triggerIssuesMsg:
+		w.handleTriggerIssuesMsg(m)
 
 	case *cronTickMsg:
 		w.handleCronTick(ctx)
@@ -1156,12 +1206,15 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// Every close path lands here (keyboard close, group/lane/tab cascade,
 		// CLI delete): closing the dedicated replay pane stops its playback.
 		w.stopReplayIfPaneClosed(m.PaneID)
+		w.stopUpstreamLoginIfPaneClosed(m.PaneID)
 		w.meetingPaneStopped(m.PaneID)
 		dropAgentSecretDir(m.PaneID) // E1-CX: no one-shot file outlives its pane
 		// N3-CX: a closed ##opencode pane's server ends with its TUI (the
 		// lease); its password is forgotten here.
 		forgetOpenCodeServer(m.PaneID)
 
+	case *msgUpstreamLoginDone:
+		w.handleUpstreamLoginDone(m)
 	case *msgMeetingPaneCreate:
 		w.handleMeetingPaneCreate(m)
 	case *msgMeetingPaneGone:
@@ -1426,6 +1479,13 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// In-process only (from this workspace's share registry), never
 		// ws.inbox, which any bus client may publish to: design 119 S3.
 		w.handleSelfShareEvent(m)
+	case *relayWebQuery:
+		// In-process only (a session share's .api, WEB-FULL a).
+		srv := w.webServer
+		if srv != nil && !srv.IsRunning() {
+			srv = nil
+		}
+		ctx.Respond(&relayWebAnswer{srv: srv})
 
 	case *msg.MsgMirrorTabOp:
 		// A structural op relayed from a mirror-tab subscriber: apply it to the
@@ -1450,6 +1510,11 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 		// Post-restore sweep: bring back the agents `##claude` / `##codex`
 		// started, which a stop/start killed along with their shells.
 		w.handleResumeNativeAgents(m)
+
+	case *msg.MsgPaneLimitRotate:
+		// LIMIT-ROTATE (design 135): a pane's nudge; every condition is
+		// re-derived from the pane's own snapshot.
+		w.handleLimitRotateNudge(m)
 
 	case *msg.MsgSwitchWorkspace:
 		// Fire-and-forget switch (no snapshot reply). The request/reply path
@@ -1512,6 +1577,8 @@ func (w *WorkspaceActor) Receive(ctx actor.Context) {
 			w.handleMeetingToken(inner, m)
 		case *msg.MsgUsageHistoryRequest:
 			w.handleUsageHistoryRequest(inner, func(r *msg.MsgUsageHistoryReply) { _ = m.Reply(r) })
+		case *msg.MsgInsightsRequest:
+			w.handleInsightsRequest(inner, func(r *msg.MsgInsightsReply) { _ = m.Reply(r) })
 		case *msg.MsgGetWorkspaceSnapshot:
 			// LayoutOnly is the TUI's event-driven layout fetch (per-pane content
 			// is streamed separately). Internal callers (sharing/CLI/web) leave it

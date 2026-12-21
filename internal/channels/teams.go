@@ -16,8 +16,10 @@ package channels
 // from the inbound activity — Teams routes replies through the regional
 // endpoint that delivered the message — so it is remembered and persisted.
 //
-// Limits, stated rather than hidden: text only (cards, attachments, files and
-// reactions are not produced or consumed); no proactive install; a conversation
+// Limits, stated rather than hidden: text only, except the approval card
+// (teams_approval.go: an approval notice goes out as an Adaptive Card and a
+// press on it comes back as yes/no); other cards, attachments, files and
+// reactions are not produced or consumed; no proactive install; a conversation
 // this session has never received a message from cannot be replied to, because
 // its serviceUrl is unknown.
 
@@ -307,6 +309,8 @@ type teamsActivity struct {
 	Recipient  teamsAccount `json:"recipient"`
 	Text       string       `json:"text"`
 	Locale     string       `json:"locale,omitempty"`
+	// Value is what an Adaptive Card Action.Submit sends (teams_approval.go).
+	Value json.RawMessage `json:"value,omitempty"`
 
 	Conversation struct {
 		ID               string `json:"id"`
@@ -426,6 +430,12 @@ func (t *TeamsAdapter) activityToInbound(act teamsActivity) (InboundMessage, boo
 
 	mention := teamsMentionsBot(act)
 	text := stripTeamsMentions(act.Text)
+	press, isPress := teamsCardPress(act)
+	if isPress {
+		// A button press carries no text; its decision is the content, and
+		// it answers the bot's own card, so it counts as addressed.
+		text, mention = press.decision, true
+	}
 	if strings.TrimSpace(text) == "" {
 		// A message whose entire content was the @mention carries no request.
 		return InboundMessage{}, false
@@ -451,6 +461,10 @@ func (t *TeamsAdapter) activityToInbound(act teamsActivity) (InboundMessage, boo
 	}
 	if mention {
 		metadata["mention"] = "true"
+	}
+	if isPress {
+		metadata["approval_card"] = "true"
+		metadata["approval_token"] = press.token
 	}
 	if strings.EqualFold(act.Conversation.ConversationType, "personal") {
 		// A 1:1 chat with the bot is a DM (E33 G1).
@@ -512,20 +526,36 @@ func stripTeamsMentions(text string) string {
 
 // teamsOutboundActivity is the message activity POSTed to the Connector API.
 type teamsOutboundActivity struct {
-	Type       string `json:"type"`
-	Text       string `json:"text"`
-	TextFormat string `json:"textFormat,omitempty"`
+	Type        string            `json:"type"`
+	Text        string            `json:"text"`
+	TextFormat  string            `json:"textFormat,omitempty"`
+	Attachments []teamsAttachment `json:"attachments,omitempty"`
+}
+
+// teamsAttachment is an activity attachment (here: an Adaptive Card).
+type teamsAttachment struct {
+	ContentType string `json:"contentType"`
+	Content     any    `json:"content"`
 }
 
 // Send delivers a message to a Teams conversation. The conversation is taken
 // from ThreadID when set — the inbound path puts the conversation id there —
 // falling back to RecipientID.
 func (t *TeamsAdapter) Send(ctx context.Context, outbound OutboundMessage) error {
+	_, err := t.SendWithID(ctx, outbound)
+	return err
+}
+
+// SendWithID is Send that reports the Connector's id for the (last) activity
+// it posted and the conversation (MessageIDSender). An OutboundKindApproval
+// message goes out as an approval card whose token it reports
+// (teams_approval.go, MS-TEAMS T1/T3).
+func (t *TeamsAdapter) SendWithID(ctx context.Context, outbound OutboundMessage) (SentMessage, error) {
 	t.mu.RLock()
 	connected := t.connected
 	t.mu.RUnlock()
 	if !connected {
-		return fmt.Errorf("teams: not connected")
+		return SentMessage{}, fmt.Errorf("teams: not connected")
 	}
 
 	convID := strings.TrimSpace(outbound.ThreadID)
@@ -533,7 +563,7 @@ func (t *TeamsAdapter) Send(ctx context.Context, outbound OutboundMessage) error
 		convID = strings.TrimSpace(outbound.RecipientID)
 	}
 	if convID == "" {
-		return fmt.Errorf("teams: empty recipient")
+		return SentMessage{}, fmt.Errorf("teams: empty recipient")
 	}
 
 	serviceURL, ok := t.serviceURLFor(convID)
@@ -541,11 +571,19 @@ func (t *TeamsAdapter) Send(ctx context.Context, outbound OutboundMessage) error
 		// Not a transient failure, and worth explaining: Teams replies are
 		// addressed to the regional endpoint that delivered the message, which
 		// only arrives with an inbound activity.
-		return fmt.Errorf("teams: message to %s was NOT sent: no serviceUrl known for that conversation — Teams only accepts replies on the endpoint that delivered a message, so the bot must receive one from this conversation before it can post to it", convID)
+		return SentMessage{}, fmt.Errorf("teams: message to %s was NOT sent: no serviceUrl known for that conversation — Teams only accepts replies on the endpoint that delivered a message, so the bot must receive one from this conversation before it can post to it", convID)
 	}
 
-	for _, chunk := range splitMessage(outbound.Content, teamsSplitLen) {
+	sent := SentMessage{Channel: convID}
+	chunks := splitMessage(outbound.Content, teamsSplitLen)
+	for i, chunk := range chunks {
 		activity := teamsOutboundActivity{Type: "message", Text: chunk}
+		if outbound.Kind == OutboundKindApproval && i == len(chunks)-1 {
+			// The card carries the last part, so its buttons sit under the
+			// whole text; earlier parts go as plain messages.
+			sent.ApprovalToken = newTeamsApprovalToken()
+			activity = teamsApprovalActivity(chunk, sent.ApprovalToken)
+		}
 		if outbound.Kind == OutboundKindStep {
 			// Progress steps render de-emphasized (design 001 §4.7). The xml
 			// format is used rather than markdown for the same reason
@@ -555,11 +593,13 @@ func (t *TeamsAdapter) Send(ctx context.Context, outbound OutboundMessage) error
 			activity.Text = "<i>" + teamsXMLEscaper.Replace(chunk) + "</i>"
 			activity.TextFormat = "xml"
 		}
-		if err := t.postActivity(ctx, serviceURL, convID, activity); err != nil {
-			return err
+		id, err := t.postActivity(ctx, serviceURL, convID, activity)
+		if err != nil {
+			return SentMessage{}, err
 		}
+		sent.ID = id
 	}
-	return nil
+	return sent, nil
 }
 
 // teamsXMLEscaper escapes the characters the xml text format reserves.
@@ -567,10 +607,11 @@ var teamsXMLEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;"
 
 // postActivity POSTs one activity, refreshing the token once on a 401 (a
 // secret can be rotated under a running bot) and backing off on throttling.
-func (t *TeamsAdapter) postActivity(ctx context.Context, serviceURL, convID string, activity teamsOutboundActivity) error {
+// It returns the activity id the Connector reported ("" when it sent none).
+func (t *TeamsAdapter) postActivity(ctx context.Context, serviceURL, convID string, activity teamsOutboundActivity) (string, error) {
 	buf, err := json.Marshal(activity)
 	if err != nil {
-		return fmt.Errorf("teams: marshal activity: %w", err)
+		return "", fmt.Errorf("teams: marshal activity: %w", err)
 	}
 	// PathEscape and not QueryEscape: a conversation id like
 	// "19:meeting_abc@thread.tacv2" is a path segment, where ':' and '@' are
@@ -583,32 +624,36 @@ func (t *TeamsAdapter) postActivity(ctx context.Context, serviceURL, convID stri
 	for attempt := 1; attempt <= teamsSendMaxAttempts; attempt++ {
 		if attempt > 1 {
 			if err := teamsBackoff(ctx, t.retryBaseDelay, attempt-1); err != nil {
-				return err
+				return "", err
 			}
 		}
 
 		token, err := t.auth.accessToken(ctx)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(buf))
 		if err != nil {
-			return fmt.Errorf("teams: build request: %w", err)
+			return "", fmt.Errorf("teams: build request: %w", err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 
 		resp, err := t.client.Do(req)
 		if err != nil {
-			return fmt.Errorf("teams: send request: %w", err)
+			return "", fmt.Errorf("teams: send request: %w", err)
 		}
 		rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			slog.Info("teams: message sent", "conversation", convID, "len", len(activity.Text))
-			return nil
+			var ok struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(rb, &ok)
+			return ok.ID, nil
 		}
 
 		lastErr = fmt.Errorf("teams: message to %s was NOT sent: Connector API returned HTTP %d: %s",
@@ -626,10 +671,10 @@ func (t *TeamsAdapter) postActivity(ctx context.Context, serviceURL, convID stri
 		default:
 			// Everything else (400 bad activity, 403 not a member, 404 gone) is
 			// a decision, not a hiccup: retrying just delays the honest answer.
-			return lastErr
+			return "", lastErr
 		}
 	}
-	return lastErr
+	return "", lastErr
 }
 
 // teamsErrorMessage extracts the message from a Connector API error envelope,

@@ -24,6 +24,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/timeline"
 	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 	"github.com/rysh-ai/rysh-cli-code/internal/vterm"
+	"github.com/rysh-ai/rysh-cli-code/internal/waitsign"
 )
 
 // echoSuppressState tracks commands whose PTY echoes should be suppressed.
@@ -252,6 +253,9 @@ type PaneActor struct {
 	programAtomic atomic.Value
 	programMu     sync.Mutex
 	programPGID   atomic.Int64 // foreground pgid of programAtomic; 0 when none
+	// programDirtyPending is set while a program change's ws.layoutDirty is
+	// waiting out programDirtyAfter (noteProgramLayoutDirty).
+	programDirtyPending atomic.Bool
 	// programIdent caches the last identification, so the 500ms poll does not
 	// re-read a process's argv while nothing changed. Guarded by programMu.
 	programIdent programIdent
@@ -364,6 +368,19 @@ type PaneActor struct {
 	// attn is the pane's "needs you" state (attention.go). Owned by the
 	// actor goroutine; the watcher reaches it only through attentionSend.
 	attn paneAttention
+	// wait is what the pane's claude waits on, from its transcript (WAIT-SH,
+	// wait_sign.go). Owned by the actor goroutine; the watcher reaches it only
+	// through waitSend.
+	wait     waitsign.State
+	waitSend atomic.Value // func(waitsign.State)
+	waitSID  atomic.Value // string: claude.session_id, set by noteMetaChanged
+	// waitSeen is when the user last visited the pane; the title hides what
+	// was there by then (design 123 Reset on visit).
+	waitSeen time.Time
+	// health is the AGENT-HEALTH live keys from the same transcript
+	// (health_meta.go); owned by the actor goroutine, reached through healthSend.
+	health     map[string]string
+	healthSend atomic.Value // func(map[string]string)
 	// attentionSend posts the watcher's verdict onto the mailbox (set in Started).
 	attentionSend atomic.Value // func(active bool)
 	// limitSend posts the watcher's usage-limit verdict (usage_limit.go);
@@ -372,6 +389,14 @@ type PaneActor struct {
 	limitResumeSend func(since time.Time)
 	limit           limitState
 	limitTimer      *time.Timer
+	// windowSend posts the watcher's usage window reading (usage_window.go);
+	// set in Started. window is the reading the live meta shows.
+	windowSend atomic.Value // func(usageWindow)
+	window     usageWindow
+	// limitRotateSend / limitRotateTimer: LIMIT-ROTATE's settle timer and the
+	// nudge it posts (usage_limit_rotate_wire.go). Set in Started.
+	limitRotateSend  func(since time.Time)
+	limitRotateTimer *time.Timer
 	// claudeCheckSend posts paneClaudeSessionMsg onto the mailbox (set in
 	// Started); the foreground watcher uses it when a claude appears.
 	claudeCheckSend atomic.Value // func()
@@ -445,8 +470,12 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 			p.sizeSettleSend = func() { system.Root.Send(self, &paneSizeSettleMsg{}) }
 			p.attentionSend.Store(func(active bool) { system.Root.Send(self, &paneAttentionMsg{active: active}) })
 			p.limitSend.Store(func(st limitState) { system.Root.Send(self, &paneLimitMsg{st: st}) })
+			p.windowSend.Store(func(w usageWindow) { system.Root.Send(self, &paneWindowMsg{w: w}) })
 			p.limitResumeSend = func(since time.Time) { system.Root.Send(self, &paneLimitResumeMsg{since: since}) }
+			p.limitRotateSend = func(since time.Time) { system.Root.Send(self, &paneLimitRotateMsg{since: since}) }
 			p.claudeCheckSend.Store(func() { system.Root.Send(self, &paneClaudeSessionMsg{}) })
+			p.waitSend.Store(func(st waitsign.State) { system.Root.Send(self, &paneWaitMsg{st: st}) })
+			p.healthSend.Store(func(m map[string]string) { system.Root.Send(self, &paneHealthMsg{m: m}) })
 		}
 		p.br = bridge.New(p.nc, ctx.Self(), ctx.ActorSystem(), p.pub.Codecs())
 		p.br.SetPaneID(p.id)
@@ -816,7 +845,7 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 			break
 		}
 		p.setMeta(m.Key, m.Value)
-		if m.Key == domain.PaneMetaUsageLimitResume {
+		if m.Key == domain.PaneMetaUsageLimitResume || m.Key == domain.PaneMetaUsageLimitRotate {
 			p.refreshLimitResume()
 		}
 		if domain.IsPaneAgentProfileKey(m.Key) {
@@ -1051,7 +1080,7 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 	// --- Per-pane mode enable/disable handlers ---
 
 	case *msg.MsgPaneEnableMode:
-		p.handleEnableModeMsg(m)
+		p.applyEnableMode(func(pid *actor.PID) { ctx.Stop(pid) }, m)
 
 	case *msg.MsgPaneDisableMode:
 		// Disabling web mode also retires the headless executor, if any.
@@ -1170,11 +1199,26 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 	case *paneAttentionMsg:
 		p.applyPromptAttention(m.active)
 
+	case *paneWaitMsg:
+		p.applyWait(m.st)
+
+	case *paneHealthMsg:
+		p.applyHealth(m.m)
+
+	case *msg.MsgPaneVisited:
+		p.noteVisit(time.Now())
+
 	case *paneLimitMsg:
 		p.applyLimit(m.st)
 
+	case *paneWindowMsg:
+		p.applyUsageWindow(m.w)
+
 	case *paneLimitResumeMsg:
 		p.resumeAfterLimit(m.since)
+
+	case *paneLimitRotateMsg:
+		p.nudgeLimitRotate(m.since)
 
 	case *msg.RequestEnvelope:
 		switch inner := m.Inner.(type) {

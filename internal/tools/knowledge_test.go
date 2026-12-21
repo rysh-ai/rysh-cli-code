@@ -57,7 +57,7 @@ func TestKnowledgeTools_AllByNameReadOnly(t *testing.T) {
 	want := knowledge.AllToolNames()
 	sort.Strings(names)
 	sort.Strings(want)
-	if strings.Join(names, ",") != strings.Join(want, ",") || len(names) != 22 {
+	if strings.Join(names, ",") != strings.Join(want, ",") || len(names) != 23 {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
 	for _, n := range FamilyToolNames {

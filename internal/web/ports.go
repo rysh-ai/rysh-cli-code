@@ -44,6 +44,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/ownports"
 	"github.com/rysh-ai/rysh-cli-code/internal/paneports"
 )
@@ -71,6 +72,7 @@ var (
 	ErrNoSharedDoor    = errors.New("the web UI is not shared: start it with ##rysh web start --shared first")
 	ErrForwardNotFound = errors.New("no such forward")
 	ErrForwardNotYours = errors.New("only the device that opened this forward, or an admin device, may close it")
+	ErrNoLanDoor       = errors.New("the lan door is not open: start it with ##rysh web lan start")
 )
 
 // Forward is one open port forward. URL, the one-time link, is set only in
@@ -464,6 +466,63 @@ func (s *Server) registerPortsAPI(r gin.IRouter) {
 	r.GET("/api/ports", s.handlePortsList)
 	r.POST("/api/ports/forward", s.handlePortsForward)
 	r.POST("/api/ports/close", s.handlePortsClose)
+	r.GET("/api/ports/preview-qr", s.handlePortsPreviewQR)
+}
+
+// PreviewLink is the lan route's address with the pane port to preview in its
+// fragment (#ports?preview=N), for a phone on the LAN (PREVIEW a, open on
+// phone). The port is checked as a forward's is, but nothing is opened, and
+// the link carries no token, pairing code, ticket or cookie: the phone signs
+// in as usual (security-lead 15452/15455).
+func (s *Server) PreviewLink(port int) (string, error) {
+	if ownports.Has(port) {
+		return "", ErrOwnListener
+	}
+	list, err := s.Ports()
+	if err != nil {
+		return "", err
+	}
+	var l *paneports.Listener
+	for i := range list {
+		if list[i].Port == port {
+			l = &list[i]
+			break
+		}
+	}
+	if l == nil {
+		return "", ErrPortNotListed
+	}
+	if !l.Loopback() {
+		return "", ErrNotLoopback
+	}
+	for _, r := range s.Routes() {
+		if r.Kind == "lan" {
+			return r.URL + "/#ports?preview=" + strconv.Itoa(port), nil
+		}
+	}
+	return "", ErrNoLanDoor
+}
+
+// handlePortsPreviewQR answers GET /api/ports/preview-qr?port=N (ports scope):
+// the preview link and a QR of it.
+func (s *Server) handlePortsPreviewQR(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	port, err := strconv.Atoi(c.Query("port"))
+	if err != nil || port <= 0 || port > 65535 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "port must be a number from 1 to 65535"})
+		return
+	}
+	link, err := s.PreviewLink(port)
+	if err != nil {
+		c.JSON(forwardStatus(err), gin.H{"error": err.Error()})
+		return
+	}
+	png, err := channels.QRPNGDataURI(link)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"url": link, "png": png})
 }
 
 type portRow struct {
@@ -522,7 +581,7 @@ func forwardStatus(err error) int {
 	case errors.Is(err, ErrForwardOff), errors.Is(err, ErrForwardNoDevice), errors.Is(err, ErrOwnListener),
 		errors.Is(err, ErrForwardNotYours):
 		return http.StatusForbidden
-	case errors.Is(err, ErrPortNotListed), errors.Is(err, ErrForwardNotFound):
+	case errors.Is(err, ErrPortNotListed), errors.Is(err, ErrForwardNotFound), errors.Is(err, ErrNoLanDoor):
 		return http.StatusNotFound
 	case errors.Is(err, ErrNotLoopback):
 		return http.StatusUnprocessableEntity

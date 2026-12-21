@@ -108,6 +108,16 @@ func TestWindowsWriteFileIsOneProtectedOwnerACE(t *testing.T) {
 	wantOneOwnerACE(t, p, u)
 }
 
+func TestWindowsCreateTempIsOneProtectedOwnerACE(t *testing.T) {
+	u := testTokenUser(t)
+	f, err := CreateTemp(t.TempDir(), ".machine-secret-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	wantOneOwnerACE(t, f.Name(), u)
+}
+
 func TestWindowsWriteFileOverALooseFileTightensIt(t *testing.T) {
 	u := testTokenUser(t)
 	p := filepath.Join(t.TempDir(), "token")

@@ -130,11 +130,16 @@ type Reporter struct {
 	base func(source, site string) string
 }
 
-// NewReporter returns a reporter on the real API hosts: no redirects, a
-// timeout per request.
+// NewReporter returns a reporter on the real API hosts: no redirects, no
+// environment proxy, a timeout per request.
 func NewReporter() *Reporter {
+	// Its own transport with no proxy: the default one reads HTTPS_PROXY from
+	// the environment, and the write token goes to the pinned host only.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	return &Reporter{
 		client: &http.Client{
+			Transport:     tr,
 			Timeout:       replyTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -161,6 +166,10 @@ func defaultReplyBase(source, site string) string {
 		return "https://" + strings.ToLower(site)
 	case SourceGitLabIssues:
 		return "https://" + strings.ToLower(gitlabSite(site))
+	case SourceForgejoIssues:
+		return "https://" + strings.ToLower(site)
+	case SourceAzureDevOps:
+		return "https://" + strings.ToLower(azureSite(site))
 	}
 	return ""
 }
@@ -181,6 +190,10 @@ func (r *Reporter) Send(ctx context.Context, s Spec, ref TicketRef, token []byte
 		return r.github(ctx, ref, token, body)
 	case SourceGitLabIssues:
 		return r.gitlab(ctx, s, ref, token, body)
+	case SourceForgejoIssues:
+		return r.forgejo(ctx, s, ref, token, body)
+	case SourceAzureDevOps:
+		return r.azure(ctx, s, ref, token, body)
 	case SourceJira:
 		return r.jira(ctx, s, ref, token, body, rep.State)
 	case SourceLinear:
@@ -381,6 +394,11 @@ func (r *Reporter) linear(ctx context.Context, s Spec, ref TicketRef, token []by
 // do sends one JSON request and reads at most replyAnswerCap of the answer.
 // Its errors name the step and the HTTP status, nothing from the answer.
 func (r *Reporter) do(ctx context.Context, step, method, u string, hdr map[string]string, in, out any) error {
+	return r.doCap(ctx, step, method, u, hdr, in, out, replyAnswerCap)
+}
+
+// doCap is do with its own answer cap.
+func (r *Reporter) doCap(ctx context.Context, step, method, u string, hdr map[string]string, in, out any, answerCap int64) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -405,7 +423,7 @@ func (r *Reporter) do(ctx context.Context, step, method, u string, hdr map[strin
 		return fmt.Errorf("%s: request failed", step)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, replyAnswerCap))
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, answerCap))
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("%s: HTTP %d", step, resp.StatusCode)
 	}

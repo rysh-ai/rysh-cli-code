@@ -135,3 +135,34 @@ func TestCheckNotInstalledAndUnknownKind(t *testing.T) {
 		t.Errorf("unknown kind: %+v", r)
 	}
 }
+
+// GROK-BUILD (sprint 0.2.26). Cursor is now Grok Build: grok.com/product/build
+// ("Cursor is now Grok Build"; 2.0 of Nov 30, 2026 joins Cursor's agent harness
+// to the grok CLI) and docs.grok.com/build/overview (the CLI is `grok`), read
+// raw 2026-12-03T12:06:16Z. cursor.com/install still ships the Cursor CLI as
+// agent / cursor-agent. So the one "Grok Build" row stays on grok, and the
+// cursor row says where the product went instead of taking its name.
+func TestAgentListNamesGrokBuildForCursorAgent(t *testing.T) {
+	var build []Agent
+	var cursor Agent
+	for _, a := range Agents() {
+		if strings.Contains(a.Name, "Grok Build") {
+			build = append(build, a)
+		}
+		if a.Kind == "cursor" {
+			cursor = a
+		}
+	}
+	if len(build) != 1 || build[0].Kind != "grok" || build[0].Binary != "grok" {
+		t.Fatalf("Grok Build rows = %+v, want one: kind grok, binary grok", build)
+	}
+	if cursor.Binary != "cursor-agent" || strings.Contains(cursor.Name, "Grok") {
+		t.Errorf("cursor row = %+v, want Cursor's own CLI under its own name", cursor)
+	}
+	if !strings.Contains(cursor.Proxy, "Cursor is now Grok Build") || !strings.Contains(cursor.Proxy, "##grok") {
+		t.Errorf("cursor proxy line must point to Grok Build (##grok): %q", cursor.Proxy)
+	}
+	if !strings.Contains(cursor.Proxy, "cannot govern") {
+		t.Errorf("cursor proxy line must still say it is not governed: %q", cursor.Proxy)
+	}
+}

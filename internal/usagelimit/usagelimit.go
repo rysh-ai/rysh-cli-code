@@ -5,7 +5,7 @@
 // resets (0.2.19 W3, W-G4).
 //
 // It is screen matching, which this codebase is right to distrust, so it is
-// narrow on purpose, like actors/attention.go: only a claude or codex pane,
+// narrow on purpose, like actors/attention.go: only a claude, codex or gemini pane,
 // only the bottom rows, only a line that BEGINS with the CLI's own limit
 // wording (never the user's input box), and never while the CLI shows it is
 // still working. A miss leaves the pane as it is. A hit whose reset time
@@ -32,7 +32,7 @@ const ResumeSlack = 90 * time.Second
 
 // Hit is an agent CLI stopped at its usage limit.
 type Hit struct {
-	Vendor  string    // "claude" or "codex"
+	Vendor  string    // "claude", "codex" or "gemini"
 	ResetAt time.Time // zero when the screen did not say
 }
 
@@ -49,6 +49,11 @@ var (
 	claudeEpoch = regexp.MustCompile(`^Claude AI usage limit reached\|(\d{9,11})\b`)
 	claudeLine  = regexp.MustCompile(`(?i)^(?:claude (?:ai )?usage limit reached|(?:[a-z0-9-]+ ){0,2}limit reached|you['’]ve hit your limit)\b(.*)$`)
 	codexLine   = regexp.MustCompile(`(?i)^you['’]ve hit your usage limit\b(.*)$`)
+	// Gemini CLI (0.72.0, design 129): "Usage limit reached for <model>." with
+	// "Access resets at 3:45 PM GMT+3." on the next line, or the daily quota.
+	geminiLine  = regexp.MustCompile(`(?i)^(?:usage limit reached for \S+|you have exhausted your daily quota on this model\b)`)
+	geminiReset = regexp.MustCompile(`(?i)^access resets at (\d{1,2}:\d{2}\s*[ap]m)\s+(\S+?)\.?$`)
+	gmtOffset   = regexp.MustCompile(`^(?:GMT|UTC)(?:([+-])(\d{1,2})(?::(\d{2}))?)?$`)
 
 	resetPhrase = regexp.MustCompile(`(?i)\bresets?(?:\s+at)?\s+(.+?)\s*(?:\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+)\))?\s*\.?\s*$`)
 	tryIn       = regexp.MustCompile(`(?i)\btry again in\s+(.+?)\s*\.?\s*$`)
@@ -68,7 +73,7 @@ var months = map[string]time.Month{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may"
 // program stopped at its usage limit. loc is the zone for a reset time the
 // line gives without one.
 func Detect(program string, rows []string, now time.Time, loc *time.Location) (Hit, bool) {
-	if program != "claude" && program != "codex" {
+	if program != "claude" && program != "codex" && program != "gemini" {
 		return Hit{}, false
 	}
 	if loc == nil {
@@ -84,7 +89,8 @@ func Detect(program string, rows []string, now time.Time, loc *time.Location) (H
 		lines = lines[len(lines)-window:]
 	}
 	for _, l := range lines {
-		if strings.Contains(strings.ToLower(l), "esc to i") { // still working
+		low := strings.ToLower(l)
+		if strings.Contains(low, "esc to i") || strings.Contains(low, "esc to cancel") { // still working
 			return Hit{}, false
 		}
 	}
@@ -103,6 +109,16 @@ func Detect(program string, rows []string, now time.Time, loc *time.Location) (H
 			}
 			continue
 		}
+		if program == "gemini" {
+			if geminiLine.MatchString(l) {
+				next := ""
+				if i+1 < len(lines) {
+					next = lines[i+1]
+				}
+				return Hit{Vendor: "gemini", ResetAt: geminiResetAt(next, now, loc)}, true
+			}
+			continue
+		}
 		if m := codexLine.FindStringSubmatch(l); m != nil {
 			return Hit{Vendor: "codex", ResetAt: codexReset(m[1], now, loc)}, true
 		}
@@ -112,7 +128,7 @@ func Detect(program string, rows []string, now time.Time, loc *time.Location) (H
 
 // clean drops the box drawing and transcript glyphs a VTerm row carries.
 func clean(r string) string {
-	return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(r), "│|╭╮╰╯─⎿■●•*⏺ \t"))
+	return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(r), "│|╭╮╰╯─⎿■●•*⏺✕ \t"))
 }
 
 func claudeReset(rest string, now time.Time, loc *time.Location) time.Time {
@@ -124,6 +140,29 @@ func claudeReset(rest string, now time.Time, loc *time.Location) time.Time {
 		if z, err := time.LoadLocation(m[2]); err == nil {
 			loc = z
 		}
+	}
+	return parseWhen(m[1], now, loc)
+}
+
+// geminiResetAt reads Gemini's "Access resets at 3:45 PM GMT+3." line. A
+// GMT/UTC offset is exact; a letter zone ("PST") is ambiguous, so the clock is
+// read in loc, the zone the pane runs in.
+func geminiResetAt(line string, now time.Time, loc *time.Location) time.Time {
+	m := geminiReset.FindStringSubmatch(line)
+	if m == nil {
+		return time.Time{}
+	}
+	if z := gmtOffset.FindStringSubmatch(strings.ToUpper(m[2])); z != nil {
+		h, _ := strconv.Atoi(z[2])
+		mm, _ := strconv.Atoi(z[3])
+		off := (h*60 + mm) * 60
+		if z[1] == "-" {
+			off = -off
+		}
+		if h > 14 || mm > 59 {
+			return time.Time{}
+		}
+		loc = time.FixedZone(m[2], off)
 	}
 	return parseWhen(m[1], now, loc)
 }

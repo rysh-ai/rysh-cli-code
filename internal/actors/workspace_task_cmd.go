@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/multirepo"
-	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 	"github.com/rysh-ai/rysh-cli-code/internal/taskboard"
 )
 
@@ -183,7 +182,7 @@ func (w *WorkspaceActor) handleTaskCommandAs(out *strings.Builder, srcPane, me s
 			}
 			repos[i].Copied = b.Copied
 		}
-		set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
+		set, setErr := w.agentSandboxSettings()
 		started := t
 		started.Repos = repos
 		ws, prepErr := prepareTaskWorkspace(taskWorkspaceIn{
@@ -251,6 +250,9 @@ func (w *WorkspaceActor) handleTaskCommandAs(out *strings.Builder, srcPane, me s
 			return err
 		}
 		o.Row("%s", taskLine(t))
+		if sub == "done" {
+			w.swarmPartDone(t.ID)
+		}
 	case "handoff":
 		if err := need(3); err != nil {
 			return err

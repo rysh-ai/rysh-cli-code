@@ -60,6 +60,11 @@ type AuditLine struct {
 	// step 8). Non-zero means a live credential reached the pane; rysh reports
 	// it and does not rewrite the body (echo.go).
 	EchoHits int
+	// RequestedModel is the model the pane asked for when a routing rule sent
+	// the request to Model instead (ROUTE); empty when it was not routed.
+	RequestedModel string
+	// Route names the routing rule that did it.
+	Route string
 }
 
 func (a AuditLine) String() string {
@@ -79,8 +84,14 @@ func (a AuditLine) String() string {
 	if a.EchoHits > 0 {
 		echo = fmt.Sprintf(" %d secret(s) echoed in the response", a.EchoHits)
 	}
-	return fmt.Sprintf("[proxy] %s %s model=%s %din/%dout tok status=%d%s%s%s",
-		a.Dialect, a.Endpoint, a.Model, a.InTokens, a.OutTokens, a.Status, red, over, echo)
+	// A routed request says what the pane asked for and which rule sent it
+	// elsewhere (ROUTE): a rewrite is never silent.
+	routed := ""
+	if a.RequestedModel != "" {
+		routed = fmt.Sprintf(" (asked %s, routed by rule %q)", a.RequestedModel, a.Route)
+	}
+	return fmt.Sprintf("[proxy] %s %s model=%s%s %din/%dout tok status=%d%s%s%s",
+		a.Dialect, a.Endpoint, a.Model, routed, a.InTokens, a.OutTokens, a.Status, red, over, echo)
 }
 
 // Server is the loopback governance proxy. It runs on its own HTTP goroutines
@@ -109,6 +120,10 @@ type Server struct {
 	rateCfg  config.ProxyRateLimitConfig
 	panes    *paneRegistry // panes rysh injected an endpoint into (paneid.go)
 	models   *modelRules   // model allowlist (design 001 §4.7); nil ⇒ every model
+	routing  *routingRules // cheap-model routing (ROUTE); nil ⇒ never rewritten
+	// routePolicy: the org policy's managed models over routing (row 16122);
+	// set from the actor goroutine while requests run, so atomic.
+	routePolicy atomic.Pointer[routePolicy]
 	// lease is the org-wide ceiling (design 023 §4.2); nil ⇒ per-machine only,
 	// which is the default and the OSS standalone behaviour.
 	lease LeaseGate
@@ -505,6 +520,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Cheap-model routing (ROUTE): after the allowlist passed the asked model
+	// and before the cap's price check and the upstream call, so both see the
+	// model the request is sent to. The routed model must pass the allowlist
+	// too; when it does not, the request goes as asked.
+	requested, route := "", ""
+	if s.routing != nil && !subscriptionBearer(r) {
+		if nb, from, to, rule, ok := s.routing.apply(dialect, body); ok {
+			if allowed, _ := s.models.allows(to); allowed && s.routePolicy.Load().allows(from, to) {
+				body, requested, route = nb, from, rule
+			}
+		}
+	}
+
 	// Under a workspace spend cap (root-order-044 #8), a model with no price
 	// would be metered at $0 and slip past the cap, so it is refused here,
 	// before the provider is called. Only a model the body names is checked.
@@ -562,6 +590,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			CacheRead:  u.CacheRead,
 			CacheWrite: u.CacheWrite,
 			TS:         time.Now(),
+			// ROUTE: a routed call says what was asked and what it saved.
+			RequestedModel:       requested,
+			RoutedSavingMicroUSD: routedSaving(requested, u.Model, u),
 		})
 	}
 	// Step 8 of 001 §3's pipeline: did the response hand a live credential back
@@ -573,7 +604,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Endpoint: "/" + rest, ReqBytes: reqBytes, RedactionHits: redactionHits,
 		Status: resp.StatusCode, InTokens: u.InTokens, OutTokens: u.OutTokens,
 		Upstream: fr.upstream, Attempts: fr.attempts, Tenant: tenant,
-		EchoHits: echoHits,
+		EchoHits: echoHits, RequestedModel: requested, Route: route,
 	}
 	s.recordAudit(audit)
 	if s.pub != nil {

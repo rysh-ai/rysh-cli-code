@@ -25,7 +25,8 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
 )
 
-// Event is the only event the client reports; the server records the others.
+// Event is the first-agent-pane word; the template words (template.go) are the
+// only others the client reports. The server records the rest.
 const Event = "agent_pane"
 
 // OptOutEnv turns the report off when set to 1.
@@ -77,6 +78,11 @@ type state map[string]map[string]string
 // it was, the user opted out, or the session is not signed in. Only a 204
 // writes the marker; anything else leaves the next start to try again.
 func (r *Reporter) ReportAgentPane(ctx context.Context, c Conn) (Outcome, error) {
+	return r.report(ctx, c, Event)
+}
+
+// report sends one fixed event word once per server origin (the marker).
+func (r *Reporter) report(ctx context.Context, c Conn, event string) (Outcome, error) {
 	env := r.Env
 	if env == nil {
 		env = os.Getenv
@@ -99,11 +105,11 @@ func (r *Reporter) ReportAgentPane(ctx context.Context, c Conn) (Outcome, error)
 		return BadURL, fmt.Errorf("activation: %s is not https (or http to loopback); the key is not sent there", origin)
 	}
 	st := r.load()
-	if st[origin][Event] != "" {
+	if st[origin][event] != "" {
 		return Already, nil
 	}
 
-	body, _ := json.Marshal(map[string]string{"event": Event})
+	body, _ := json.Marshal(map[string]string{"event": event})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/me/activation", bytes.NewReader(body))
 	if err != nil {
 		return BadURL, err
@@ -134,7 +140,7 @@ func (r *Reporter) ReportAgentPane(ctx context.Context, c Conn) (Outcome, error)
 		if st[origin] == nil {
 			st[origin] = map[string]string{}
 		}
-		st[origin][Event] = now().UTC().Format(time.RFC3339)
+		st[origin][event] = now().UTC().Format(time.RFC3339)
 		if err := r.save(st); err != nil {
 			// Reported, but not remembered: a later start reports again, which
 			// the server answers 204 (idempotent).

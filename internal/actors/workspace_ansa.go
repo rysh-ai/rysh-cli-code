@@ -178,7 +178,7 @@ func (t *workspaceAnsaTransport) Screen(paneID string) ([]string, error) {
 // so it is for the actor's own goroutine only; a worker uses
 // ansaRouterDetached.
 func (w *WorkspaceActor) ansaRouterFor() *ansaRouter {
-	return &ansaRouter{tr: &workspaceAnsaTransport{w: w}, lanes: w.ansaDispatch()}
+	return &ansaRouter{tr: &workspaceAnsaTransport{w: w}, lanes: w.ansaDispatch(), agentRefusal: w.managedAgentRefusal, agentSandbox: w.agentSandboxSettings, reviewState: w.reviewPRState()}
 }
 
 // ansaRouterDetached builds a router a worker goroutine may use: the tab list
@@ -187,7 +187,15 @@ func (w *WorkspaceActor) ansaRouterFor() *ansaRouter {
 func (w *WorkspaceActor) ansaRouterDetached() *ansaRouter {
 	t := &workspaceAnsaTransport{w: w}
 	t.tabIDs = t.tabIDList()
-	return &ansaRouter{tr: t, lanes: w.ansaDispatch()}
+	return &ansaRouter{tr: t, lanes: w.ansaDispatch(), reviewState: w.reviewPRState()}
+}
+
+// reviewPRState is this workspace's reviewer record dir, or "" with no rysh dir.
+func (w *WorkspaceActor) reviewPRState() string {
+	if w.cfg.RyshDir == "" {
+		return ""
+	}
+	return reviewPRStateDir(w.cfg.RyshDir)
 }
 
 // ansaDispatch is the session's ANSA dispatcher (ansa_dispatch.go).

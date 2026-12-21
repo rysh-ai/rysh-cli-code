@@ -215,6 +215,7 @@ func (s *ShareRegistryActor) startShare(ctx actor.Context, entityType, entityID,
 		a.ryshDir = s.ryshDir
 		if entityType == selfShareEntityType {
 			a.selfShareNotify = func(ev *selfShareEvent) { sys.Root.Send(wsPID, ev) }
+			a.relayWeb = relayWebOf(sys, wsPID)
 		}
 		return a
 	})

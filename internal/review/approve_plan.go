@@ -277,7 +277,22 @@ func plan(ctx context.Context, dir string, base Base, opt ApproveOptions) (*plan
 			remotes[n] = true
 		}
 	}
-	remote, prBase := "origin", strings.TrimSpace(opt.Base)
+	want := strings.TrimSpace(opt.Base)
+	par := opt.Parent
+	if par != nil {
+		// STACKED-PR: the parent's branch is the PR base.
+		pb := strings.TrimSpace(par.Branch)
+		switch {
+		case par.PR <= 0:
+			return nil, errors.New("review: the parent review has no pull request to stack on")
+		case !validBranchName(pb):
+			return nil, fmt.Errorf("review: bad parent review branch %q", Printable(pb))
+		case want != "" && want != pb:
+			return nil, fmt.Errorf("review: the PR base %q disagrees with the parent review's branch %q; name one of them", want, pb)
+		}
+		want = pb
+	}
+	remote, prBase := "origin", want
 	if i := strings.IndexByte(base.Ref, '/'); i > 0 && remotes[base.Ref[:i]] {
 		remote = base.Ref[:i]
 		if prBase == "" {
@@ -318,6 +333,13 @@ func plan(ctx context.Context, dir string, base Base, opt ApproveOptions) (*plan
 	if p.owner, p.name, err = PRTarget(p.rawURL, p.api); err != nil {
 		return nil, err
 	}
+	if par != nil {
+		// A stack never crosses repositories (GitHub names compare without case).
+		if !strings.EqualFold(strings.TrimSpace(par.Repo), p.owner+"/"+p.name) {
+			return nil, fmt.Errorf("review: the parent review is on another repository (%s), not %s/%s", Printable(par.Repo), p.owner, p.name)
+		}
+		p.ParentPR = par.PR
+	}
 	head, err := r.git(ctx, nil, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, err
@@ -352,4 +374,25 @@ func PlanApprove(ctx context.Context, dir string, base Base, opt ApproveOptions)
 		return ApprovePlan{}, err
 	}
 	return p.ApprovePlan, nil
+}
+
+// validBranchName keeps the parent review's branch to what git accepts as a
+// branch name (git check-ref-format --branch): no "..", "@{", ".lock" end,
+// control or special characters, and no empty, dot-led or dot-ended part.
+func validBranchName(b string) bool {
+	if !validRef(b) || b == "@" || strings.Contains(b, "..") || strings.Contains(b, "@{") ||
+		strings.HasSuffix(b, ".lock") || strings.HasSuffix(b, ".") || strings.ContainsAny(b, ":?*[\\^~") {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	for _, part := range strings.Split(b, "/") {
+		if part == "" || strings.HasPrefix(part, ".") {
+			return false
+		}
+	}
+	return true
 }

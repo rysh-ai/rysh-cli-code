@@ -31,12 +31,16 @@ var host = Approver{Host: true, MaxScope: allScopes()}
 
 func allScopes() []string { return []string{"view", "control", "files", "browser", "ports", "admin"} }
 
+// The paths are host paths (DevicesPathFor joins with the host separator), so
+// the slash literals go through filepath.FromSlash: a no-op on unix, "\" on
+// Windows (G10 Windows run).
 func TestDevicesPathFollowsTheLoginFile(t *testing.T) {
 	for in, want := range map[string]string{
 		"/p/.rysh/web-auth.json":       "/p/.rysh/web-devices.json",
 		"/p/.rysh/web/main-auth.json":  "/p/.rysh/web/main-devices.json",
 		"/p/.rysh/web/s.x-1-auth.json": "/p/.rysh/web/s.x-1-devices.json",
 	} {
+		in, want := filepath.FromSlash(in), filepath.FromSlash(want)
 		if got := DevicesPathFor(in); got != want {
 			t.Errorf("DevicesPathFor(%s) = %s, want %s", in, got, want)
 		}
@@ -62,8 +66,8 @@ func TestPendingDeviceGetsACodeTheFileNeverHolds(t *testing.T) {
 	if strings.Contains(string(raw), code) {
 		t.Fatal("the registry file holds the approval code")
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("registry mode %v, want 0600", fi.Mode().Perm())
+	if !ownerOnly(t, path) {
+		t.Fatalf("registry %s is not owner-only (want 0600)", path)
 	}
 	if _, err := d.Check(dev.ID); !errors.Is(err, ErrDevicePending) {
 		t.Fatalf("Check(pending) = %v, want ErrDevicePending", err)

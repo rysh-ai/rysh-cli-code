@@ -27,6 +27,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // e33FakeValue is the synthetic credential every fake lookup returns. It is
@@ -445,7 +446,7 @@ func TestSetupTTYFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token not stored in .rysh/secrets: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Errorf("secret file mode = %v, want 0600", info.Mode().Perm())
 	}
 	if *installs != 0 {
@@ -874,7 +875,7 @@ func storedSecret(t *testing.T, name string) bool {
 	if err != nil {
 		return false
 	}
-	if info.Mode().Perm() != 0o600 {
+	if wintest.PermDiffers(t, info.Mode(), 0o600) {
 		t.Errorf("%s mode = %v, want 0600", name, info.Mode().Perm())
 	}
 	b, _ := os.ReadFile(p)

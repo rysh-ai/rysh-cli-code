@@ -18,12 +18,19 @@
 // would then either fail for everyone or be routinely --force'd past.
 //
 //	go run ./cmd/registry-index -src packages -out .build/registry
+//
+// With -sign-key <file> every package is signed (design 126): the builder
+// writes rysh.pkg.sig into the tarball only, over the files exactly as shipped
+// (the stamped manifest included), never into the source tree. The key file is
+// a "rysh-ed25519-seed:" file read from that path; the seed never goes through
+// argv or the output.
 package main
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -40,15 +47,27 @@ func main() {
 	src := flag.String("src", "packages", "directory of package directories")
 	out := flag.String("out", ".build/registry", "output directory for index.json and pkg/")
 	baseURL := flag.String("base-url", "", "absolute prefix for artifact URLs (default: relative, so the registry can be relocated)")
+	signKey := flag.String("sign-key", "", "path to a rysh-ed25519-seed key file; when set, every package gets rysh.pkg.sig (design 126)")
 	flag.Parse()
 
-	if err := build(*src, *out, *baseURL); err != nil {
+	var priv ed25519.PrivateKey
+	if *signKey != "" {
+		k, err := registry.LoadSigningKey(*signKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "registry-index: %v\n", err)
+			os.Exit(1)
+		}
+		priv = k
+		fmt.Printf("signing with key %s\n", registry.KeyID(priv.Public().(ed25519.PublicKey)))
+	}
+
+	if err := build(*src, *out, *baseURL, priv); err != nil {
 		fmt.Fprintf(os.Stderr, "registry-index: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func build(src, out, baseURL string) error {
+func build(src, out, baseURL string, priv ed25519.PrivateKey) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", src, err)
@@ -77,7 +96,7 @@ func build(src, out, baseURL string) error {
 
 	for _, name := range names {
 		dir := filepath.Join(src, name)
-		m, tarball, err := packOne(dir)
+		m, tarball, err := packOne(dir, priv)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
@@ -130,9 +149,10 @@ func build(src, out, baseURL string) error {
 	return nil
 }
 
-// packOne reads a package directory, fills in the entry checksum, and returns
-// the manifest plus a gzipped tar of the package rooted at "pkg/".
-func packOne(dir string) (*registry.Manifest, []byte, error) {
+// packOne reads a package directory, fills in the entry checksum, signs the
+// files as shipped when priv is set, and returns the manifest plus a gzipped
+// tar of the package rooted at "pkg/".
+func packOne(dir string, priv ed25519.PrivateKey) (*registry.Manifest, []byte, error) {
 	manifestPath := filepath.Join(dir, registry.ManifestFile)
 	manifestRaw, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -159,15 +179,29 @@ func packOne(dir string) (*registry.Manifest, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	for i := range files {
+		if files[i].rel == registry.ManifestFile {
+			files[i].data = []byte(shipped)
+		}
+	}
+	if priv != nil {
+		pf := make([]registry.PkgFile, len(files))
+		for i, f := range files {
+			pf[i] = registry.PkgFile{Rel: f.rel, Data: f.data}
+		}
+		sig, err := registry.SignFiles(m.Name, m.Version, pf, priv)
+		if err != nil {
+			return nil, nil, err
+		}
+		files = append(files, pkgFile{rel: registry.SigFile, data: sig})
+		sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+	}
 
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	for _, f := range files {
 		body := f.data
-		if f.rel == registry.ManifestFile {
-			body = []byte(shipped)
-		}
 		hdr := &tar.Header{
 			Name: "pkg/" + f.rel,
 			Mode: 0o644,
@@ -211,8 +245,8 @@ func collect(dir string) ([]pkgFile, error) {
 		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(rel, ".") {
-			return nil
+		if strings.HasPrefix(rel, ".") || filepath.ToSlash(rel) == registry.SigFile {
+			return nil // a stale rysh.pkg.sig in the source is never shipped; -sign-key re-signs
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {

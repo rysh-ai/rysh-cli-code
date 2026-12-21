@@ -434,6 +434,7 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 // browser goes from having nothing to having a token.
 func (s *Server) registerAuthAPI(r gin.IRoutes) {
 	r.POST("/api/auth/login", s.handleLogin)
+	r.POST("/api/auth/pair", s.handlePair)
 	r.GET("/api/auth/status", s.handleAuthStatus)
 }
 
@@ -444,6 +445,10 @@ type loginRequest struct {
 	// DeviceName is what the owner sees when approving; the user agent
 	// stands in when the client sends none.
 	DeviceName string `json:"device_name,omitempty"`
+	// PairCode is a host-made pairing code (##rysh web pair, design 119 S2),
+	// from the link's fragment. With the right password it gives an
+	// approved device at once; the code stands for the owner's approval.
+	PairCode string `json:"pair_code,omitempty"`
 }
 
 // deviceNameFor is the registry name for a new device: the client's own name,
@@ -465,7 +470,9 @@ func deviceNameFor(name, userAgent string) string {
 // handleLogin exchanges a username and password for a device token (design
 // 119 S1). With approval required (the default) the device is PENDING: the
 // reply carries its id and its one-time code to show on this screen, and the
-// token works only on /api/auth/* until the owner approves the device. The
+// token works only on /api/auth/* until the owner approves the device. A
+// login that also presents a host-made pairing code (pair_code, design 119
+// S2) is approved at once at the pairing's scopes; the code is used up. The
 // failure reply never says which half was wrong.
 func (s *Server) handleLogin(c *gin.Context) {
 	creds := s.credentials()
@@ -502,9 +509,19 @@ func (s *Server) handleLogin(c *gin.Context) {
 		err  error
 	)
 	pending := s.RemoteRules().RequireDeviceApproval
-	if pending {
+	paired := req.PairCode != ""
+	switch {
+	case paired:
+		pending = false
+		dev, err = s.devices().RedeemPairing(req.PairCode, name, c.Request.UserAgent(), route, source, s.RemoteRules().MaxScope)
+		if err != nil {
+			s.auditRequest(c.Request, "", "pair_refused", "refused", err.Error())
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	case pending:
 		dev, code, err = s.devices().Pending(name, c.Request.UserAgent(), route, source)
-	} else {
+	default:
 		dev, err = s.devices().Grant(name, c.Request.UserAgent(), route, source, nil)
 	}
 	if err != nil {
@@ -525,15 +542,76 @@ func (s *Server) handleLogin(c *gin.Context) {
 		"device_id":  dev.ID,
 		"pending":    pending,
 	}
-	if pending {
+	switch {
+	case paired:
+		reply["scopes"] = dev.Scopes
+		s.auditRequest(c.Request, dev.ID, "paired", "ok", name)
+	case pending:
 		reply["code"] = code
 		reply["code_expires_at"] = dev.CodeExpires.UTC().Format(time.RFC3339)
 		reply["approve_hint"] = "approve on the host: ##rysh web devices approve " + dev.ID + " <code>"
 		s.auditRequest(c.Request, dev.ID, "pending", "ok", name)
-	} else {
+	default:
 		s.auditRequest(c.Request, dev.ID, "login", "ok", name)
 	}
 	c.JSON(http.StatusOK, reply)
+}
+
+// pairRequest is the POST /api/auth/pair body.
+type pairRequest struct {
+	DeviceName string `json:"device_name,omitempty"`
+	PairCode   string `json:"pair_code"`
+}
+
+// handlePair is the lan door's code-only pairing (design 147 LAN-DOOR,
+// security-lead-rysh-code 16153 L-2): the host-made code alone gives an
+// approved device at the pairing's scopes, so a client that follows a pasted
+// link never sends the password to the host that link names. Only on the lan
+// door, which the client reached through the pinned certificate; elsewhere it
+// is not found and the code stays open. A wrong code is a failed login.
+func (s *Server) handlePair(c *gin.Context) {
+	creds := s.credentials()
+	if creds == nil || !arrivedLAN(c.Request) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+	if wait := s.loginLimit.blocked(); wait > 0 {
+		secs := int(wait.Round(time.Second) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(secs))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed logins; try again later"})
+		return
+	}
+	var req pairRequest
+	if err := c.ShouldBindJSON(&req); err != nil || req.PairCode == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	name := deviceNameFor(req.DeviceName, c.Request.UserAgent())
+	dev, err := s.devices().RedeemPairing(req.PairCode, name, c.Request.UserAgent(), routeOf(c.Request), c.Request.RemoteAddr, s.RemoteRules().MaxScope)
+	if err != nil {
+		s.loginLimit.fail()
+		s.auditRequest(c.Request, "", "pair_refused", "refused", err.Error())
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "the pairing code is wrong, used or expired"})
+		return
+	}
+	now := time.Now()
+	token, err := signDeviceJWT(creds.SigningKey(), creds.Username, dev.ID, now, AccessTokenTTL)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not issue a token"})
+		return
+	}
+	s.auditRequest(c.Request, dev.ID, "paired", "ok", name)
+	c.JSON(http.StatusOK, gin.H{
+		"token":      token,
+		"username":   creds.Username,
+		"expires_at": now.Add(AccessTokenTTL).UTC().Format(time.RFC3339),
+		"device_id":  dev.ID,
+		"pending":    false,
+		"scopes":     dev.Scopes,
+	})
 }
 
 // handleAuthStatus tells the UI which of the three states it is in: no login

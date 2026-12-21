@@ -25,6 +25,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/channels"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 )
 
 // ---------------------------------------------------------------------------
@@ -41,6 +42,7 @@ type credField struct {
 	Default       string // pre-filled value
 	IsInt         bool   // emit as a YAML int
 	IsList        bool   // comma-separated input → YAML list
+	IsBool        bool   // emit as a YAML bool
 	InEmailConfig bool   // nested under contacts.email.config
 }
 
@@ -231,6 +233,9 @@ type skillSpec struct {
 	PairingPolicy string   // channel pairing_policy (design 003 §4.5)
 	Allowlist     []string // WS3 pairing seed; may be empty (key omitted)
 	Body          string   // system prompt body
+	// Role is the frontmatter role: block (G15 role agents; a crew's task).
+	// nil omits it.
+	Role *msg.HumanoidRole
 }
 
 // buildSkillMarkdown renders the exact YAML-frontmatter format
@@ -284,6 +289,8 @@ func buildSkillMarkdown(spec skillSpec) (string, error) {
 			addKey(target, f.Key, seq(items))
 		case f.IsInt:
 			addKey(target, f.Key, intNode(v))
+		case f.IsBool:
+			addKey(target, f.Key, boolNode(v == "true"))
 		default:
 			addKey(target, f.Key, str(v))
 		}
@@ -327,6 +334,24 @@ func buildSkillMarkdown(spec skillSpec) (string, error) {
 		addKey(fm, "auto_approve", boolNode(*spec.AutoApprove))
 	}
 	addKey(fm, "contacts", contacts)
+	if spec.Role != nil {
+		role := mapping()
+		if len(spec.Role.Tasks) > 0 {
+			tasks := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			for _, t := range spec.Role.Tasks {
+				tn := mapping()
+				addKey(tn, "name", str(t.Name))
+				addKey(tn, "schedule", str(t.Schedule))
+				if t.Timezone != "" {
+					addKey(tn, "timezone", str(t.Timezone))
+				}
+				addKey(tn, "prompt", str(t.Prompt))
+				tasks.Content = append(tasks.Content, tn)
+			}
+			addKey(role, "tasks", tasks)
+		}
+		addKey(fm, "role", role)
+	}
 
 	var buf strings.Builder
 	enc := yaml.NewEncoder(&buf)

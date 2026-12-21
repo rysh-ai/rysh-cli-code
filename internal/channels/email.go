@@ -18,10 +18,13 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 
@@ -276,9 +279,29 @@ func (e *EmailAdapter) SendWithID(_ context.Context, outbound OutboundMessage) (
 		from = cfg.Username
 	}
 
+	message, messageID := e.composeReply(outbound, from, time.Now())
+
+	addr := fmt.Sprintf("%s:%d", cfg.SMTPHost, smtpPort)
+
+	slog.Debug("email: sending SMTP reply",
+		"thread", outbound.ThreadID, "smtp", addr)
+
+	if err := e.sendSMTP(addr, from, outbound.RecipientID, message); err != nil {
+		return SentMessage{}, fmt.Errorf("email: SMTP send failed: %w", err)
+	}
+
+	slog.Info("email: reply sent",
+		"thread", outbound.ThreadID, "len", len(outbound.Content)) // never our own Message-ID: a bearer (E5)
+	return SentMessage{ID: messageID, Channel: strings.ToLower(strings.TrimSpace(outbound.RecipientID))}, nil
+}
+
+// composeReply builds the RFC 5322 reply SendWithID sends: the subject from the
+// thread's tracked inbound subject, threading headers from outbound.ThreadID.
+func (e *EmailAdapter) composeReply(outbound OutboundMessage, from string, now time.Time) (message, messageID string) {
 	// Build subject with "Re: " prefix from tracked subject.
 	subject := "Re: (no subject)"
-	if outbound.ThreadID != "" {
+	thread := replyThreadID(outbound.ThreadID)
+	if thread != "" {
 		e.lastSubjectsMu.RLock()
 		if subj, ok := e.lastSubjects[outbound.ThreadID]; ok {
 			if strings.HasPrefix(subj, "Re: ") || strings.HasPrefix(subj, "RE: ") {
@@ -289,36 +312,125 @@ func (e *EmailAdapter) SendWithID(_ context.Context, outbound OutboundMessage) (
 		}
 		e.lastSubjectsMu.RUnlock()
 	}
+	subject = oneLineHeader(subject, replySubjectMax)
 
 	// Compose email headers and body.
 	var emailBuf strings.Builder
 	emailBuf.WriteString(fmt.Sprintf("From: %s\r\n", from))
 	emailBuf.WriteString(fmt.Sprintf("To: %s\r\n", outbound.RecipientID))
 	emailBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
-	if outbound.ThreadID != "" {
-		emailBuf.WriteString(fmt.Sprintf("In-Reply-To: %s\r\n", outbound.ThreadID))
-		emailBuf.WriteString(fmt.Sprintf("References: %s\r\n", outbound.ThreadID))
+	if thread != "" {
+		emailBuf.WriteString(fmt.Sprintf("In-Reply-To: %s\r\n", thread))
+		emailBuf.WriteString(fmt.Sprintf("References: %s\r\n", thread))
 	}
 	emailBuf.WriteString("MIME-Version: 1.0\r\n")
 	emailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-	emailBuf.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().Format(time.RFC1123Z)))
-	messageID := newEmailMessageID(from)
+	emailBuf.WriteString(fmt.Sprintf("Date: %s\r\n", now.Format(time.RFC1123Z)))
+	messageID = newEmailMessageID(from)
 	emailBuf.WriteString(fmt.Sprintf("Message-ID: %s\r\n", messageID))
 	emailBuf.WriteString("\r\n")
 	emailBuf.WriteString(outbound.Content)
+	return emailBuf.String(), messageID
+}
 
-	addr := fmt.Sprintf("%s:%d", cfg.SMTPHost, smtpPort)
-
-	slog.Debug("email: sending SMTP reply",
-		"thread", outbound.ThreadID, "smtp", addr)
-
-	if err := e.sendSMTP(addr, from, outbound.RecipientID, emailBuf.String()); err != nil {
-		return SentMessage{}, fmt.Errorf("email: SMTP send failed: %w", err)
+// composeEmail builds the RFC 5322 message SendEmail sends (the tool and
+// compose path: subject, recipient and reply-to id may come from a model
+// steered by inbound mail).
+func composeEmail(from, to, subject, body, inReplyTo string, attachments []Attachment, now time.Time) string {
+	to = oneLineHeader(to, emailHeaderValueMax)
+	subject = oneLineHeader(subject, replySubjectMax)
+	inReplyTo = replyThreadID(inReplyTo)
+	var emailBuf strings.Builder
+	emailBuf.WriteString(fmt.Sprintf("From: %s\r\n", from))
+	emailBuf.WriteString(fmt.Sprintf("To: %s\r\n", to))
+	emailBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	if inReplyTo != "" {
+		emailBuf.WriteString(fmt.Sprintf("In-Reply-To: %s\r\n", inReplyTo))
+		emailBuf.WriteString(fmt.Sprintf("References: %s\r\n", inReplyTo))
 	}
+	emailBuf.WriteString("MIME-Version: 1.0\r\n")
+	emailBuf.WriteString(fmt.Sprintf("Date: %s\r\n", now.Format(time.RFC1123Z)))
+	emailBuf.WriteString(fmt.Sprintf("Message-ID: %s\r\n", newEmailMessageID(from)))
 
-	slog.Info("email: reply sent",
-		"thread", outbound.ThreadID, "len", len(outbound.Content)) // never our own Message-ID: a bearer (E5)
-	return SentMessage{ID: messageID, Channel: strings.ToLower(strings.TrimSpace(outbound.RecipientID))}, nil
+	if len(attachments) == 0 {
+		emailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
+		emailBuf.WriteString("\r\n")
+		emailBuf.WriteString(body)
+	} else {
+		boundary := fmt.Sprintf("----=_Part_%d", now.UnixNano())
+		emailBuf.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=\"%s\"\r\n", boundary))
+		emailBuf.WriteString("\r\n")
+		// Body part.
+		emailBuf.WriteString("--" + boundary + "\r\n")
+		emailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
+		emailBuf.WriteString("\r\n")
+		emailBuf.WriteString(body)
+		emailBuf.WriteString("\r\n")
+		// Attachment parts.
+		for _, att := range attachments {
+			emailBuf.WriteString("--" + boundary + "\r\n")
+			ct := att.ContentType
+			if ct == "" {
+				ct = "application/octet-stream"
+			}
+			ct = oneLineHeader(ct, emailHeaderValueMax)
+			name := attachmentNameQuote.Replace(oneLineHeader(att.Filename, attachmentNameMax))
+			emailBuf.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", ct, name))
+			emailBuf.WriteString("Content-Transfer-Encoding: base64\r\n")
+			emailBuf.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n", name))
+			emailBuf.WriteString("\r\n")
+			encoded := base64Encode(att.Data)
+			emailBuf.WriteString(encoded)
+			emailBuf.WriteString("\r\n")
+		}
+		emailBuf.WriteString("--" + boundary + "--\r\n")
+	}
+	return emailBuf.String()
+}
+
+// emailHeaderValueMax caps a header value SendEmail takes from its caller
+// (RFC 5322 line limit), attachmentNameMax an attachment name.
+const (
+	emailHeaderValueMax = 900
+	attachmentNameMax   = 255
+)
+
+// attachmentNameQuote drops the characters that would end a quoted name.
+var attachmentNameQuote = strings.NewReplacer(`"`, "", `\`, "")
+
+// replySubjectMax caps a reply's Subject (bytes, cut on a rune boundary).
+const replySubjectMax = 200
+
+// replyMessageIDRe is the one message-id shape a reply threads on (MED-1).
+var replyMessageIDRe = regexp.MustCompile(`^<[^<>\s]{1,250}>$`)
+
+// replyThreadID returns id when it is a well-formed message id, else "": the
+// inbound Message-Id is the sender's text, and raw CR/LF in In-Reply-To or
+// References would add headers to a mail the rysh mailbox sends.
+func replyThreadID(id string) string {
+	if !replyMessageIDRe.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+// oneLineHeader drops control characters (CR/LF included: decodeHeader can
+// produce them from an RFC 2047 encoded-word) and caps v at max bytes.
+func oneLineHeader(v string, max int) string {
+	v = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, v)
+	if len(v) > max {
+		cut := max
+		for cut > 0 && !utf8.RuneStart(v[cut]) {
+			cut--
+		}
+		v = v[:cut]
+	}
+	return v
 }
 
 // InboundCh returns the channel for receiving inbound emails.
@@ -462,12 +574,13 @@ func (e *EmailAdapter) watchInbox(ctx context.Context, imap *imapClient, addr st
 	slog.Info("email: IMAP session established, monitoring INBOX", "addr", addr)
 
 	// Get baseline UIDNEXT so we only fetch new emails.
-	uidNext, err := imap.getUIDNext()
+	uidNext, validity, err := imap.getMailboxStatus()
 	if err != nil {
 		slog.Warn("email: failed to get UIDNEXT, starting from UID 1", "err", err)
 		uidNext = 1
 	}
 	slog.Debug("email: UIDNEXT baseline", "uid_next", uidNext)
+	uidNext = e.catchUp(ctx, imap, uidNext, validity)
 
 	// Check if server supports IDLE.
 	supportsIdle := imap.hasCapability("IDLE")
@@ -513,7 +626,59 @@ func (e *EmailAdapter) watchInbox(ctx context.Context, imap *imapClient, addr st
 		}
 		if newUID > uidNext {
 			uidNext = newUID
+			e.saveMailCursor(validity, uidNext)
 		}
+	}
+}
+
+// emailCursor is the watcher's position, kept in .rysh/channel-state/
+// email-cursor/<username>.json (mode 0600): numbers only, never a subject,
+// address or body.
+type emailCursor struct {
+	UIDValidity int `json:"uid_validity"`
+	LastUID     int `json:"last_uid"`
+}
+
+// catchUp reads the mail that arrived while the adapter was stopped
+// (ASSIST-HOSTED c: an asleep assistant is woken by exactly such a mail). It
+// returns the UIDNEXT to watch from. With no saved cursor, a server that does
+// not report UIDVALIDITY, or a changed UIDVALIDITY (the saved UIDs name other
+// mail now), nothing older is read and the cursor starts at UIDNEXT. Otherwise
+// the mail after the cursor goes through fetchNewMessages, the live path
+// (read-only guard, PEEK, sender_auth), at most the newest emailCatchUpMax;
+// older ones are skipped for good.
+func (e *EmailAdapter) catchUp(ctx context.Context, imap *imapClient, uidNext, validity int) int {
+	if validity <= 0 {
+		return uidNext
+	}
+	var cur emailCursor
+	if loadChannelState("email-cursor", e.emailCfg().Username, &cur) &&
+		cur.UIDValidity == validity && cur.LastUID >= 0 && cur.LastUID+1 < uidNext {
+		start := cur.LastUID + 1
+		if skip := uidNext - emailCatchUpMax; start < skip {
+			slog.Info("email: catch-up capped, older mail skipped", "skipped", skip-start, "max", emailCatchUpMax)
+			start = skip
+		}
+		slog.Info("email: catching up mail that arrived while stopped", "from_uid", start, "uid_next", uidNext)
+		newUID, err := e.fetchNewMessages(ctx, imap, start)
+		if err != nil {
+			slog.Warn("email: catch-up fetch error", "err", err)
+		}
+		if newUID > uidNext {
+			uidNext = newUID
+		}
+	}
+	e.saveMailCursor(validity, uidNext)
+	return uidNext
+}
+
+// saveMailCursor records that every UID below uidNext was handled.
+func (e *EmailAdapter) saveMailCursor(validity, uidNext int) {
+	if validity <= 0 {
+		return
+	}
+	if err := saveChannelState("email-cursor", e.emailCfg().Username, emailCursor{UIDValidity: validity, LastUID: uidNext - 1}); err != nil {
+		slog.Warn("email: saving the catch-up cursor failed", "err", err)
 	}
 }
 
@@ -607,6 +772,10 @@ func idleTaggedStatus(tag, line string) error {
 	}
 	return fmt.Errorf("IMAP error: %s", line)
 }
+
+// emailCatchUpMax bounds how many mails that arrived while the adapter was
+// stopped are read on the next start (ASSIST-HOSTED c catch-up).
+const emailCatchUpMax = 50
 
 // fetchNewMessages fetches emails with UID >= uidNext and publishes them as InboundMessages.
 // Returns the new UIDNEXT value.
@@ -884,28 +1053,44 @@ func (c *imapClient) hasCapability(cap string) bool {
 
 // getUIDNext issues a STATUS command to get the UIDNEXT value.
 func (c *imapClient) getUIDNext() (int, error) {
+	uidNext, _, err := c.getMailboxStatus()
+	return uidNext, err
+}
+
+// getMailboxStatus asks STATUS INBOX (UIDNEXT UIDVALIDITY). A server that
+// leaves UIDVALIDITY out gives validity 0 (no catch-up cursor).
+func (c *imapClient) getMailboxStatus() (uidNext, validity int, err error) {
 	tag := c.nextTag()
-	if err := c.writeLine(fmt.Sprintf("%s STATUS INBOX (UIDNEXT)", tag)); err != nil {
-		return 0, err
+	if err := c.writeLine(fmt.Sprintf("%s STATUS INBOX (UIDNEXT UIDVALIDITY)", tag)); err != nil {
+		return 0, 0, err
 	}
 	resp, err := c.readResponse(tag)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, line := range resp {
-		upper := strings.ToUpper(line)
-		if idx := strings.Index(upper, "UIDNEXT"); idx >= 0 {
-			// Parse "UIDNEXT 123" from the response.
-			rest := line[idx+len("UIDNEXT"):]
-			rest = strings.TrimLeft(rest, " ")
-			var uid int
-			_, _ = fmt.Sscanf(rest, "%d", &uid)
-			if uid > 0 {
-				return uid, nil
-			}
+		if n := statusItem(line, "UIDNEXT"); n > 0 {
+			uidNext = n
+		}
+		if n := statusItem(line, "UIDVALIDITY"); n > 0 {
+			validity = n
 		}
 	}
-	return 0, fmt.Errorf("UIDNEXT not found in STATUS response")
+	if uidNext == 0 {
+		return 0, 0, fmt.Errorf("UIDNEXT not found in STATUS response")
+	}
+	return uidNext, validity, nil
+}
+
+// statusItem parses "<name> 123" from a STATUS response line (0 = absent).
+func statusItem(line, name string) int {
+	idx := strings.Index(strings.ToUpper(line), name+" ")
+	if idx < 0 {
+		return 0
+	}
+	var n int
+	_, _ = fmt.Sscanf(strings.TrimLeft(line[idx+len(name):], " "), "%d", &n)
+	return n
 }
 
 func (c *imapClient) Close() error {
@@ -2174,52 +2359,10 @@ func (e *EmailAdapter) SendEmail(to, subject, body, inReplyTo string, attachment
 		"smtp_host", cfg.SMTPHost, "smtp_port", smtpPort,
 		"body_len", len(body))
 
-	var emailBuf strings.Builder
-	emailBuf.WriteString(fmt.Sprintf("From: %s\r\n", from))
-	emailBuf.WriteString(fmt.Sprintf("To: %s\r\n", to))
-	emailBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
-	if inReplyTo != "" {
-		emailBuf.WriteString(fmt.Sprintf("In-Reply-To: %s\r\n", inReplyTo))
-		emailBuf.WriteString(fmt.Sprintf("References: %s\r\n", inReplyTo))
-	}
-	emailBuf.WriteString("MIME-Version: 1.0\r\n")
-	emailBuf.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().Format(time.RFC1123Z)))
-	emailBuf.WriteString(fmt.Sprintf("Message-ID: %s\r\n", newEmailMessageID(from)))
-
-	if len(attachments) == 0 {
-		emailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-		emailBuf.WriteString("\r\n")
-		emailBuf.WriteString(body)
-	} else {
-		boundary := fmt.Sprintf("----=_Part_%d", time.Now().UnixNano())
-		emailBuf.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=\"%s\"\r\n", boundary))
-		emailBuf.WriteString("\r\n")
-		// Body part.
-		emailBuf.WriteString("--" + boundary + "\r\n")
-		emailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-		emailBuf.WriteString("\r\n")
-		emailBuf.WriteString(body)
-		emailBuf.WriteString("\r\n")
-		// Attachment parts.
-		for _, att := range attachments {
-			emailBuf.WriteString("--" + boundary + "\r\n")
-			ct := att.ContentType
-			if ct == "" {
-				ct = "application/octet-stream"
-			}
-			emailBuf.WriteString(fmt.Sprintf("Content-Type: %s; name=\"%s\"\r\n", ct, att.Filename))
-			emailBuf.WriteString("Content-Transfer-Encoding: base64\r\n")
-			emailBuf.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n", att.Filename))
-			emailBuf.WriteString("\r\n")
-			encoded := base64Encode(att.Data)
-			emailBuf.WriteString(encoded)
-			emailBuf.WriteString("\r\n")
-		}
-		emailBuf.WriteString("--" + boundary + "--\r\n")
-	}
+	message := composeEmail(from, to, subject, body, inReplyTo, attachments, time.Now())
 
 	addr := fmt.Sprintf("%s:%d", cfg.SMTPHost, smtpPort)
-	if err := e.sendSMTP(addr, from, to, emailBuf.String()); err != nil {
+	if err := e.sendSMTP(addr, from, to, message); err != nil {
 		slog.Error("email: SendEmail SMTP failed", "err", err, "from", from)
 		return err
 	}

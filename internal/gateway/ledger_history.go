@@ -75,6 +75,7 @@ func (c *LedgerClient) PullHistorySetting(ctx context.Context) bool {
 	c.historyOn = on
 	if !on {
 		c.pendingDays, c.pendingLimits = nil, nil
+		c.pendingActivity, c.pendingPRs = nil, nil
 	}
 	c.mu.Unlock()
 	return on
@@ -120,15 +121,22 @@ func (c *LedgerClient) QueueHistory() {
 		return
 	}
 	c.mu.Lock()
-	on, src, lim, days := c.historyOn, c.historySource, c.limitsSource, historyNextDays
+	on, src, lim, act, days := c.historyOn, c.historySource, c.limitsSource, c.activitySource, historyNextDays
 	if !c.historySent {
 		days = historyFirstDays
 	}
 	c.mu.Unlock()
-	if !on || src == nil {
+	if !on || (src == nil && act == nil) {
 		return
 	}
-	md := capModelDays(src(days))
+	var md []sharedmsg.GatewayModelDay
+	if src != nil {
+		md = capModelDays(src(days))
+	}
+	var activity []sharedmsg.GatewayActivityDay
+	if act != nil {
+		activity = capActivityDays(act(days))
+	}
 	var limits []sharedmsg.GatewayLimitReading
 	if lim != nil {
 		limits = lim() // after src: the same scan's readings (T3-6)
@@ -140,6 +148,7 @@ func (c *LedgerClient) QueueHistory() {
 	if c.historyOn {
 		c.pendingDays = md
 		c.pendingLimits = limits
+		c.pendingActivity = activity
 	}
 	c.mu.Unlock()
 }

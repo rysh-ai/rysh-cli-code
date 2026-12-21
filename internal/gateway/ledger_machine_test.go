@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // T3-6: the history batch names its machine (so two machines of one member
@@ -92,8 +96,13 @@ func TestMachineKeyIsStablePerWorkspaceAndOpaque(t *testing.T) {
 		t.Fatalf("keys a1 %q a2 %q b %q", a1, a2, b)
 	}
 	fi, err := os.Stat(filepath.Join(dir, machineSecretFile))
-	if err != nil || fi.Mode().Perm() != 0o600 {
+	if err != nil || wintest.PermDiffers(t, fi.Mode(), 0o600) {
 		t.Fatalf("secret file: %v %v", fi, err)
+	}
+	if runtime.GOOS == "windows" { // owner-only by DACL there
+		if err := privfile.Check(filepath.Join(dir, machineSecretFile)); err != nil {
+			t.Fatalf("secret file not owner-only: %v", err)
+		}
 	}
 	other := t.TempDir()
 	if other2, _ := MachineKey(other, "ws-a"); other2 == a1 {
@@ -118,6 +127,12 @@ func TestMachineSecretReadableByOthersIsRefused(t *testing.T) {
 	for _, mode := range []os.FileMode{0o644, 0o640, 0o604} {
 		if err := os.Chmod(filepath.Join(dir, machineSecretFile), mode); err != nil {
 			t.Fatal(err)
+		}
+		// On Windows a chmod sets no group/other bits (the DACL is the rule
+		// there), so the file is not readable by others and nothing is
+		// refused: that case is NOT CHECKED, never passed.
+		if !wintest.PermHas(t, mode, 0o077, false) {
+			continue
 		}
 		if k, err := MachineKey(dir, "ws-a"); err == nil || k != "" {
 			t.Fatalf("mode %o: key %q err %v, want refused", mode, k, err)

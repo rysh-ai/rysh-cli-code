@@ -319,6 +319,12 @@ type sessionToolArgs struct {
 // call runs one tool. The text is JSON on success; isErr marks a failure the
 // client should read as such.
 func (t *Tools) Call(ctx context.Context, name string, raw json.RawMessage) (string, bool) {
+	// One form of the args from here on: what is parsed and run is what the
+	// gate digests and the approval pane shows (security-lead 15446 F-3).
+	raw, err := msg.MCPGateArgs(raw)
+	if err != nil {
+		return "invalid arguments: " + err.Error(), true
+	}
 	known := false
 	for _, s := range append(append([]ToolSpec(nil), ReadToolSpecs...), WriteToolSpecs...) {
 		if s.Name == name {
@@ -355,7 +361,6 @@ func (t *Tools) Call(ctx context.Context, name string, raw json.RawMessage) (str
 		return fmt.Sprintf("%s takes no wait_approval on this server; only the local rysh mcp serve offers it, on send_input and stop_pane", name), true
 	}
 	var out any
-	var err error
 	switch name {
 	case "list_panes":
 		out, err = t.listPanes(ctx, a)
@@ -1061,9 +1066,13 @@ func (t *Tools) gate(ctx context.Context, tool string, raw json.RawMessage, targ
 // the session. An approval runs only the call it names: the daemon answers
 // with the digest of the call it showed, and anything else is refused (AW-2).
 func (t *Tools) gateWait(ctx context.Context, tool string, raw json.RawMessage, target, shell string, wait bool) error {
+	want := msg.MCPGateDigest(tool, target, raw, shell)
+	if wait && want == "" {
+		return errors.New("the call's arguments are not JSON, so no approval can name it; refusing")
+	}
 	resp, err := t.b.Gate(ctx, &msg.MsgCLIMCPGate{Tool: tool, Args: raw, Target: target, ShellCommand: shell, Caller: t.caller, WaitApproval: wait})
 	if err == nil && resp.OK && wait {
-		if resp.Output != msg.MCPGateDigest(tool, target, raw, shell) {
+		if resp.Output != want {
 			return errors.New("the session's approval names a different call, not the write sent; refusing")
 		}
 	}

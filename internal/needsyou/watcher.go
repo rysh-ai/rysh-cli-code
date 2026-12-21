@@ -107,6 +107,7 @@ type Watcher struct {
 	after, cooldown time.Duration
 	tracks          map[string]*track
 	lastAlert       map[string]time.Time
+	rules           *rules // notify.rules; nil = none (rules.go)
 }
 
 // NewWatcher returns a watcher that alerts after a pane has needed you for
@@ -129,8 +130,25 @@ func (w *Watcher) Observe(now time.Time, panes []Pane) []Pane {
 			tr = &track{since: p.Since, firstSeen: now}
 			w.tracks[p.ID] = tr
 		}
-		if tr.alerted || now.Sub(tr.firstSeen) < w.after {
+		after := w.after
+		r := w.rules.match(p.Name)
+		if r != nil {
+			// on: without needs_you silences this pane's waits, except an
+			// approval: only urgent: none in quiet hours holds those
+			// (security-lead 15574 MED-1).
+			if !r.fires(TriggerNeedsYou) && p.Reason != domain.AttentionReasonApproval {
+				tr.alerted = true // not wanted for this pane; never pending
+				continue
+			}
+			if r.BlockedAfter > 0 {
+				after = r.BlockedAfter
+			}
+		}
+		if tr.alerted || now.Sub(tr.firstSeen) < after {
 			continue
+		}
+		if r != nil && r.holds(now, w.rules.loc, p.Reason) {
+			continue // held, not dropped: it goes out when quiet hours end
 		}
 		if last, ok := w.lastAlert[p.ID]; ok && now.Sub(last) < w.cooldown {
 			continue // held, not dropped: it goes out once the cooldown passes

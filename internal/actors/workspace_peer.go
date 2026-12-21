@@ -152,6 +152,8 @@ func (w *WorkspaceActor) handleCLIPeerCommand(m *msg.MsgCLIPeerCommand) *msg.Msg
 	}
 	client := peer.Client{Connection: connection, Key: w.peerKey(connection.KeySecret)}
 	switch p.Verb {
+	case "guest":
+		return w.peerGuestCommand(ctx, client, p)
 	case "status":
 		status, err := client.Status(ctx)
 		if err != nil {

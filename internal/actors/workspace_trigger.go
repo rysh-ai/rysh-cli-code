@@ -335,6 +335,12 @@ func (w *WorkspaceActor) handleTriggerCommand(out *strings.Builder, rawCmd strin
 		w.triggerDone(out, strings.TrimSpace(strings.TrimPrefix(rest, "done")))
 	case "progress":
 		w.triggerProgress(out, strings.TrimSpace(strings.TrimPrefix(rest, "progress")))
+	case "issue":
+		w.triggerIssue(out, strings.TrimSpace(strings.TrimPrefix(rest, "issue")))
+	case "issues":
+		w.triggerIssues(out, fields[1:])
+	case "assign":
+		w.triggerAssign(out, fields[1:])
 	case "logs":
 		if name, ok := needName("##trigger logs <name> [N]"); ok {
 			n := 10
@@ -370,13 +376,18 @@ func (w *WorkspaceActor) handleTriggerCommand(out *strings.Builder, rawCmd strin
 func (w *WorkspaceActor) triggerUsage(out *strings.Builder) {
 	ryshWriter(out).Usage(
 		"##trigger add <name> [--pane <id|name|active>] <@agent prompt | prompt>",
-		"##trigger add <name> --source github-issues --label <l> [--on opened,reopened,labeled] [--repo <owner/repo>] <input>",
-		"##trigger add <name> --source linear --secret-from <NAME> [--label <l>] [--on create,update] [--team <KEY>] <input>",
-		"##trigger add <name> --source jira --site <host> --label <l> [--on created,updated] [--project <KEY>] <input>",
+		"##trigger add <name> --source github-issues --label <l> | --assignee <login> [--on opened,reopened,labeled|assigned] [--repo <owner/repo>] <input>",
+		"##trigger add <name> --source linear --secret-from <NAME> [--label <l> | --assignee <user id>] [--on create,update] [--team <KEY>] <input>",
+		"##trigger add <name> --source jira --site <host> --label <l> | --assignee <account id> [--on created,updated] [--project <KEY>] <input>",
 		"##trigger add <name> --source gitlab-issues --label <l> [--on open,reopen,update] [--repo <group/project>] [--auth token|signed] <input>",
+		"##trigger add <name> --source forgejo-issues --site <host> --label <l> | --assignee <login> [--on opened,reopened,label_updated|assigned] [--repo <owner/repo>] <input>",
+		"##trigger add <name> --source azure-devops --repo <org>/<project> --label <tag> [--on created,updated] [--site <host>] <input>",
 		"      any source: [--reply-token <##secret NAME>] [--ack] (Linear/Jira: [--done-state <state>]); GitLab: [--site <host>]",
 		"##trigger done <name> [--ticket <ref>] [--pr <https url>] [--state] [-- <note>]   comment on a fired ticket",
 		"##trigger progress <name> [--ticket <ref>] [--pr <https url>] [-- <note>]   progress note on a fired ticket",
+		"##trigger issue <name> --title \"<title>\" [-- <body>]   file a new issue in the trigger's --repo (GitHub) or --team (Linear)",
+		"##trigger issues [--refresh] [--json]   open issues of the GitHub/GitLab/Forgejo/Azure DevOps triggers (read with --reply-token)",
+		"##trigger assign <name> <#issue> [--json]   assign an issue to the trigger's --assignee (GitHub, Forgejo); the trigger fires on it",
 		"##trigger list | show <name> | logs <name> [N]",
 		"##trigger enable <name> | disable <name> | rm <name> | rotate <name> [--secret-from <NAME>]",
 		"##trigger listen [127.0.0.1:<port>] | stop | status   loopback listener (default port 23320)",
@@ -424,7 +435,7 @@ flags:
 			mode, rest = nextToken(after)
 		case "--source":
 			spec.Source, rest = nextToken(after)
-		case "--label", "--on", "--repo", "--team", "--site", "--project", "--auth", "--reply-token", "--done-state":
+		case "--label", "--assignee", "--on", "--repo", "--team", "--site", "--project", "--auth", "--reply-token", "--done-state":
 			if flag == "--done-state" {
 				val, rest = nextQuotedToken(after) // "In Review"
 			} else {
@@ -444,6 +455,8 @@ flags:
 				spec.Auth = val
 			case "--label":
 				spec.Label = val
+			case "--assignee":
+				spec.Assignee = val
 			case "--on":
 				spec.On = strings.Split(val, ",")
 			case "--repo":
@@ -480,7 +493,7 @@ flags:
 		}
 		specp = &spec
 	} else if ticketFlag || secretFrom != "" {
-		refuse("--label, --on, --repo, --team, --site, --project, --auth, --reply-token, --ack, --done-state and --secret-from need --source %s", strings.Join(trigger.Sources(), "|"))
+		refuse("--label, --assignee, --on, --repo, --team, --site, --project, --auth, --reply-token, --ack, --done-state and --secret-from need --source %s", strings.Join(trigger.Sources(), "|"))
 		return
 	}
 	if spec.Source == trigger.SourceLinear && secretFrom == "" {
@@ -584,6 +597,9 @@ func (w *WorkspaceActor) triggerDetails(out *strings.Builder, t *trigger.Trigger
 			}
 			fmt.Fprintf(out, "  progress: ##trigger progress %s [--ticket <ref>] [--pr <https url>] [-- <note>] (at most %d an hour per ticket, %s apart)%s\n",
 				t.Name, trigger.ReplyLimitPerHour, trigger.ReplyMinGap, ack)
+			if t.Spec.CanFileIssues() {
+				fmt.Fprintf(out, "  issue   : ##trigger issue %s --title \"<title>\" [-- <body>] files a new issue in %s\n", t.Name, t.Spec.IssueWhere())
+			}
 		}
 	}
 	url := w.triggerURL(t.Name)
@@ -605,6 +621,12 @@ func (w *WorkspaceActor) triggerDetails(out *strings.Builder, t *trigger.Trigger
 		return
 	case t.Spec != nil && t.Spec.Source == trigger.SourceGitLabIssues:
 		fmt.Fprintf(out, "  setup   : GitLab project Settings → Webhooks: URL = your tunnel to /t/%s, Secret token = the file's content (sent as-is: a token, not a signature), trigger: Issues events\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceForgejoIssues:
+		fmt.Fprintf(out, "  setup   : Forgejo repo Settings → Webhooks → Add webhook → Forgejo: target URL = your tunnel to /t/%s, content type application/json, secret = the file's content, trigger on: Issues events\n", t.Name)
+		return
+	case t.Spec != nil && t.Spec.Source == trigger.SourceAzureDevOps:
+		fmt.Fprintf(out, "  setup   : Azure DevOps Project settings → Service hooks → Web Hooks: URL = your tunnel to /t/%s, Basic authentication password = the file's content (sent as-is: not a signature), events: Work item created + Work item updated (each its own subscription)\n", t.Name)
 		return
 	case t.Spec != nil && t.Spec.Source == trigger.SourceLinear:
 		fmt.Fprintf(out, "  setup   : Linear Settings → API → Webhooks: URL = your tunnel to /t/%s, data change events: Issues; its signing secret is the one in ##secret %s\n", t.Name, t.SecretFrom)
@@ -725,6 +747,9 @@ func specFilters(s *trigger.Spec) string {
 	var b strings.Builder
 	if s.Label != "" {
 		fmt.Fprintf(&b, " · label %s", s.Label)
+	}
+	if s.Assignee != "" {
+		fmt.Fprintf(&b, " · assignee %s", s.Assignee)
 	}
 	if s.Repo != "" {
 		fmt.Fprintf(&b, " · repo %s", s.Repo)

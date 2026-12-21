@@ -26,6 +26,13 @@ type ManagedSpec struct {
 		Set  map[string]string `yaml:"set"`
 		Deny []string          `yaml:"deny"`
 	} `yaml:"env"`
+	// Agents.Allowed is the agent pane kinds the workspace may start
+	// (ORG-POLICY a); nil is not managed. Agents.Sandbox "required" makes
+	// every agent launch sandboxed (MODE-CAP); "" is not managed.
+	Agents struct {
+		Allowed *[]string `yaml:"allowed"`
+		Sandbox string    `yaml:"sandbox"`
+	} `yaml:"agents"`
 	Privacy struct {
 		SNATLocked *bool  `yaml:"snat_locked"`
 		Shares     string `yaml:"shares"` // on | off
@@ -39,11 +46,17 @@ const (
 	MaxManagedEnv      = 32
 	MaxManagedEnvValue = 1024
 	MaxManagedEnvDeny  = 64
+	MaxManagedAgents   = 64
 )
+
+// ManagedSandboxRequired is the one value managed.agents.sandbox takes.
+const ManagedSandboxRequired = "required"
 
 var (
 	managedModel = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,128}$`)
-	envNameShape = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	// managedAgentKind is an agent pane kind (agentcli's Kind, acp).
+	managedAgentKind = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	envNameShape     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 )
 
 // ManagedEnvAllowed reports whether name may be set by managed.env.set: the
@@ -114,6 +127,19 @@ func parseManaged(node *yaml.Node) (ManagedSpec, error) {
 			return ManagedSpec{}, fmt.Errorf("managed.env.deny: %q is not an environment name", name)
 		}
 	}
+	if a := spec.Agents.Allowed; a != nil {
+		if len(*a) > MaxManagedAgents {
+			return ManagedSpec{}, fmt.Errorf("managed.agents.allowed: at most %d kinds", MaxManagedAgents)
+		}
+		for _, k := range *a {
+			if !managedAgentKind.MatchString(k) {
+				return ManagedSpec{}, fmt.Errorf("managed.agents.allowed: %q is not an agent kind (claude, codex, acp, ...)", k)
+			}
+		}
+	}
+	if v := spec.Agents.Sandbox; v != "" && v != ManagedSandboxRequired {
+		return ManagedSpec{}, fmt.Errorf("managed.agents.sandbox: %q is not %s", v, ManagedSandboxRequired)
+	}
 	for key, v := range map[string]string{"shares": spec.Privacy.Shares, "memory": spec.Privacy.Memory} {
 		if v != "" && v != "on" && v != "off" {
 			return ManagedSpec{}, fmt.Errorf("managed.privacy.%s: %q is not on or off", key, v)
@@ -131,6 +157,12 @@ type ManagedRules struct {
 	SNATLocked    bool
 	SharesOff     bool
 	MemoryOff     bool
+	// AgentsAllowed is managed.agents.allowed: the agent pane kinds this
+	// workspace may start (ORG-POLICY a). nil: not managed, any kind.
+	AgentsAllowed []string
+	// AgentsSandboxRequired is managed.agents.sandbox: required: no agent
+	// pane starts unsandboxed in this workspace, whatever sandbox.yaml says.
+	AgentsSandboxRequired bool
 	// Keys are the managed key names set, sorted (for the session line and
 	// ##policy: names, never values).
 	Keys []string
@@ -138,6 +170,19 @@ type ManagedRules struct {
 	// which is never applied (##policy warns).
 	ProjectIgnored bool
 	Err            error
+}
+
+// AgentAllowed reports whether the managed policy lets a pane start agent
+// kind: never when the policy did not load (fail closed), any kind when
+// agents.allowed is not managed, else only a listed kind.
+func (r ManagedRules) AgentAllowed(kind string) bool {
+	if r.Err != nil {
+		return false
+	}
+	if r.AgentsAllowed == nil {
+		return true
+	}
+	return managedHas(r.AgentsAllowed, kind)
 }
 
 // Active reports whether any managed key is in force.
@@ -206,6 +251,13 @@ func (p *Policy) ManagedRules() ManagedRules {
 	add("privacy.shares", s.Privacy.Shares != "")
 	r.MemoryOff = s.Privacy.Memory == "off"
 	add("privacy.memory", s.Privacy.Memory != "")
+	if a := s.Agents.Allowed; a != nil {
+		r.AgentsAllowed = append([]string{}, *a...)
+		sort.Strings(r.AgentsAllowed)
+	}
+	add("agents.allowed", s.Agents.Allowed != nil)
+	r.AgentsSandboxRequired = s.Agents.Sandbox == ManagedSandboxRequired
+	add("agents.sandbox", s.Agents.Sandbox != "")
 	sort.Strings(r.Keys)
 	return r
 }

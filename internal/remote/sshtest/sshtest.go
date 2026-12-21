@@ -42,6 +42,9 @@ type Server struct {
 	owner      *os.File  // the wrapper's stdin; closing it stops sshd
 	stopOnce   sync.Once
 	stopFn     func()
+
+	sysPolicyStart int         // syspolicyd pid when sshd started (E-109)
+	seen           observation // gathered at a failure, before sshd stops
 }
 
 // stopGrace is how long cleanup waits for the wrapper to stop sshd before it
@@ -113,6 +116,7 @@ UsePAM no
 StrictModes no
 PermitRootLogin no
 AllowUsers %s
+LogLevel VERBOSE
 `, port, filepath.Join(dir, "host_key"), filepath.Join(dir, "sshd.pid"), filepath.Join(dir, "authorized_keys"), u.Username)), 0o600))
 	must(t, os.WriteFile(s.ConfigFile, []byte(fmt.Sprintf(`Host %s
   HostName 127.0.0.1
@@ -128,14 +132,19 @@ AllowUsers %s
 	s.HostKeyPub = hostLine(t, port, filepath.Join(dir, "host_key.pub"))
 	s.TrustRealHostKey(t)
 
-	// On a failed test, say what the far side did: sshd's log and whether the
-	// remote command ever started. The job's temp dir is gone after the run
-	// (the dev-host runner), so this is the only record. Registered before the
-	// sshd stop below, so it runs after it and sees the whole log.
+	// On a failed test, say what the far side did: how far the remote exec
+	// got (E-109: diagnose) and sshd's log. The job's temp dir is gone after
+	// the run (the dev-host runner), so this is the only record. Registered
+	// before the sshd stop below, so it runs after it and sees the whole log;
+	// the wrapper pids' state is gathered before the stop (s.seen).
+	s.sysPolicyStart = sysPolicyPID()
 	t.Cleanup(func() {
 		if t.Failed() {
+			o := s.seen
+			o.accepted, o.session = parseSSHDLog(s.Log())
 			// The login name is masked: test logs end up in evidence files.
-			t.Logf("sshtest: %s\nsshd log:\n%s", s.wrapperRan(), strings.ReplaceAll(s.Log(), u.Username, "<user>"))
+			t.Logf("sshtest: %s\nsshd log:\n%s", strings.ReplaceAll(diagnose(o), u.Username, "<user>"),
+				strings.ReplaceAll(s.Log(), u.Username, "<user>"))
 		}
 	})
 
@@ -173,6 +182,11 @@ AllowUsers %s
 		_ = logf.Close()
 	}
 	t.Cleanup(s.stop)
+	t.Cleanup(func() { // runs before the stop above
+		if t.Failed() {
+			s.seen = s.observe()
+		}
+	})
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
@@ -225,16 +239,6 @@ func (s *Server) CleanEnvWrapper(t *testing.T, bin string) string {
 }
 
 func (s *Server) ranFile() string { return filepath.Join(s.Dir, "remote-rysh-started") }
-
-// wrapperRan says whether ssh ever started the remote command: a login that
-// succeeds but never runs it points at the account's login shell, not rysh.
-func (s *Server) wrapperRan() string {
-	b, err := os.ReadFile(s.ranFile())
-	if err != nil {
-		return "the remote command never started (no clean-env wrapper run)"
-	}
-	return fmt.Sprintf("the clean-env wrapper started %d time(s)", strings.Count(string(b), "\n"))
-}
 
 // Log returns sshd's log.
 func (s *Server) Log() string {

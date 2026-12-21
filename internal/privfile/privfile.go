@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // WriteFile replaces path with data, owner-only: a temp file in the same
@@ -55,6 +56,25 @@ func WriteFile(path string, data []byte) error {
 	}
 	ok = true
 	return nil
+}
+
+// tempName is the name a private temp file gets from pattern and its random
+// part (the Windows maker builds names itself; unix uses os.CreateTemp). It
+// keeps os.CreateTemp's rule: the last '*' is replaced by the random part,
+// else the random part is appended (15262 R1: a '*' left in the name is
+// refused by CreateFile).
+func tempName(pattern, random string) string {
+	if i := strings.LastIndexByte(pattern, '*'); i >= 0 {
+		return pattern[:i] + random + pattern[i+1:]
+	}
+	return pattern + random
+}
+
+// CreateTemp is os.CreateTemp whose file is owner-only from creation on
+// every OS (0600 on unix, an owner-only DACL on Windows), for a caller that
+// must place the file itself (a hard link, say) rather than rename it.
+func CreateTemp(dir, pattern string) (*os.File, error) {
+	return createPrivateTemp(dir, pattern)
 }
 
 // MkdirAll makes path and any missing parents; the directories it creates

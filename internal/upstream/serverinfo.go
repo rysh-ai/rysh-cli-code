@@ -25,6 +25,9 @@ var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 type WorkspaceInfo struct {
 	Name string
 	ID   string
+	// Account is the e-mail of the account the key belongs to, masked
+	// (p***@example.com); "" when the server does not say (PHONE-SIGNIN DV-3).
+	Account string
 }
 
 // FetchWorkspaceInfo queries the upstream server's /api/server-info endpoint
@@ -54,7 +57,10 @@ func FetchWorkspaceInfo(up config.UpstreamConfig) (WorkspaceInfo, error) {
 	req.Header.Set("Authorization", "Bearer "+up.APIKey)
 	req.Header.Set("X-API-Key", up.APIKey)
 
-	client := &http.Client{Timeout: 4 * time.Second}
+	// The key client: no env proxy, no redirect (the key is never re-sent to
+	// another host), T2 ledger 1805 DV-9.
+	client := KeyClient()
+	client.Timeout = 4 * time.Second
 	resp, err := client.Do(req)
 	if err != nil {
 		// Transport-level: DNS, refused connection, TLS, timeout. The URL is
@@ -63,7 +69,7 @@ func FetchWorkspaceInfo(up config.UpstreamConfig) (WorkspaceInfo, error) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, deviceMaxBody))
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return WorkspaceInfo{}, fmt.Errorf("%s rejected that api key (HTTP %d)", base, resp.StatusCode)
@@ -74,6 +80,7 @@ func FetchWorkspaceInfo(up config.UpstreamConfig) (WorkspaceInfo, error) {
 	var result struct {
 		Workspace   string `json:"workspace"`
 		WorkspaceID string `json:"workspace_id"`
+		Account     string `json:"account"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return WorkspaceInfo{}, fmt.Errorf("%s did not return valid server-info JSON — is that a rysh server?", base)
@@ -83,7 +90,7 @@ func FetchWorkspaceInfo(up config.UpstreamConfig) (WorkspaceInfo, error) {
 		// one silently sees no shares, which is worse than refusing.
 		return WorkspaceInfo{}, fmt.Errorf("%s returned no workspace_id — the api key may be unrecognised, or the server predates per-user workspace ids", base)
 	}
-	return WorkspaceInfo{Name: result.Workspace, ID: result.WorkspaceID}, nil
+	return WorkspaceInfo{Name: result.Workspace, ID: result.WorkspaceID, Account: result.Account}, nil
 }
 
 // FetchWorkspaceID is FetchWorkspaceInfo when only the namespace token matters.

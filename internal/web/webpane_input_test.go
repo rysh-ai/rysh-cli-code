@@ -92,7 +92,7 @@ func newWebPaneInputServer(t *testing.T, paneID string, srcW, srcH float64) (*Se
 	t.Cleanup(func() { _ = s.Stop() })
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", port))
 
-	s.browserReg = browserpane.New() // control holders are per server ("web:1", …)
+	s.browserReg = browserpane.New() // control holders are per server ("conn:web:1", …)
 
 	rec := newRecordingDispatcher()
 	sess := &webPaneSession{paneID: paneID, dispatcher: rec, srcW: srcW, srcH: srcH}

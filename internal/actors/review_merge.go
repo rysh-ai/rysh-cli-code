@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
+	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/review"
 )
 
@@ -65,6 +66,13 @@ func (s *reviewService) planInput(pc prContext, snap *domain.PaneSnapshot, metho
 		GH: pc.gh, Target: pc.target, PRURL: snap.Meta[reviewMetaPRURL], Method: method,
 		Todos: func() ([]string, error) { return s.store.OpenTodos(snap.ID) }, Records: s.records,
 	}
+	if s.shellRules != nil {
+		rules := s.shellRules()
+		in.ShellDeny = func(cmd string) (string, bool) {
+			v, id := rules.Verdict(cmd)
+			return id, v == policy.ShellDeny
+		}
+	}
 	if s.mergeRules != nil {
 		in.Rules = s.mergeRules()
 	} else {
@@ -102,6 +110,8 @@ func (s *reviewService) prRead(ctx context.Context, op string, p reviewParams, s
 		if s.prWatch != nil {
 			s.prWatch.Touch(snap.ID, review.PRFingerprint(st), time.Now())
 		}
+		// After the fingerprint: the poll's fingerprint has no ci_fix.
+		st.CIFix = s.ciFixState(snap.ID)
 		return st, nil
 	}
 	// pr_conflicts: against the PR's base when there is a PR, else the
@@ -130,7 +140,104 @@ func (s *reviewService) prFingerprint(ctx context.Context, snap *domain.PaneSnap
 	if err != nil {
 		return "", err
 	}
+	s.autoCISend(ctx, snap, pc, st)
 	return review.PRFingerprint(st), nil
+}
+
+// ciFixPolicy is the merge: rules' CI-LOOP part, read fresh.
+func (s *reviewService) ciFixPolicy() review.CIFixPolicy {
+	if s.mergeRules == nil {
+		return review.CIFixPolicy{Err: errors.New("no policy reader")}
+	}
+	r := s.mergeRules()
+	return review.CIFixPolicy{Auto: r.CIAutofix, MaxTries: r.CIMaxTries, Err: r.Err}
+}
+
+// ciFixState is pr_status's ci_fix for the pane.
+func (s *reviewService) ciFixState(paneID string) *review.CIFixState {
+	pol := s.ciFixPolicy()
+	n, _ := s.store.CIFixTries(paneID)
+	return &review.CIFixState{Tries: n, MaxTries: pol.Cap(), Auto: pol.Err == nil && pol.Auto}
+}
+
+// ciSend sends the agent the log of the failed check run id on the PR's head,
+// read fresh, as one framed message through the same doors as review_send.
+func (s *reviewService) ciSend(ctx context.Context, snap *domain.PaneSnapshot, id int64) (any, error) {
+	if s.deliver == nil {
+		return nil, errors.New("review: no delivery to the agent")
+	}
+	pc, err := s.prContext(ctx, snap)
+	if err != nil {
+		return nil, err
+	}
+	n, err := review.FindPRFor(ctx, pc.gh, pc.target, snap.Meta[reviewMetaPRURL])
+	if err != nil && !errors.Is(err, review.ErrNoPR) {
+		return nil, err
+	}
+	st, err := review.ReadPRStatus(ctx, pc.gh, n)
+	if err != nil {
+		return nil, err
+	}
+	return s.ciSendCheck(ctx, snap, pc, st, id, false)
+}
+
+// ciSendCheck counts the try (refusing at the cap, and for auto a check run
+// already sent), then reads the log and delivers it. A try is counted before
+// the read, so a failed read or delivery still spends it (fails closed).
+func (s *reviewService) ciSendCheck(ctx context.Context, snap *domain.PaneSnapshot, pc prContext, st review.PRStatus, id int64, auto bool) (map[string]any, error) {
+	var c review.Check
+	for _, x := range st.Checks {
+		if id > 0 && x.ID == id && x.State == "failure" {
+			c = x
+		}
+	}
+	if c.ID == 0 {
+		return nil, fmt.Errorf("%w: check run %d is not a failed check on the pull request's head", review.ErrNoCheck, id)
+	}
+	if !s.beginSend(snap.ID) {
+		return nil, errors.New("review: a send to this pane is already running")
+	}
+	defer s.endSend(snap.ID)
+	pol := s.ciFixPolicy()
+	tries, err := s.store.CIFixTryFor(snap.ID, pol.Cap(), id, auto)
+	if err != nil {
+		return nil, err
+	}
+	log, err := pc.gh.CheckLog(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.deliver(ctx, snap.ID, review.ComposeCIFeedback(c, log, review.MaxFeedbackBytes)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"sent": true, "check": c.Name, "tries": tries, "max_tries": pol.Cap()}, nil
+}
+
+// autoCISend is the poll's auto send: only from a policy that loaded with
+// ci_autofix on (org file only), below the cap, the first failed check run not
+// sent before, one per poll. It runs only while a panel holds the PR watch.
+func (s *reviewService) autoCISend(ctx context.Context, snap *domain.PaneSnapshot, pc prContext, st review.PRStatus) {
+	if s.deliver == nil || snap == nil {
+		return
+	}
+	pol := s.ciFixPolicy()
+	tries, err := s.store.CIFixTries(snap.ID)
+	if err != nil || !pol.AutoSend(tries) {
+		return
+	}
+	for _, c := range st.Checks {
+		if c.ID == 0 || c.State != "failure" {
+			continue
+		}
+		_, err := s.ciSendCheck(ctx, snap, pc, st, c.ID, true)
+		if errors.Is(err, review.ErrAlreadySent) {
+			continue
+		}
+		if err != nil {
+			slog.Warn("review: CI auto send failed", "pane_id", snap.ID, "check_id", c.ID, "error", review.Code(err))
+		}
+		return
+	}
 }
 
 // conflictSend sends the agent one framed note naming the conflicting files,
@@ -187,7 +294,10 @@ func (s *reviewService) mergeApprove(ctx context.Context, snap *domain.PaneSnaps
 		s.stamp(snap.ID, reviewMetaMergeDetail, clipDetail(err.Error()))
 		return nil, err
 	}
+	s.noteMerged(res)
 	s.stamp(snap.ID, reviewMetaMergeState, "done")
 	s.stamp(snap.ID, reviewMetaMergeDetail, "merged "+res.MergeSHA)
+	// STACKED-PR: the PRs stacked on this one now target its base.
+	s.retargetChildren(ctx, pc.gh, snap, res.PR)
 	return res, nil
 }

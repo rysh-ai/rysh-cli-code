@@ -18,7 +18,7 @@ import (
 // Alert is what a sink is told. Every field is a name, an id, a reason word or
 // a time: nothing from a pane's screen.
 type Alert struct {
-	// Event is EventNeedsYou (also when empty) or EventDone.
+	// Event is EventNeedsYou (also when empty), EventDone, EventDigest, EventHealth or EventSpend.
 	Event    string
 	Session  string
 	Host     string
@@ -28,6 +28,20 @@ type Alert struct {
 	Since    int64 // unix millis
 	// Ran is how long a finished run took (EventDone only).
 	Ran time.Duration
+	// Date is the daily report's local date (EventDigest only).
+	Date string
+	// Level and Scope (EventSpend only): the percentage reached, and of which
+	// ceiling (msg.UsageScopePane, UsageScopePaneUSD or UsageScopeTenant).
+	Level int
+	Scope string
+	// Tenant is the customer of a tenant-scope spend alert.
+	Tenant string
+}
+
+// eventTaker is a sink that sends only some events; a sink without it sends
+// every event.
+type eventTaker interface {
+	Takes(event string) bool
 }
 
 // event is a.Event, with the needs-you default.
@@ -38,16 +52,38 @@ func (a Alert) event() string {
 	return a.Event
 }
 
+// forSinks is a as a sink sends it: a digest names no pane and no reason.
+func (a Alert) forSinks() Alert {
+	if a.event() == EventDigest {
+		a.PaneID, a.PaneName, a.Reason = "", "", ""
+	}
+	return a
+}
+
 // Text is the one-line, human form of the alert (a push notification's body).
 func (a Alert) Text() string {
 	var s string
-	if a.event() == EventDone {
+	switch a.event() {
+	case EventHealth:
+		switch a.Reason {
+		case HealthIdle:
+			s = "rysh: " + a.PaneName + " is idle"
+		case HealthLoop:
+			s = "rysh: " + a.PaneName + " looks stuck (repeating a tool call)"
+		default:
+			s = "rysh: " + a.PaneName + " looks stuck (no output)"
+		}
+	case EventDigest:
+		s = "rysh: daily report " + a.Date + " is ready"
+	case EventSpend:
+		s = a.spendText()
+	case EventDone:
 		verb := "finished"
 		if a.Reason == ReasonFailed {
 			verb = "failed"
 		}
 		s = "rysh: " + a.PaneName + " " + verb + " after " + a.Ran.Round(time.Second).String()
-	} else {
+	default:
 		s = "rysh: " + a.PaneName + " needs you"
 		if a.Reason != "" {
 			s += " (" + a.Reason + ")"
@@ -103,14 +139,20 @@ type webhookDoc struct {
 	Text     string `json:"text"`
 	// RanSeconds is set on a "done" event only.
 	RanSeconds int64 `json:"ran_seconds,omitempty"`
+	// Level, Scope and Tenant are set on a "spend" event only.
+	Level  int    `json:"level,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Tenant string `json:"tenant,omitempty"`
 }
 
 // Send implements Sink.
 func (s *WebhookSink) Send(ctx context.Context, a Alert) error {
+	a = a.forSinks()
 	body, err := json.Marshal(webhookDoc{
 		Event: a.event(), Session: a.Session, Host: a.Host, Pane: a.PaneID,
 		PaneName: a.PaneName, Reason: a.Reason, Since: a.Since, Text: a.Text(),
 		RanSeconds: int64(a.Ran / time.Second),
+		Level:      a.Level, Scope: a.Scope, Tenant: a.Tenant,
 	})
 	if err != nil {
 		return err
@@ -149,6 +191,7 @@ func (s *CommandSink) Send(ctx context.Context, a Alert) error {
 	if len(s.argv) == 0 {
 		return errors.New("command: empty")
 	}
+	a = a.forSinks()
 	cmd := exec.CommandContext(ctx, s.argv[0], s.argv[1:]...)
 	cmd.Env = append(os.Environ(),
 		"RYSH_NOTIFY_EVENT="+a.event(),
@@ -160,6 +203,9 @@ func (s *CommandSink) Send(ctx context.Context, a Alert) error {
 		"RYSH_NOTIFY_SINCE="+strconv.FormatInt(a.Since, 10),
 		"RYSH_NOTIFY_TEXT="+a.Text(),
 		"RYSH_NOTIFY_RAN_SECONDS="+strconv.FormatInt(int64(a.Ran/time.Second), 10),
+		"RYSH_NOTIFY_LEVEL="+strconv.Itoa(a.Level),
+		"RYSH_NOTIFY_SCOPE="+a.Scope,
+		"RYSH_NOTIFY_TENANT="+a.Tenant,
 	)
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {

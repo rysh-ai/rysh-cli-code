@@ -250,6 +250,9 @@ func (g *GitHub) FindPR(ctx context.Context, branch string) (int, error) {
 
 // Check is one check run or commit status on the head.
 type Check struct {
+	// ID is the check run's id (CI-LOOP's ci_send names it); 0 for a legacy
+	// commit status, which has no job log.
+	ID         int64  `json:"id,omitempty"`
 	Name       string `json:"name"`
 	State      string `json:"state"` // queued | running | success | failure | cancelled | skipped | neutral
 	HTMLURL    string `json:"html_url,omitempty"`
@@ -317,6 +320,7 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (Checks, error) {
 		var r struct {
 			Total int `json:"total_count"`
 			Runs  []struct {
+				ID          int64  `json:"id"`
 				Name        string `json:"name"`
 				Status      string `json:"status"`
 				Conclusion  string `json:"conclusion"`
@@ -329,7 +333,7 @@ func (g *GitHub) Checks(ctx context.Context, sha string) (Checks, error) {
 			return Checks{}, err
 		}
 		for _, c := range r.Runs {
-			out.List = append(out.List, Check{Name: oneLine(c.Name), State: checkRunState(c.Status, c.Conclusion), HTMLURL: g.link(c.HTMLURL), FinishedAt: c.CompletedAt})
+			out.List = append(out.List, Check{ID: c.ID, Name: oneLine(c.Name), State: checkRunState(c.Status, c.Conclusion), HTMLURL: g.link(c.HTMLURL), FinishedAt: c.CompletedAt})
 		}
 		if len(out.List) >= MaxChecks {
 			out.Capped = true
@@ -394,6 +398,54 @@ func (g *GitHub) Merge(ctx context.Context, n int, sha, method string) (string, 
 		return "", fmt.Errorf("%w: %s#%d: GitHub did not merge", ErrGitHub, g.Repo(), n)
 	}
 	return r.SHA, nil
+}
+
+// RetargetResult is one stacked PR's re-target after its parent merged.
+type RetargetResult struct {
+	Child   int    `json:"child"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Changed bool   `json:"changed"`
+}
+
+// RetargetChild (STACKED-PR) moves pull request child from its parent's
+// branch to the parent's own base once the parent PR is merged: one PATCH
+// that names only the base. A parent not merged, a child not open, or a
+// child whose base is no longer parentBranch is refused and nothing is
+// written; a child already on the parent's base (GitHub moves it when the
+// parent's branch is deleted) is left as it is.
+func (g *GitHub) RetargetChild(ctx context.Context, child, parent int, parentBranch string) (RetargetResult, error) {
+	pi, err := g.PR(ctx, parent)
+	if err != nil {
+		return RetargetResult{}, err
+	}
+	if pi.State != "merged" {
+		return RetargetResult{}, fmt.Errorf("review: parent PR #%d is not merged (%s); PR #%d left on it", parent, pi.State, child)
+	}
+	ci, err := g.PR(ctx, child)
+	if err != nil {
+		return RetargetResult{}, err
+	}
+	r := RetargetResult{Child: child, From: ci.Base, To: pi.Base}
+	switch {
+	case ci.State != "open":
+		return r, fmt.Errorf("review: PR #%d is not open (%s)", child, ci.State)
+	case ci.Base == pi.Base:
+		return r, nil
+	case ci.Base != parentBranch:
+		return r, fmt.Errorf("review: PR #%d targets %s, not the parent's branch %s; left as is", child, Printable(ci.Base), Printable(parentBranch))
+	case !validRef(pi.Base):
+		return r, fmt.Errorf("%w: parent PR #%d has an unusable base", ErrGitHub, parent)
+	}
+	var p ghPR
+	if err := g.do(ctx, http.MethodPatch, "/pulls/"+strconv.Itoa(child), nil, map[string]string{"base": pi.Base}, &p); err != nil {
+		return r, err
+	}
+	if p.Base.Ref != pi.Base {
+		return r, fmt.Errorf("%w: %s#%d: GitHub did not move the base", ErrGitHub, g.Repo(), child)
+	}
+	r.Changed = true
+	return r, nil
 }
 
 // mergeMethods are GitHub's three.

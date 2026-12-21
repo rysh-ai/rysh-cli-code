@@ -45,7 +45,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/activation"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
+	"github.com/rysh-ai/rysh-cli-code/internal/onboardtpl"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
 )
 
@@ -303,6 +305,9 @@ func writeProviderConfig(configPath, ryshDir string, p onboardProvider, model st
 // Entry point + headless (flag-driven) path
 // ---------------------------------------------------------------------------
 
+// onboardExec sends a ## command to the session's daemon (a test seam).
+var onboardExec = runExecCmd
+
 // runOnboard dispatches `rysh onboard`: flag-driven when provider flags are
 // given (or stdin is not a TTY), otherwise the Bubble Tea wizard.
 func runOnboard(cfg config.Config, configPath string, args []string, logger *slog.Logger) error {
@@ -311,6 +316,19 @@ func runOnboard(cfg config.Config, configPath string, args []string, logger *slo
 		return nil
 	}
 	flagDriven := flagVal(args, "--provider") != "" || flagVal(args, "--key-env") != "" || flagVal(args, "--key") != ""
+	if name := flagVal(args, "--template"); name != "" {
+		// ONBOARD-2 step 4: start from a template in the running session. The
+		// name is checked here and again by the daemon; only the fixed three exist.
+		if _, err := onboardtpl.Get(name); err != nil {
+			return fmt.Errorf("%v: pick one of %s", err, strings.Join(activation.TemplateNames(), ", "))
+		}
+		if flagDriven {
+			if err := runOnboardHeadless(cfg, configPath, args); err != nil {
+				return err
+			}
+		}
+		return onboardExec(cfg, aliasExecArgs("onboard", []string{"onboard", "template", name}))
+	}
 	if flagDriven {
 		// The scriptable path never launches a session: it exists for CI and
 		// provisioning, where attaching a TUI would hang the caller.
@@ -326,6 +344,8 @@ func runOnboard(cfg config.Config, configPath string, args []string, logger *slo
 func printOnboardUsage() {
 	fmt.Println(progname.Rewrite("usage: rysh onboard                                   interactive wizard (TTY)"))
 	fmt.Println(progname.Rewrite("       rysh onboard --provider <name> [flags]         scriptable, no TTY needed"))
+	fmt.Println(progname.Rewrite("       rysh onboard --template <name>                 start from a template in this session"))
+	fmt.Println("                                                     review-my-pr | fix-a-bug | nightly-report")
 	fmt.Println()
 	fmt.Println("Sets up rysh for use AT the keyboard: provider + key (validated), terminal")
 	fmt.Println("preferences, then opens your session. To drive a session remotely from")
@@ -614,7 +634,14 @@ func (m onboardModel) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case stepKey:
 		if key == "enter" {
-			m.key = normalizeKeyInput(m.provider, m.input.Value())
+			raw, err := cleanSecretInput(m.input.Value())
+			if err != nil {
+				// Enter at the result step retypes the key.
+				m.valErr, m.valDetail = err.Error(), ""
+				m.step = stepValidateResult
+				return m, nil
+			}
+			m.key = normalizeKeyInput(m.provider, raw)
 			m.step = stepValidating
 			m.valErr, m.valDetail = "", ""
 			return m, m.validateCmd()

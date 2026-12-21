@@ -399,6 +399,14 @@ func boardAgentUpCommand(boardID string) string {
 // Either way the pane is stamped native, so the NEXT restart resumes it on its
 // own.
 func (w *WorkspaceActor) boardAgentRestart(out *strings.Builder, pane domain.PaneSnapshot, boardID string) error {
+	// MC-1b: this restart types the plain claude line itself, with no
+	// sandbox, so it is refused as the launch handler refuses it, before the
+	// pane is stamped or gets any input.
+	if why := plainClaudeSandboxRefusal(w.agentSandboxSettings()); why != "" {
+		w.failRysh("board agent: %s", why)
+		fmt.Fprintf(out, "board agent: %s\n  nothing was started\n", why)
+		return fmt.Errorf("board agent: %s", why)
+	}
 	meta := func(key string) string { return strings.TrimSpace(pane.Meta[key]) }
 	sid := meta(metaClaudeSessionID)
 	cwd := meta(metaAgentCwd)
@@ -524,6 +532,12 @@ func boardAgentBriefFor(boardID string) string {
 // message, because it has the same problem the launcher was built for: the pane
 // id does not exist when this returns.
 func (w *WorkspaceActor) boardAgentUp(out *strings.Builder, curPane, boardID string) error {
+	// ORG-POLICY a: the board agent is a claude pane like any other.
+	if why := w.managedAgentRefusal(nativeAgentClaude); why != "" {
+		w.failRysh("board agent: %s", why)
+		fmt.Fprintf(out, "board agent: %s\n  nothing was started\n", why)
+		return fmt.Errorf("board agent: %s", why)
+	}
 	// Singleton PER BOARD (design 028, `D-13`). Two board claudes on ONE board
 	// would both receive every prompt and both act on it, and resolveBoardAgent
 	// would refuse to address either. Two on DIFFERENT boards is the ruling:

@@ -113,7 +113,12 @@ func TestSandboxSignupWaitsStoresKeyOnce(t *testing.T) {
 		if strings.Contains(errb.String(), key) || strings.Contains(out.String()+errb.String(), secret) {
 			t.Fatalf("json=%v: a secret reached the output", asJSON)
 		}
-		if !strings.Contains(out.String(), kf) || !strings.Contains(out.String(), "ws9") {
+		named := kf // in JSON a Windows path's backslashes are escaped
+		if asJSON {
+			q, _ := json.Marshal(kf)
+			named = strings.Trim(string(q), `"`)
+		}
+		if !strings.Contains(out.String(), named) || !strings.Contains(out.String(), "ws9") {
 			t.Fatalf("json=%v: output does not name the workspace and key file: %q", asJSON, out.String())
 		}
 		if left, _ := filepath.Glob(filepath.Join(dir, "agent-signup", "*.json")); len(left) != 0 {

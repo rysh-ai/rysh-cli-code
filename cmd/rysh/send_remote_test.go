@@ -9,12 +9,15 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // fakeSSH writes a script that records its argv (one per line) and answers
 // with the given stderr and exit code, like ssh running the remote command.
 func fakeSSH(t *testing.T, stderr string, code int) (bin, argvFile string) {
 	t.Helper()
+	wintest.NeedScriptExec(t)
 	dir := t.TempDir()
 	argvFile = filepath.Join(dir, "argv")
 	bin = filepath.Join(dir, "ssh")

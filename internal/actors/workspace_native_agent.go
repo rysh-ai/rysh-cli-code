@@ -13,7 +13,6 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/courier"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
-	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
 
 // workspace_native_agent.go — design 029. `##claude` and `##codex`: start an
@@ -82,6 +81,14 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		fmt.Fprintf(out, "##%s: %s is for ##codex only\n  nothing was started and nothing was changed\n", kind, nativeAgentSteerableFlag)
 		return fmt.Errorf("##%s: %s is codex-only", kind, nativeAgentSteerableFlag)
 	}
+	// ORG-POLICY a: the workspace policy names the agent kinds that may start.
+	// `##claude account …` starts no agent, so it is not asked.
+	if !(kind == nativeAgentClaude && len(args) > 0 && strings.TrimSpace(args[0]) == "account") {
+		if why := w.managedAgentRefusal(kind); why != "" {
+			fmt.Fprintf(out, "##%s: %s\n  nothing was started and nothing was changed\n", kind, why)
+			return fmt.Errorf("##%s: %s", kind, why)
+		}
+	}
 	if isSimpleAgent(kind) {
 		return w.handleSimpleAgentCommand(out, paneID, kind, args)
 	}
@@ -111,6 +118,15 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		fmt.Fprintf(out, "##%s: %s and %s contradict each other\n", kind, nativeAgentSandboxFlag, nativeAgentNoSandboxFlag)
 		return fmt.Errorf("##%s: %s and %s", kind, nativeAgentSandboxFlag, nativeAgentNoSandboxFlag)
 	}
+	// MODE-CAP: a --no-sandbox the workspace or the org refuses is refused
+	// before the pane is probed.
+	set, setErr := w.agentSandboxSettings()
+	if noSandbox {
+		if _, err := resolveNativeAgentSandbox("", true, "", set, setErr); err != nil {
+			fmt.Fprintf(out, "##%s: %v\n  nothing was started and nothing was changed\n", kind, err)
+			return fmt.Errorf("##%s: %v", kind, err)
+		}
+	}
 
 	// One-shot first prompt (native_agent_prompt.go). Parsed here, with the
 	// other rysh-owned flags, so neither spelling ever reaches the CLI — and
@@ -121,17 +137,26 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		fmt.Fprintf(out, "##%s: %v\n", kind, perr)
 		return fmt.Errorf("##%s: %v", kind, perr)
 	}
-	if promptReq.any() && kind == nativeAgentCodex {
-		// Claude only, for now: every fleet agent is claude, and a codex
-		// --fresh-session cannot keep the pane id the resume file is named by.
-		fmt.Fprintf(out, "##%s: %s / %s are claude-only for now\n", kind, nativeAgentResumeDirFlag, nativeAgentPromptFileFlag)
-		return fmt.Errorf("##%s: prompt flags are claude-only", kind)
+	if promptReq.ResumeDir != "" && kind == nativeAgentCodex {
+		// Claude only, for now: a codex --fresh-session cannot keep the pane id
+		// the resume file is named by. --prompt-file has no id and takes codex's
+		// prompt argument (LIMIT-ROTATE's hand-over, design 135).
+		fmt.Fprintf(out, "##%s: %s is claude-only for now\n", kind, nativeAgentResumeDirFlag)
+		return fmt.Errorf("##%s: %s is claude-only", kind, nativeAgentResumeDirFlag)
 	}
 	// --resume-dir IMPLIES --fresh-session. A resume note is a summary written
 	// for an empty context; handed to the agent's existing conversation it
 	// would only duplicate what the agent already knows.
 	if promptReq.ResumeDir != "" {
 		freshSession = true
+	}
+	// --cwd (native_agent_cwd.go): the directory the caller names for this
+	// launch. Rysh's flag, stripped here so it reaches neither the CLI nor
+	// agent.args — the directory has its own key.
+	args, cwdFlag, cerr := nativeAgentStripCwd(args)
+	if cerr != nil {
+		fmt.Fprintf(out, "##%s: %v\n  nothing was started and nothing was changed\n", kind, cerr)
+		return fmt.Errorf("##%s: %v", kind, cerr)
 	}
 
 	fresh := false
@@ -151,6 +176,13 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		return fmt.Errorf("##%s: new and --fresh-session are mutually exclusive", kind)
 	}
 	extraArgs := strings.TrimSpace(strings.Join(args, " "))
+	// claude's own session selectors are rysh's to put on the line
+	// (native_agent_cwd.go): a second one would make claude exit on the
+	// duplicate after the pane was stamped.
+	if why := nativeAgentSessionFlagRefusal(kind, args); why != "" {
+		fmt.Fprintf(out, "##%s: %s\n  nothing was started and nothing was changed\n", kind, why)
+		return fmt.Errorf("##%s: %s", kind, why)
+	}
 
 	// Resolve and check the prompt BEFORE anything changes — before the pane is
 	// even probed. A refusal here must leave the pane exactly as it was, in
@@ -166,6 +198,40 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		if err != nil {
 			fmt.Fprintf(out, "##%s: %v\n  nothing was started and nothing was changed\n", kind, err)
 			return fmt.Errorf("##%s: %v", kind, err)
+		}
+	}
+
+	snap := w.paneSnapshotByID(paneID)
+	meta := func(key string) string {
+		if snap == nil || snap.Meta == nil {
+			return ""
+		}
+		return strings.TrimSpace(snap.Meta[key])
+	}
+
+	// Resume, not relaunch, when this pane already has a conversation — typing
+	// `##claude` a second time in the same pane means "get me back to my agent",
+	// and re-pinning an id claude already holds makes it refuse outright
+	// ("Session ID <id> is already in use") and exit, leaving an empty pane.
+	//
+	// For claude the question is answered by CLAUDE'S OWN STATE rather than by
+	// rysh's: the session file either exists or it does not. That keeps the
+	// pane recoverable when the metadata is gone — the exact case the proof run
+	// hit, where a pane that had lost its stamps tried to re-pin its old id and
+	// no agent started at all.
+	sid := nativeAgentSessionID(kind, paneID, meta)
+	if !fresh {
+		// Design 139 N-5 (row 15887 LOW-1): a reviewer's conversation comes
+		// back only through its gated line, in any pane; --fresh-session
+		// would move its transcript aside. Checked before the pane is probed:
+		// nothing touches the pane first.
+		held := sid
+		if freshSession {
+			held = paneID
+		}
+		if why := reviewPRRefusal(paneID, meta, held, w.reviewPRState()); why != "" {
+			fmt.Fprintf(out, "##%s: %s\n  nothing was started and nothing was changed\n", kind, why)
+			return fmt.Errorf("##%s: %s", kind, why)
 		}
 	}
 
@@ -191,19 +257,20 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		}
 	}
 
-	snap := w.paneSnapshotByID(paneID)
 	cwd, cwdSource := nativeAgentCwd(snap)
-
-	meta := func(key string) string {
-		if snap == nil || snap.Meta == nil {
-			return ""
-		}
-		return strings.TrimSpace(snap.Meta[key])
-	}
+	// --cwd wins over the shell's own cwd, and is the one case where the launch
+	// line cd's (lineCwd); without it the shell stays where the user put it.
+	cwd, cwdSource, lineCwd := nativeAgentLaunchCwd(cwdFlag, cwd, cwdSource)
 
 	// Sticky: a pane already stamped sandboxed stays sandboxed; else the
-	// workspace default; required refuses an unsandboxed launch (gap01 E4).
-	set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
+	// workspace default; required refuses an unsandboxed launch (gap01 E4),
+	// and so does a sandboxed parent (MODE-CAP).
+	parentMeta, pmErr := w.nativeAgentParentMeta(parent)
+	if pmErr != nil {
+		fmt.Fprintf(out, "##%s: %v\n  nothing was started and nothing was changed\n", kind, pmErr)
+		return fmt.Errorf("##%s: %v", kind, pmErr)
+	}
+	set = parentSandboxFold(set, parent, parentMeta)
 	sbxProfile, rerr := resolveNativeAgentSandbox(sbxFlag, noSandbox, meta(metaAgentSandbox), set, setErr)
 	if rerr != nil {
 		fmt.Fprintf(out, "##%s: %v\n  nothing was started and nothing was changed\n", kind, rerr)
@@ -233,17 +300,6 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		}
 	}
 
-	// Resume, not relaunch, when this pane already has a conversation — typing
-	// `##claude` a second time in the same pane means "get me back to my agent",
-	// and re-pinning an id claude already holds makes it refuse outright
-	// ("Session ID <id> is already in use") and exit, leaving an empty pane.
-	//
-	// For claude the question is answered by CLAUDE'S OWN STATE rather than by
-	// rysh's: the session file either exists or it does not. That keeps the
-	// pane recoverable when the metadata is gone — the exact case the proof run
-	// hit, where a pane that had lost its stamps tried to re-pin its old id and
-	// no agent started at all.
-	sid := nativeAgentSessionID(kind, paneID, meta)
 	resume := false
 	var archived []string
 	switch {
@@ -297,7 +353,7 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		account, accountNote = w.claudeAccountRefresh(paneID)
 	}
 
-	spec := nativeAgentSpec{Kind: kind, SessionID: sid, Args: extraArgs, Resume: resume, PromptFile: staged, Mode: agentModeFromMeta(meta)}
+	spec := nativeAgentSpec{Kind: kind, SessionID: sid, Args: extraArgs, Resume: resume, PromptFile: staged, Mode: agentModeFromMeta(meta), Cwd: lineCwd}
 	if sbxProfile != "" {
 		spec.Sandbox, spec.SandboxRyshDir, spec.Workspace = sbxProfile, w.cfg.RyshDir, cwd
 		spec.SandboxBusDataDir = w.sandboxBusDataDir()
@@ -316,8 +372,8 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 		cxs = codexSteerLaunch{Meta: [][2]string{{courier.MetaCodexAppServer, ""}}}
 	}
 	spec.CodexSteer = cxs
-	// No cd at launch: the pane's shell is already where the user put it. See
-	// nativeAgentCommand.
+	// No cd at launch unless --cwd named the directory (spec.Cwd): otherwise
+	// the pane's shell is already where the user put it. See nativeAgentCommand.
 	command := nativeAgentCommand(spec)
 
 	w.stampNativeAgentMeta(paneID, kind, cwd, extraArgs, sid, fresh || freshSession, promptPath)
@@ -410,8 +466,21 @@ func (w *WorkspaceActor) handleNativeAgentCommand(out *strings.Builder, paneID, 
 // from a missing prompt, and the line doubles as where the opt-out is written
 // down — see nativeAgentApprovalFlags.
 func nativeAgentApprovalNote(kind, extraArgs string) string {
+	return nativeAgentApprovalNoteFor(kind, extraArgs, false)
+}
+
+// nativeAgentApprovalNoteFor is nativeAgentApprovalNote for a pane that is
+// governed (a sandboxed ##cursor or ##kiro, CURSOR-GOV, KIRO-GOV): rysh adds
+// no bypass flag there.
+func nativeAgentApprovalNoteFor(kind, extraArgs string, governed bool) string {
 	if nativeAgentHasApprovalFlag(kind, strings.Fields(extraArgs)) {
 		return "yours — from the flags you passed"
+	}
+	if governed && nativeAgentKind(kind) == nativeAgentCursor {
+		return "on — cursor-agent asks before its commands run (rysh adds no " + cursorAutonomyFlag + " in a governed pane), and the rysh policy refuses or asks first"
+	}
+	if governed && nativeAgentKind(kind) == nativeAgentKiro {
+		return "on — kiro-cli asks before its tools run; rysh adds no bypass flag, and the rysh policy refuses first"
 	}
 	switch nativeAgentKind(kind) {
 	case nativeAgentCodex:
@@ -442,6 +511,8 @@ func nativeAgentCwdNote(source string) string {
 	switch source {
 	case "osc7", "live":
 		return ""
+	case "flag":
+		return "  (" + nativeAgentCwdFlag + ": the launch line cd's there first)"
 	case "startup":
 		return "  (pane startup dir — the shell's live cwd was unreadable)"
 	case "daemon":
@@ -701,11 +772,22 @@ func nativeResumePlanWith(
 		if p.meta(metaAgentKind) == "" {
 			kind = nativeAgentKind(p.meta("fleet.agent"))
 		}
+		if pol.AgentRefusal != nil {
+			if why := pol.AgentRefusal(kind); why != "" {
+				deliveries = append(deliveries, nativeResumeDelivery{PaneID: p.ID, Command: nativeAgentNotStarted(why)})
+				continue
+			}
+		}
 		if isSimpleAgent(kind) {
 			deliveries = append(deliveries, nativeResumeDelivery{PaneID: p.ID, Command: simpleAgentResumeLine(p, kind, pol), Kind: kind, SecretEnv: agentSecretNames(p.meta)})
 			continue
 		}
 		sid := nativeAgentSessionID(kind, p.ID, p.meta)
+		if line, reviewer := reviewPRResumeLine(p, kind, sid, sessionExists, pol); reviewer {
+			// Design 139 N-5: a reviewer comes back gated, or not at all.
+			deliveries = append(deliveries, nativeResumeDelivery{PaneID: p.ID, Command: line})
+			continue
+		}
 		// A codex pane with no session id has NO CONVERSATION TO RESUME: codex
 		// records a session when the talking starts, so an id that never
 		// appeared means the human never sent a first message. Starting codex
@@ -792,8 +874,8 @@ func (w *WorkspaceActor) handleResumeNativeAgents(m *msg.MsgResumeNativeAgents) 
 	if w.nativeResumed == nil {
 		w.nativeResumed = map[string]bool{}
 	}
-	set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
-	pol := nativeSandboxPolicy{RyshDir: w.cfg.RyshDir, BusDataDir: w.sandboxBusDataDir(), Settings: set, Err: setErr, ProxyStrict: w.proxyStrict(), ProxyAdapted: w.cfg.Proxy.AdapterEnabled, ProxyAdapterLogin: w.proxyAdapterLogin}
+	set, setErr := w.agentSandboxSettings()
+	pol := nativeSandboxPolicy{RyshDir: w.cfg.RyshDir, BusDataDir: w.sandboxBusDataDir(), Settings: set, Err: setErr, ProxyStrict: w.proxyStrict(), ProxyAdapted: w.cfg.Proxy.AdapterEnabled, ProxyAdapterLogin: w.proxyAdapterLogin, AgentRefusal: w.managedAgentRefusal}
 	deliveries, settled, pending := nativeResumePlanWith(panes, r.tr.Probe, claudeSessionExists, w.nativeResumed, pol)
 
 	for _, id := range settled {

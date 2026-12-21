@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCheckerDisabledWhenNoConfig(t *testing.T) {
@@ -203,5 +205,78 @@ func TestFetchLimitsDisabled(t *testing.T) {
 	}
 	if c.CachedLimits() != nil {
 		t.Fatal("cached limits should be nil when disabled")
+	}
+}
+
+// PANE-CAP 2 (rysh-tiers d5818622; 5c3a1839 3185 RC-C3): a refresh that
+// failed kept the cached limits, so a key the server no longer accepts (401)
+// went on enforcing its old plan for the life of the session. A 401 drops
+// them; any other failure keeps them (a server blip must not lift a cap).
+type flipServer struct {
+	*httptest.Server
+	status atomic.Int32
+}
+
+func newFlipServer(t *testing.T) *flipServer {
+	t.Helper()
+	s := &flipServer{}
+	s.status.Store(http.StatusOK)
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if st := int(s.status.Load()); st != http.StatusOK {
+			w.WriteHeader(st)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ResourceLimits{PlanID: "free", PlanName: "Free", MaxPanes: 30})
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestFetchLimitsUnauthorizedDropsTheCache(t *testing.T) {
+	srv := newFlipServer(t)
+	c := NewChecker(srv.URL, "test-key")
+	if err := c.FetchLimits(); err != nil || c.CachedLimits() == nil {
+		t.Fatalf("setup fetch: err=%v cached=%v", err, c.CachedLimits())
+	}
+	srv.status.Store(http.StatusUnauthorized)
+	if err := c.FetchLimits(); err == nil {
+		t.Fatal("FetchLimits succeeded on a 401")
+	}
+	if got := c.CachedLimits(); got != nil {
+		t.Errorf("cached limits kept after a 401: %+v", got)
+	}
+}
+
+func TestRefreshUnauthorizedDropsTheCache(t *testing.T) {
+	srv := newFlipServer(t)
+	c := NewChecker(srv.URL, "test-key")
+	if err := c.FetchLimits(); err != nil {
+		t.Fatal(err)
+	}
+	srv.status.Store(http.StatusUnauthorized)
+	c.refreshInterval = 0
+	_ = c.CheckCreate(ResourceUsage{Panes: 30}, 1) // starts the background refresh
+	deadline := time.Now().Add(5 * time.Second)
+	for c.CachedLimits() != nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.CachedLimits(); got != nil {
+		t.Errorf("cached limits kept after a 401 refresh: %+v", got)
+	}
+}
+
+func TestFetchLimitsServerErrorKeepsTheCache(t *testing.T) {
+	srv := newFlipServer(t)
+	c := NewChecker(srv.URL, "test-key")
+	if err := c.FetchLimits(); err != nil {
+		t.Fatal(err)
+	}
+	srv.status.Store(http.StatusBadGateway)
+	if err := c.FetchLimits(); err == nil {
+		t.Fatal("FetchLimits succeeded on a 502")
+	}
+	if c.CachedLimits() == nil {
+		t.Error("a 502 dropped the cached limits; only a 401 may")
 	}
 }

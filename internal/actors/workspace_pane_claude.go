@@ -4,6 +4,7 @@ package actors
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/agentenv"
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
 )
 
 // `##pane new --claude [prompt]` — open a pane with an interactive claude in it.
@@ -57,6 +59,12 @@ func stripClaudeFlag(args []string) (rest []string, withClaude bool) {
 // handlePaneNewClaude creates the pane and schedules the launch.
 func (w *WorkspaceActor) handlePaneNewClaude(ctx actor.Context, out *strings.Builder, paneID string, args []string, asJSON bool) {
 	// Before a pane is opened or a prompt written: nothing changes.
+	// ORG-POLICY a: the workspace policy names the agent kinds that may start.
+	if why := w.managedAgentRefusal(nativeAgentClaude); why != "" {
+		fmt.Fprintf(out, "\n[rysh] ##pane new --claude: %s\n  nothing was started and nothing was changed\n", why)
+		w.failRysh("##pane new --claude: %s", why)
+		return
+	}
 	if why := claudeHooksRefusal(nativeAgentClaude); why != "" {
 		fmt.Fprintf(out, "\n[rysh] ##pane new --claude: %s\n  nothing was started and nothing was changed\n", why)
 		w.failRysh("##pane new --claude: %s", why)
@@ -169,6 +177,30 @@ func (w *WorkspaceActor) handleLaunchClaudeInPane(m *msg.MsgLaunchClaudeInPane) 
 		return
 	}
 
+	// ORG-POLICY a, the choke point every rysh-made claude passes (##pane new
+	// --claude, chat tasks, crew, fleet, humanoids, the board): asked here,
+	// on the mailbox, before the pane is stamped or gets any input.
+	if why := w.managedAgentRefusal(nativeAgentClaude); why != "" {
+		w.failRysh("claude launch in pane %s: %s", paneID, why)
+		meetingNotice(w.pub, paneID, "\n[rysh] claude not started: "+why+"\n")
+		return
+	}
+	// MC-1: this launch types the plain claude line, with no sandbox, so a
+	// required sandbox (sandbox.yaml or managed.agents.sandbox), or one whose
+	// need cannot be read, refuses it here too.
+	if why := plainClaudeSandboxRefusal(w.agentSandboxSettings()); why != "" {
+		w.failRysh("claude launch in pane %s: %s", paneID, why)
+		meetingNotice(w.pub, paneID, "\n[rysh] claude not started: "+why+"\n")
+		return
+	}
+	// ONBOARD-2: mark the template pane first, so the stamp below
+	// (noteAgentStarted) sends its word under every A1 rule.
+	if m.Template != "" {
+		if err := w.markTemplatePane(paneID, m.Template); err != nil {
+			slog.Warn("onboard: template pane not marked", "err", err)
+		}
+	}
+
 	// Record before launching. If claude dies on startup the pane still says
 	// which session it was meant to be, which is what makes the failure
 	// diagnosable instead of just empty.
@@ -202,6 +234,18 @@ func (w *WorkspaceActor) handleLaunchClaudeInPane(m *msg.MsgLaunchClaudeInPane) 
 			SessionID: m.SessionID, PromptFile: m.PromptFile, ExtraArgs: m.ExtraArgs, Resume: m.Resume, Cwd: m.Cwd,
 		}),
 	})
+}
+
+// plainClaudeSandboxRefusal is why a launch without a sandbox may not start, or
+// "" when it may. Unknown settings refuse: unknown must not mean "no".
+func plainClaudeSandboxRefusal(set sandbox.Settings, err error) string {
+	if err != nil {
+		return fmt.Sprintf("cannot tell whether a sandbox is required: %v", err)
+	}
+	if set.Required {
+		return fmt.Sprintf("a sandbox is required (%s) and this launch has none; start it with ##claude --sandbox", set.RequiredReason())
+	}
+	return ""
 }
 
 // claudeLaunchCommand builds the shell line the pane runs. The scrub — the
@@ -245,6 +289,11 @@ func claudeLaunchLine(l claudePaneLaunch) string {
 		// what preserved the prompt's shape across it.
 		b.WriteString(` "$(cat `)
 		b.WriteString(agentenv.ShellSlashes(promptFile)) // '/' on Windows too (WIN-P, posixShellPath)
+		if l.PromptOnce {
+			// A chat task's prompt is read once and gone (CHAT-TASK c).
+			b.WriteString("; rm -f -- ")
+			b.WriteString(agentenv.ShellSlashes(promptFile))
+		}
 		b.WriteString(`)"`)
 	}
 	line := agentenv.TypedLine(agentenv.Claude, b.String())

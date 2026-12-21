@@ -179,6 +179,10 @@ func NewAgenticProvider(cfg config.Config) AgenticProvider {
 	}
 }
 
+// Endpoint is the endpoint NewAgenticProvider would call for cfg (`rysh eval
+// compare` checks it for local-only and loopback before a variant runs).
+func Endpoint(cfg config.Config) string { return providerEndpoint(cfg) }
+
 // providerEndpoint is the endpoint NewAgenticProvider would call.
 func providerEndpoint(cfg config.Config) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.ProviderName)) {

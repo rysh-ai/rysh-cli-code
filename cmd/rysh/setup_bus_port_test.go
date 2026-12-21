@@ -18,6 +18,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/session"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func inProjectBand(p int) bool {
@@ -166,6 +167,7 @@ func TestDaemonBusConfigRefusesForeignHostOnlyForAnOwnPort(t *testing.T) {
 // main.go names the refusal. A behavioural test of bus.New passes whether or
 // not the daemon is told, so the wiring line itself is pinned here.
 func TestDaemonBusConfigLiteralNamesTheRefusal(t *testing.T) {
+	wintest.NeedRepoFile(t, "main.go")
 	src, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatalf("read main.go: %v", err)

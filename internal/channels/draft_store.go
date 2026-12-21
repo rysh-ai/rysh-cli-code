@@ -38,12 +38,29 @@ type Draft struct {
 	// told not to send unbidden, and nothing stops it if it does. A send tool
 	// under human governance must refuse a draft whose ApprovedAt is zero.
 	ApprovedAt time.Time
+
+	// sending is set while a send ApproveIfDigest started is going, so a
+	// second yes or a discard waits for it (security-lead 16222 LOW-1).
+	sending bool
+}
+
+// copyDraft is a copy nobody can use to change the stored draft
+// (security-lead 16222 LOW-2).
+func copyDraft(d *Draft) *Draft {
+	c := *d
+	c.Attachments = make([]Attachment, len(d.Attachments))
+	for i, a := range d.Attachments {
+		a.Data = append([]byte(nil), a.Data...)
+		c.Attachments[i] = a
+	}
+	return &c
 }
 
 // Approved reports whether the owner has confirmed this draft.
 func (d *Draft) Approved() bool { return !d.ApprovedAt.IsZero() }
 
-// DraftStore provides thread-safe in-memory draft storage.
+// DraftStore provides thread-safe draft storage, in memory or, from
+// NewFileDraftStore, also on disk (EM-CONV a).
 type DraftStore struct {
 	// OnCreate, when set, sees each draft Create makes (a role agent asks
 	// for its approval). It runs outside the store lock.
@@ -51,6 +68,9 @@ type DraftStore struct {
 	mu       sync.Mutex
 	drafts   map[string]*Draft
 	seq      int
+	// file is where the drafts persist ("" = memory only). Approvals are
+	// never written (EM-CONV a decision 1).
+	file string
 }
 
 // NewDraftStore creates a new empty DraftStore.
@@ -73,6 +93,7 @@ func (ds *DraftStore) Create(channel, to, subject, body, inReplyTo string) strin
 		CreatedAt: time.Now(),
 	}
 	ds.drafts[id] = d
+	ds.saveLocked()
 	onCreate, cp := ds.OnCreate, *d
 	ds.mu.Unlock()
 	if onCreate != nil {
@@ -81,12 +102,15 @@ func (ds *DraftStore) Create(channel, to, subject, body, inReplyTo string) strin
 	return id
 }
 
-// Get returns a draft by ID.
+// Get returns a copy of a draft by ID.
 func (ds *DraftStore) Get(id string) (*Draft, bool) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	d, ok := ds.drafts[id]
-	return d, ok
+	if !ok {
+		return nil, false
+	}
+	return copyDraft(d), true
 }
 
 // Approve marks a draft as owner-confirmed. Returns false if the ID is unknown.
@@ -151,6 +175,8 @@ func (ds *DraftStore) Update(id, body string) error {
 		return fmt.Errorf("draft %q not found", id)
 	}
 	d.Body = body
+	d.ApprovedAt = time.Time{} // the owner said yes to other text (EM-CONV M-1)
+	ds.saveLocked()
 	return nil
 }
 
@@ -163,6 +189,8 @@ func (ds *DraftStore) AddAttachment(id string, att Attachment) error {
 		return fmt.Errorf("draft %q not found", id)
 	}
 	d.Attachments = append(d.Attachments, att)
+	d.ApprovedAt = time.Time{} // the owner said yes to other content (EM-CONV M-1)
+	ds.saveLocked()
 	return nil
 }
 
@@ -171,15 +199,16 @@ func (ds *DraftStore) Delete(id string) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	delete(ds.drafts, id)
+	ds.saveLocked()
 }
 
-// List returns all current drafts.
+// List returns copies of all current drafts.
 func (ds *DraftStore) List() []*Draft {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	out := make([]*Draft, 0, len(ds.drafts))
 	for _, d := range ds.drafts {
-		out = append(out, d)
+		out = append(out, copyDraft(d))
 	}
 	return out
 }

@@ -247,6 +247,9 @@ func runMeetingCmd(cfg config.Config, args []string) error {
 	if args[1] == "spike-livekit" { // E29 LK-1 dev harness, in-process
 		return runMeetingSpikeLiveKit(cfg, args[2:])
 	}
+	if args[1] == "spike-recall-speaker" { // B8-LIVE dev harness, in-process
+		os.Exit(runMeetingSpeaker(cfg, args[2:]))
+	}
 	command, sess, jsonOut, err := parseMeetingArgs(args[1:])
 	if errors.Is(err, errMeetingUsage) {
 		fmt.Fprint(os.Stderr, meetingUsage)

@@ -238,12 +238,26 @@ func planFirstCommandVia(out *strings.Builder, r *ansaRouter, setMeta func(pane,
 	if p == nil {
 		return fail("plan-first: no pane %s — nothing changed", target)
 	}
+	if !on && strings.TrimSpace(p.meta(reviewMetaPR)) != "" {
+		// Design 139: a pull request reviewer reads a stranger's code; its
+		// gate is never lifted, from any pane.
+		return fail("plan-first: pane %s reviews a pull request: its gate is never lifted — nothing changed", target)
+	}
 	kind := strings.TrimSpace(p.meta(metaAgentKind))
 	if kind == "" {
 		kind = strings.TrimSpace(p.meta("fleet.agent"))
 	}
 	if kind == "" {
 		return fail("plan-first: pane %s runs no agent rysh started (##claude, ##codex) — nothing changed", target)
+	}
+	if why := reviewPRPaneRefusal(*p, nativeAgentSessionID(kind, p.ID, p.meta), r.reviewState); why != "" {
+		// Design 139 N-5: a reviewer's gate is set by ##review pr only, and
+		// a plan-first restart would bring it back without its read root.
+		return fail("plan-first: %s — nothing changed", why)
+	}
+	// ORG-POLICY a: the restart below is a start.
+	if why := r.refuseAgent(nativeAgentKind(kind)); why != "" {
+		return fail("plan-first: %s — nothing changed", why)
 	}
 	if approve && !planFirstGate(p.meta) {
 		return fail("plan-first: pane %s is not waiting for a plan approval — nothing changed", target)
@@ -285,9 +299,19 @@ func planFirstCommandVia(out *strings.Builder, r *ansaRouter, setMeta func(pane,
 			// No transcript yet (a claude that never had a prompt): `--resume`
 			// would find nothing and exit. Re-pin the same id, as the restore
 			// sweep does (nativeResumePlanWith), with the pane's new state.
+			// MC-1c: the line has no sandbox, so a sandboxed pane, or a
+			// required sandbox, refuses it as ansaResumeLine does.
+			if sb := strings.TrimSpace(next.meta(metaAgentSandbox)); sb != "" {
+				return fail("plan-first: pane %s runs under sandbox profile %q and this restart would start it without one — nothing changed", target, sb)
+			}
+			if r.agentSandbox != nil {
+				if why := plainClaudeSandboxRefusal(r.agentSandbox()); why != "" {
+					return fail("plan-first: pane %s: %s — nothing changed", target, why)
+				}
+			}
 			line = nativeAgentCommand(nativeAgentSpec{Kind: nativeAgentClaude, SessionID: sid, Args: ansaPaneAgentArgs(next),
 				Cwd: ansaPaneCwd(next), Mode: agentModeFromMeta(next.meta)})
-		} else if line, err = ansaResumeLine(next, kind, sid); err != nil {
+		} else if line, err = r.resumeLine(next, kind, sid); err != nil {
 			return fail("plan-first: pane %s cannot be restarted: %v — nothing changed", target, err)
 		}
 	}

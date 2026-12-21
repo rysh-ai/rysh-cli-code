@@ -80,6 +80,8 @@ type Checkpoint struct {
 	Tree   string
 	Label  string
 	Time   time.Time
+	// Conversation is the turn-start conversation mark, if any (CHECKPOINT).
+	Conversation Conversation
 }
 
 // Store is one pane's checkpoints in one work tree.
@@ -122,6 +124,13 @@ func (s *Store) keep() int {
 // Save snapshots the work tree. When the tree equals the newest checkpoint's
 // nothing is stored and that checkpoint is returned with created=false.
 func (s *Store) Save(ctx context.Context, label string) (Checkpoint, bool, error) {
+	return s.save(ctx, label, Conversation{})
+}
+
+// save is Save and SaveTurn. With no mark it dedupes on the tree alone, as Save
+// always has; with a mark, a turn that moved the conversation but edited no
+// file still gets its own checkpoint, or it could never be rewound to.
+func (s *Store) save(ctx context.Context, label string, conv Conversation) (Checkpoint, bool, error) {
 	s.loadFilters(ctx)
 	if err := s.sizeGuard(ctx); err != nil {
 		return Checkpoint{}, false, err
@@ -134,7 +143,7 @@ func (s *Store) Save(ctx context.Context, label string) (Checkpoint, bool, error
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
-	if len(list) > 0 && list[0].Tree == tree {
+	if len(list) > 0 && list[0].Tree == tree && (conv.IsZero() || list[0].Conversation == conv) {
 		return list[0], false, nil
 	}
 	seq := 1
@@ -142,7 +151,11 @@ func (s *Store) Save(ctx context.Context, label string) (Checkpoint, bool, error
 		seq = list[0].Seq + 1
 	}
 	label = cleanLabel(label)
-	commit, err := s.git(ctx, identityEnv(), "commit-tree", tree, "-m", label+"\n\nrysh checkpoint pane="+s.pane)
+	msg := label + "\n\nrysh checkpoint pane=" + s.pane
+	if !conv.IsZero() {
+		msg += "\n\n" + conv.trailer()
+	}
+	commit, err := s.git(ctx, identityEnv(), "commit-tree", tree, "-m", msg)
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
@@ -163,7 +176,7 @@ func (s *Store) Save(ctx context.Context, label string) (Checkpoint, bool, error
 // List returns the pane's checkpoints, newest first.
 func (s *Store) List(ctx context.Context) ([]Checkpoint, error) {
 	out, err := s.git(ctx, nil, "for-each-ref",
-		"--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:unix)%00%(contents:subject)",
+		"--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:unix)%00%(contents:subject)%00%(trailers:key="+convTrailer+",valueonly,separator=%x20)",
 		refPrefix+s.pane+"/")
 	if err != nil {
 		return nil, err
@@ -171,7 +184,7 @@ func (s *Store) List(ctx context.Context) ([]Checkpoint, error) {
 	var list []Checkpoint
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Split(line, "\x00")
-		if len(f) != 5 {
+		if len(f) != 6 {
 			continue
 		}
 		seq, err := strconv.Atoi(f[0][strings.LastIndex(f[0], "/")+1:])
@@ -179,7 +192,8 @@ func (s *Store) List(ctx context.Context) ([]Checkpoint, error) {
 			continue
 		}
 		ts, _ := strconv.ParseInt(f[3], 10, 64)
-		list = append(list, Checkpoint{Seq: seq, Commit: f[1], Tree: f[2], Time: time.Unix(ts, 0), Label: f[4]})
+		list = append(list, Checkpoint{Seq: seq, Commit: f[1], Tree: f[2], Time: time.Unix(ts, 0), Label: f[4],
+			Conversation: parseConversation(f[5])})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Seq > list[j].Seq })
 	for i := range list {

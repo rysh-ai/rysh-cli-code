@@ -64,6 +64,10 @@ const (
 	// session progressing without the full transcript that the pane
 	// terminal shows.
 	OutboundKindStep = "step"
+	// OutboundKindApproval is a held tool approval's notice. Teams renders it
+	// as an Adaptive Card with Approve / Reject buttons (MS-TEAMS); the
+	// humanoid sets it only for channels that render it.
+	OutboundKindApproval = "approval"
 )
 
 // OutboundMessage represents a message to be sent to an external channel.
@@ -93,6 +97,9 @@ type MessageIDSender interface {
 type SentMessage struct {
 	ID      string
 	Channel string
+	// ApprovalToken is the token the buttons of an approval card carry, when
+	// the adapter rendered the message as one (Teams, OutboundKindApproval).
+	ApprovalToken string
 }
 
 // ValidChannelTypes lists the BUILT-IN channel type strings (installed

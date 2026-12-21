@@ -99,6 +99,13 @@ func TestGap05WhatsAppEndToEndAgainstFakePlatform(t *testing.T) {
 }
 
 func teamsE2EPlatform(t *testing.T) *e2ePlatform {
+	p, _, _ := teamsE2EPlatformWithFake(t)
+	return p
+}
+
+// teamsE2EPlatformWithFake also returns the fake and where its messaging
+// endpoint hook will be (set once the adapter starts), for card presses.
+func teamsE2EPlatformWithFake(t *testing.T) (*e2ePlatform, *fakeplatform.Teams, *string) {
 	const appID, secret = "00000000-0000-0000-0000-0000000gap05", "fake-teams-secret-gap05"
 	fake := fakeplatform.NewTeams(appID, secret)
 	// The only way the adapter trusts the fake's signing key (root ruling
@@ -139,7 +146,7 @@ func teamsE2EPlatform(t *testing.T) *e2ePlatform {
 		afterStart: func(a channels.ChannelAdapter) {
 			hook = a.(interface{ LocalWebhookURL() string }).LocalWebhookURL()
 		},
-	}
+	}, fake, &hook
 }
 
 func TestGap05TeamsEndToEndAgainstFakePlatform(t *testing.T) {

@@ -28,12 +28,13 @@ Layout: 1 tab(s), 3 lane(s), 9 pane(s)
   Start commands are not run now: they run when you run the generated script.
 
 Notes:
-  - Conductor 0.95 and later keep settings in the app and stop reading these files; if you changed scripts or actions in the app since, ask an agent in a Conductor workspace to write them to .conductor/settings.toml and import again
+  - Conductor 0.95 and later keep settings in the app, and Conductor no longer reads these files. If you changed scripts or actions in the app since, update .conductor/settings.toml only for rysh to import: ask an agent in a Conductor workspace for it explicitly, or copy the values from the repository's settings in Conductor by hand. Then import again
   - setup script "pnpm install" was not run: the workspaces already exist; run it in a workspace's pane if it needs it again
   - archive script "./script/workspace-archive.sh" was not imported: rysh has no archive step; run it yourself before you remove a workspace
   - run scripts hidden in Conductor get no pane: "deploy"
   - run scripts for cloud workspaces only get no pane: "cloudonly"
   - workspace "oslo" was skipped: its folder $HOME/conductor/workspaces/shop/oslo is gone (git marks the worktree prunable)
+  - worktree $HOME/other-worktrees/shop-hotfix is outside Conductor's workspace folders, so it was not imported; if Conductor keeps workspaces there, name that folder with --workspaces DIR
   - CONDUCTOR_PORT: Conductor gave each workspace its own block of 10 ports; this import gives lima 55100, tokyo 55110, warsaw-v2 55120, each through +9 (edit the script if they clash)
 
 With --apply this writes (after backing up what it replaces):

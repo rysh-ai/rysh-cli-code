@@ -37,7 +37,7 @@ func (r *Runtime) Start() error {
 	}
 	if err = lockFile(f); err != nil {
 		f.Close()
-		return fmt.Errorf("peer listener already owns this session")
+		return lockError(err)
 	}
 	r.lock = f
 	fail := func(e error) error { unlockFile(f); f.Close(); return e }
@@ -603,3 +603,13 @@ func ownedEndpoint(b *Board, id string) bool {
 }
 
 func (r *Runtime) SetConnected(connected bool) { r.connected.Store(connected) }
+
+// lockError reports a lockFile failure. Only a lock another process holds means a
+// listener already owns this session; any other error (the Windows stub, a bad
+// descriptor) keeps its own text (WIN-DESK 12-08).
+func lockError(err error) error {
+	if lockHeld(err) {
+		return fmt.Errorf("peer listener already owns this session")
+	}
+	return err
+}

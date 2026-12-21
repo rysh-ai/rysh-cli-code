@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -96,6 +97,17 @@ var profiles = map[string]CLIProfile{
 				// npm: the source of that hard link, the platform package's own
 				// binary (see claudeNpmPlatformBinaries).
 				claudeNpmPlatformBinaries(),
+				// The rysh hosted sandbox image. Source: rysh-server
+				// deploy/sandbox/rootfs/usr/local/lib/rysh-sandbox/agent-install.sh
+				// (each agent at /opt/agents/<name>, its bin linked into
+				// /usr/local/bin) and deploy/sandbox/agents.json (claude-code's bin
+				// node_modules/@anthropic-ai/claude-code-linux-{npmarch}/claude,
+				// npmarch x64 or arm64). Without it the sandbox's own claude was
+				// "unverified:claude" and the SH-1 share relay saw no agent pane.
+				[]string{
+					"/opt/agents/claude-code/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
+					"/opt/agents/claude-code/node_modules/@anthropic-ai/claude-code-linux-arm64/claude",
+				},
 			),
 		},
 		probeArgs: func(bin, _, prompt, _ string) []string {
@@ -185,14 +197,15 @@ var profiles = map[string]CLIProfile{
 	// SC-E1. OpenCode reads its endpoint from opencode.json
 	// (providers.<id>.settings.baseURL, opencode.ai/docs/providers), and a
 	// project's config overrides a global one, so the base-URL env alone is
-	// not known to govern it: the detector (and strict mode) watch it.
+	// not known to govern it. OPENCODE-ADAPTER: the opt-in adapter governs it
+	// through its own config home (compat_opencode.go).
 	"opencode": {
 		Binary: "opencode", Dialect: "anthropic",
 		BaseURLEnv: "ANTHROPIC_BASE_URL", KeyEnv: "ANTHROPIC_API_KEY",
 		EnvIsEnough: false,
 		Note: "opencode takes its endpoint from opencode.json " +
 			"(providers.<id>.settings.baseURL), and a project's opencode.json can override it; " +
-			"ANTHROPIC_BASE_URL alone may not govern it",
+			"ANTHROPIC_BASE_URL alone may not govern it, the opencode adapter's own config home does",
 		Install: InstallLocations{
 			// npm opencode-ai: `"bin": {"opencode": "./bin/opencode.exe"}`, a native
 			// binary. Source: https://unpkg.com/opencode-ai/package.json.
@@ -201,6 +214,7 @@ var profiles = map[string]CLIProfile{
 		probeArgs: func(bin, _, prompt, _ string) []string {
 			return []string{bin, "run", prompt}
 		},
+		adaptEnv: openCodeAdaptEnv,
 	},
 	// SC-E1. Cursor's agent sends its model calls to Cursor; no base URL or
 	// proxy setting is documented (cursor.com/docs/cli). There is no dialect:
@@ -295,6 +309,65 @@ var profiles = map[string]CLIProfile{
 			return []string{bin, "-p", prompt}
 		},
 		probeEnv: agyProbeEnv,
+	},
+	// ADAPTERS-REST (design 016 H). github.com/earendil-works/pi, packages/
+	// coding-agent docs (configuration.md, models.md): PI_CODING_AGENT_DIR sets
+	// the agent directory (default ~/.pi/agent), which holds models.json and
+	// auth.json ("Saved API keys and OAuth credentials"); "To route a built-in
+	// provider through a proxy, set only its baseUrl". pi has no base-URL env
+	// name, so only the adapter governs it.
+	"pi": {
+		Binary: "pi", Dialect: "anthropic",
+		KeyEnv:      "ANTHROPIC_API_KEY",
+		EnvIsEnough: false,
+		Note: "pi reads its endpoints from models.json in its agent directory, not from an env name, " +
+			"and a /login keeps a sign-in there; the pi adapter gives it its own agent directory whose " +
+			"models.json points the anthropic, openai, google and xai providers at the proxy",
+		Install: InstallLocations{
+			Scripts: concat(
+				// pi.dev/install.sh: the managed install is
+				// "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/install", each release an
+				// npm tree in releases/<version>; the package's
+				// "bin": {"pi": "dist/bundle/cli.js"} (registry.npmjs.org/
+				// @earendil-works/pi-coding-agent, 1.8.0).
+				[]string{"~/.pi/agent/install/releases/*/node_modules/" + piPackageBin},
+				// The installer's legacy npm path: the global prefix, or "$HOME/.local"
+				// when that is not writable (select_npm_install_prefix).
+				npmGlobal(piPackageBin),
+				[]string{"~/.local/lib/node_modules/" + piPackageBin},
+			),
+		},
+		probeArgs: func(bin, _, prompt, _ string) []string {
+			// docs/cli.md: "-p, --print: Run the supplied prompts, write the
+			// final assistant text to stdout, then exit".
+			return []string{bin, "--print", prompt}
+		},
+		adaptEnv:  piAdaptEnv,
+		loginFile: "auth.json",
+	},
+	// ADAPTERS-REST (design 016 H). fx.sh/llms-full.txt: FX_HOME is used "in
+	// place of ~/.fx for settings, sessions, and everything else"; FX_PROVIDER
+	// selects "a built-in provider or custom connection for this process";
+	// custom connections live in settings.json. Signed in (fx login) its calls
+	// go to Vercel's AI Gateway or a subscription, so only the adapter governs it.
+	"fx": {
+		Binary: "fx", Dialect: "anthropic",
+		KeyEnv:      "ANTHROPIC_API_KEY",
+		EnvIsEnough: false,
+		Note: "fx sends its calls to the provider you choose with fx login (Vercel AI Gateway or a subscription), " +
+			"and its endpoints live in settings.json, not in an env name; the fx adapter gives it its own FX_HOME " +
+			"with one connection at the proxy and selects it with FX_PROVIDER, and fx --provider <other> takes it around the proxy",
+		Install: InstallLocations{
+			// fx.sh/setup.sh: BIN_DIR="${FX_INSTALL_DIR:-$HOME/.local/bin}", and the
+			// native binary is moved there (mv "$TMP_DIR/fx" "$BIN_DIR/fx").
+			Executables: []string{"~/.local/bin/fx"},
+		},
+		probeArgs: func(bin, _, prompt, _ string) []string {
+			// fx.sh/docs/using-fx/fx-ask: fx ask runs one prompt and exits.
+			return []string{bin, "ask", prompt}
+		},
+		adaptEnv:  fxAdaptEnv,
+		loginFile: "auth.json",
 	},
 	// T3-1b (a). kiro-cli sends model calls to Kiro's own service and
 	// documents no endpoint setting (kiro.dev/docs/cli): known, watched and
@@ -598,9 +671,10 @@ func KnownCLIs() []string {
 // need a working key, since the point is to observe the wire, not to complete.
 func (p CLIProfile) ProbeCommand(bin, baseURL, prompt, scratch, dummyKey string) ([]string, []string, error) {
 	argv := p.probeArgs(bin, baseURL, prompt, scratch)
-	env := []string{
-		p.BaseURLEnv + "=" + baseURL,
-		p.KeyEnv + "=" + dummyKey,
+	env := []string{p.KeyEnv + "=" + dummyKey}
+	if p.BaseURLEnv != "" {
+		// pi and fx take their endpoint only from the adapter's files.
+		env = append([]string{p.BaseURLEnv + "=" + baseURL}, env...)
 	}
 	if p.adaptEnv != nil {
 		extra, err := p.adaptEnv(baseURL, scratch)
@@ -703,6 +777,103 @@ func grokAdaptEnv(baseURL, dir string) ([]string, error) {
 		return nil, fmt.Errorf("grok adapter: %w", err)
 	}
 	return []string{"GROK_HOME=" + dir, "GROK_XAI_API_BASE_URL=" + baseURL + "/v1"}, nil
+}
+
+// piPackageBin is pi's bin script inside its npm package.
+const piPackageBin = "@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+
+// paneRoute turns baseURL, this pane's route for dialect from, into the same
+// pane's route for dialect to. It refuses a base that is not a from route
+// rather than guess.
+func paneRoute(baseURL, from, to string) (string, error) {
+	i := strings.LastIndex(baseURL, "/"+from+"/")
+	if i < 0 || strings.Contains(baseURL[i+len(from)+2:], "/") || i+len(from)+2 == len(baseURL) {
+		return "", fmt.Errorf("%s is not a %s pane route", baseURL, from)
+	}
+	return baseURL[:i] + "/" + to + "/" + baseURL[i+len(from)+2:], nil
+}
+
+// writeAdapterFile writes one 0600 file into an adapter home made 0700.
+func writeAdapterFile(cli, dir, name string, v any) error {
+	if dir == "" {
+		return fmt.Errorf("%s adapter: no directory for its home", cli)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("%s adapter: %w", cli, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("%s adapter: %w", cli, err)
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%s adapter: %w", cli, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), append(b, '\n'), 0o600); err != nil {
+		return fmt.Errorf("%s adapter: %w", cli, err)
+	}
+	return nil
+}
+
+// piAdaptEnv points PI_CODING_AGENT_DIR at a rysh-owned directory whose
+// models.json moves every provider the proxy routes to this pane's route.
+//
+// Only baseUrl is set ("Its models and authentication stay unchanged", pi
+// docs/models.md): pi still resolves the key by its own provider env names,
+// which a proxied pane already carries. The directory holds no auth.json, so
+// pi has no /login session to prefer; a /login typed in the pane writes one
+// here, and the adapter then refuses this home (GH-1). The user's own
+// ~/.pi/agent (settings, skills, extensions) is not used here. Providers the
+// proxy does not route (deepseek, openrouter, ...) still go direct, and the
+// detector says so.
+func piAdaptEnv(baseURL, dir string) ([]string, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("pi adapter: no directory for PI_CODING_AGENT_DIR")
+	}
+	providers := map[string]map[string]string{}
+	// pi's built-in base URLs (npm @earendil-works/pi-ai 1.8.0,
+	// dist/providers/data/*.json), each path kept after the pane route.
+	for _, r := range []struct{ id, dialect, path string }{
+		{"anthropic", "anthropic", ""},  // https://api.anthropic.com
+		{"openai", "openai", "/v1"},     // https://api.openai.com/v1
+		{"google", "gemini", "/v1beta"}, // https://generativelanguage.googleapis.com/v1beta
+		{"xai", "xai", "/v1"},           // https://api.x.ai/v1
+	} {
+		route, err := paneRoute(baseURL, "anthropic", r.dialect)
+		if err != nil {
+			return nil, fmt.Errorf("pi adapter: %w", err)
+		}
+		providers[r.id] = map[string]string{"baseUrl": route + r.path}
+	}
+	if err := writeAdapterFile("pi", dir, "models.json", map[string]any{"providers": providers}); err != nil {
+		return nil, err
+	}
+	return []string{"PI_CODING_AGENT_DIR=" + dir}, nil
+}
+
+// fxAdaptEnv points FX_HOME at a rysh-owned folder whose settings.json holds
+// one connection, "rysh", at this pane's anthropic route, and selects it for
+// the process with FX_PROVIDER.
+//
+// The key goes as fx's docs say for Anthropic's API, an x-api-key header read
+// from ANTHROPIC_API_KEY by NAME when a request is sent; no value is written.
+// FX_DISABLE_KEYCHAIN=1 keeps the macOS Keychain's Vercel and Google sign-ins,
+// which FX_HOME does not separate, out of this fx: they move to files in this
+// folder, which holds none. An fx login typed in the pane writes auth.json here,
+// and the adapter then refuses this home (GH-1); fx --provider <other> takes
+// that one run around the proxy, and the detector says so.
+func fxAdaptEnv(baseURL, dir string) ([]string, error) {
+	conn := map[string]any{
+		"protocol":     "anthropic-messages",
+		"base_url":     baseURL + "/v1",
+		"auth":         map[string]string{"type": "none"},
+		"headers":      map[string]any{"x-api-key": map[string]string{"env": "ANTHROPIC_API_KEY"}},
+		"fetch_models": true,
+	}
+	settings := map[string]any{"provider": "rysh", "providers": map[string]any{"rysh": conn}}
+	if err := writeAdapterFile("fx", dir, "settings.json", settings); err != nil {
+		return nil, err
+	}
+	return []string{"FX_HOME=" + dir, "FX_PROVIDER=rysh", "FX_DISABLE_KEYCHAIN=1"}, nil
 }
 
 // ---- governance observation ----
@@ -853,7 +1024,9 @@ func StrictBlockNotice(binary string) string {
 				"[proxy] strict: stopping '%s' — the rysh proxy cannot govern it: %s. "+
 					"Clear [proxy] strict / policy proxy.strict to allow it ungoverned.\n", binary, p.Note)
 		}
-		env = p.BaseURLEnv
+		if p.BaseURLEnv != "" {
+			env = p.BaseURLEnv
+		}
 	}
 	return fmt.Sprintf(
 		"[proxy] strict: stopping '%s' — it ran past the grace window with no "+
@@ -878,7 +1051,7 @@ func UnproxiedWarning(binary string) string {
 		detail = " " + p.Note + "."
 	}
 	env := "the base-URL env var"
-	if ok {
+	if ok && p.BaseURLEnv != "" {
 		env = p.BaseURLEnv
 	}
 	return fmt.Sprintf(

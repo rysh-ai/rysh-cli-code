@@ -112,13 +112,18 @@ type Scan struct {
 	// ProxySaw holds the ledger's proxy rows of claude and codex panes (Join):
 	// a cross-check of replies already counted in Rows, never added to a total.
 	ProxySaw []Row `json:"proxy_saw,omitempty"`
+	// Activity is agent-active seconds per UTC day (TEAM-INSIGHTS, activity.go);
+	// it rides the usage upload only, so `cost history --json` is unchanged.
+	Activity []ActivityDay `json:"-"`
 }
 
 type reply struct {
 	day, harness, model, cwd       string
 	in, out, cacheRead, cacheWrite int64
-	n                              int64 // replies summed into this one (0 = 1)
-	reported                       int64 // µUSD the harness itself reported (OpenCode, Pi, Grok)
+	n                              int64     // replies summed into this one (0 = 1)
+	reported                       int64     // µUSD the harness itself reported (OpenCode, Pi, Grok)
+	at                             time.Time // when it was written (zero for OpenCode day sums)
+	src                            string    // the transcript it was read from (activity.go)
 }
 
 // Read scans the harnesses' records for the window.
@@ -170,6 +175,7 @@ func Read(o Options) (Scan, error) {
 		r.codex = append(r.codex, rp)
 	}
 	s.Rows = rows(r.codex, o.WorkspaceOf)
+	s.Activity = activity(r.codex)
 	s.Limits = r.sortedLimits()
 	return s, nil
 }
@@ -182,6 +188,7 @@ type reader struct {
 	seen   map[string]bool  // Pi, Grok and Muse reply keys already counted
 	codex  []reply          // Codex events and OpenCode day sums, then every reply
 	limits map[string]Limit // harness + window -> the newest reading
+	file   string           // the file lines is reading
 }
 
 // found names a harness as read when its records directory is here.
@@ -233,6 +240,8 @@ func (r *reader) walkFiles(root string, depth int, match func(name string) bool,
 // lines calls fn for every line under MaxLine; a longer one is counted and
 // skipped without being kept.
 func (r *reader) lines(path string, fn func([]byte)) error {
+	r.file = path
+	defer func() { r.file = "" }()
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -321,7 +330,7 @@ func (r *reader) claudeFile(path string) error {
 		if old, seen := r.claude[k]; seen && old.out >= u.Out {
 			return
 		}
-		r.claude[k] = reply{day: day, harness: HarnessClaude, model: c.Message.Model, cwd: c.Cwd,
+		r.claude[k] = reply{day: day, harness: HarnessClaude, model: c.Message.Model, cwd: c.Cwd, at: c.Timestamp, src: r.file,
 			in: u.In, out: u.Out, cacheRead: u.CacheRead, cacheWrite: u.CacheWrite}
 	})
 }
@@ -395,7 +404,7 @@ func (r *reader) codexFile(path string) error {
 			if !ok {
 				return
 			}
-			r.codex = append(r.codex, reply{day: day, harness: HarnessCodex, model: model, cwd: cwd,
+			r.codex = append(r.codex, reply{day: day, harness: HarnessCodex, model: model, cwd: cwd, at: c.Timestamp, src: r.file,
 				in: max(d.In-d.Cached, 0), out: max(d.Out, 0), cacheRead: max(d.Cached, 0)})
 		}
 	})

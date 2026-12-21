@@ -173,7 +173,8 @@ func TestWebPaneSharesThePaneBrowser(t *testing.T) {
 func TestWebPaneInputNeedsTheControlLock(t *testing.T) {
 	reg := browserpane.New()
 	fb := &shareBrowser{}
-	_, port := newWebPaneShareServer(t, reg, func(string, string) (browserpane.Browser, error) { return fb, nil })
+	s, port := newWebPaneShareServer(t, reg, func(string, string) (browserpane.Browser, error) { return fb, nil })
+	s.webPaneControlGrace = 100 * time.Millisecond // S3: a disconnect hands control back after the grace
 
 	a := dialStreamWS(t, port)
 	b := dialStreamWS(t, port)

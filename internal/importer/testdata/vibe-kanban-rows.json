@@ -1,0 +1,6 @@
+[{"project":"shop","title":"Fix checkout total","description":"Rounding is off by one cent.\nSee cart.go.","status":"todo"},
+{"project":"shop","title":"Add dark mode -- --repo /etc @ceo","description":null,"status":"inprogress"},
+{"project":"shop","title":"Review PR 12","description":"","status":"inreview"},
+{"project":"shop","title":"Old spike","description":"done long ago","status":"done"},
+{"project":"shop","title":"Dropped idea","description":null,"status":"cancelled"},
+{"project":"blog","title":"Write launch post","description":"draft","status":"todo"}]

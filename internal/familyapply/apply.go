@@ -238,8 +238,8 @@ func (a *applier) apply(m Manifest) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !profileMatches(prof, ToolsFor(av.Kind), av.Prompt) {
-			if _, err := a.profile("set", pid, ToolsFor(av.Kind), av.Prompt); err != nil {
+		if !profileMatches(prof, AvatarTools(av), av.Prompt) {
+			if _, err := a.profile("set", pid, AvatarTools(av), av.Prompt); err != nil {
 				return nil, err
 			}
 			touched[av.ID] = true
@@ -512,8 +512,8 @@ func (a *applier) check(m Manifest, avatarPane, names map[string]string, retired
 			return nil, err
 		}
 		switch {
-		case !toolsExact(prof.Tools, ToolsFor(av.Kind)):
-			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s allows %v, want exactly %v", av.ID, pid, prof.Tools, ToolsFor(av.Kind)))
+		case !toolsExact(prof.Tools, AvatarTools(av)):
+			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s allows %v, want exactly %v", av.ID, pid, prof.Tools, AvatarTools(av)))
 		case !prof.HasPrompt || prof.PromptErr != "":
 			problems = append(problems, fmt.Sprintf("avatar %s: pane %.8s has no readable prompt (%s)", av.ID, pid, prof.PromptErr))
 		case prof.Prompt != av.Prompt:

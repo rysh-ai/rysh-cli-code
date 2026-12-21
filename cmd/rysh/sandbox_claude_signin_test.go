@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // C1-SUB (root out/boat-core-c1-sub-design.md, security-lead ledger 485): the
@@ -120,6 +121,7 @@ func TestSandboxClaudeSigninIsCreateOnly(t *testing.T) {
 // Claims (C1-SUB terms, 16:56Z): no "24/7 on your subscription" wording, and
 // no CLI path reads Claude Code's credential store.
 func TestSandboxClaudeSigninWording(t *testing.T) {
+	wintest.NeedRepoFile(t, filepath.Join(".", "sandbox_cmd.go"))
 	src, err := os.ReadFile(filepath.Join(".", "sandbox_cmd.go"))
 	if err != nil {
 		t.Fatal(err)

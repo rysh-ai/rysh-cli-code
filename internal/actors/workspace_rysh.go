@@ -463,6 +463,7 @@ func (w *WorkspaceActor) handleRyshCommandTo(ctx actor.Context, paneID, inputMod
 			out:       &out,
 			paneID:    paneID,
 			inputMode: inputMode,
+			word:      parts[0],
 			args:      parts[1:],
 			rawText:   cmdText,
 		}
@@ -476,6 +477,9 @@ func (w *WorkspaceActor) handleRyshCommandTo(ctx actor.Context, paneID, inputMod
 			if recorded := w.takeRyshFailure(); cmdErr == nil {
 				cmdErr = recorded
 			}
+		} else if handled, err := w.runACPProfile(&out, paneID, parts[0], parts[1:]); handled {
+			// ACP-ANY: ##<name> is an ACP profile (workspace_acp_profiles.go).
+			cmdErr = err
 		} else {
 			w.ryshUnknownCommand(&out, parts[0])
 			// An unknown word is a failure even though no handler ran. This is

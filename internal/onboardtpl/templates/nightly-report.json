@@ -1,0 +1,12 @@
+{
+  "name": "nightly-report",
+  "title": "Nightly report",
+  "panes": [
+    {
+      "agent": "claude",
+      "prompt": "Write a short morning report for this repository: what changed since yesterday (commits and open branches), which tests fail, and the three things worth doing next.",
+      "worktree": false
+    }
+  ],
+  "schedule": "0 7 * * *"
+}

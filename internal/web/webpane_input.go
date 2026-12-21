@@ -9,7 +9,7 @@
 // shown at 640x450 puts every click at half the intended point.
 //
 //	client → server: webpane_input {pane_id,kind,x,y,display_width,
-//	                 display_height,button,key,modifiers,delta_x,delta_y}
+//	                 display_height,button,key,modifiers,delta_x,delta_y,text}
 //	server → client: webpane_error {pane_id,error}   (fail visible, never a
 //	                 silent no-op — see TestWebPaneUnavailableIsVisible)
 //
@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // webPaneDispatcher is the browser-side sink for forwarded input. Production
@@ -35,7 +37,7 @@ type webPaneDispatcher interface {
 // webPaneInputCmd is the webpane_input ws command payload.
 type webPaneInputCmd struct {
 	PaneID        string   `json:"pane_id"`
-	Kind          string   `json:"kind"` // click | key | scroll | move
+	Kind          string   `json:"kind"` // click | key | scroll | move | text
 	X             float64  `json:"x"`
 	Y             float64  `json:"y"`
 	DisplayWidth  float64  `json:"display_width"`
@@ -45,7 +47,12 @@ type webPaneInputCmd struct {
 	Modifiers     []string `json:"modifiers"`
 	DeltaX        float64  `json:"delta_x"`
 	DeltaY        float64  `json:"delta_y"`
+	Text          string   `json:"text"` // kind=text
 }
+
+// webPaneTextMax bounds one kind=text input: a paste or a phone keyboard's
+// word, not a file upload.
+const webPaneTextMax = 4096
 
 // webPaneInput forwards one input event to a pane's headless page. Every
 // failure path pushes a webpane_error so a dropped event is always visible.
@@ -60,9 +67,9 @@ func (s *Server) webPaneInput(holder string, cmd webPaneInputCmd) {
 
 	kind := strings.ToLower(strings.TrimSpace(cmd.Kind))
 	switch kind {
-	case "click", "move", "scroll", "key":
+	case "click", "move", "scroll", "key", "text":
 	default:
-		s.pushWebPaneError(cmd.PaneID, fmt.Sprintf("unsupported webpane_input kind %q (want click, key, scroll or move)", cmd.Kind))
+		s.pushWebPaneError(cmd.PaneID, fmt.Sprintf("unsupported webpane_input kind %q (want click, key, text, scroll or move)", cmd.Kind))
 		return
 	}
 
@@ -80,6 +87,10 @@ func (s *Server) webPaneInput(holder string, cmd webPaneInputCmd) {
 
 	if kind == "key" {
 		s.webPaneInputKey(cmd, disp)
+		return
+	}
+	if kind == "text" {
+		s.webPaneInputText(cmd, disp)
 		return
 	}
 
@@ -124,6 +135,46 @@ func (s *Server) webPaneInputKey(cmd webPaneInputCmd, disp webPaneDispatcher) {
 	if sess != nil {
 		s.pushWebPaneFrame(sess)
 	}
+}
+
+// webPaneInputText types a viewer's text at the page's caret (design 120 S3):
+// what a paste, a phone keyboard or an IME sends, which per-key press_key
+// cannot carry. CRLF and CR become one Enter; other control characters are
+// refused (they are keys, sent as kind=key).
+func (s *Server) webPaneInputText(cmd webPaneInputCmd, disp webPaneDispatcher) {
+	text := strings.ReplaceAll(cmd.Text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if err := webPaneTextOK(text); err != nil {
+		s.pushWebPaneError(cmd.PaneID, err.Error())
+		return
+	}
+	params, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		s.pushWebPaneError(cmd.PaneID, fmt.Sprintf("text input failed: %v", err))
+		return
+	}
+	if _, _, err := disp.Do("insert_text", params); err != nil {
+		s.pushWebPaneError(cmd.PaneID, fmt.Sprintf("text input failed: %v", err))
+		return
+	}
+	s.webPanePushFrameFor(cmd.PaneID)
+}
+
+func webPaneTextOK(text string) error {
+	switch {
+	case text == "":
+		return fmt.Errorf("webpane_input kind=text requires text")
+	case len(text) > webPaneTextMax:
+		return fmt.Errorf("webpane_input text is limited to %d bytes (got %d); send it in parts", webPaneTextMax, len(text))
+	case !utf8.ValidString(text):
+		return fmt.Errorf("webpane_input text is not valid UTF-8")
+	}
+	for _, r := range text {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return fmt.Errorf("webpane_input text carries a control character (%U); send it as kind=key", r)
+		}
+	}
+	return nil
 }
 
 // webPaneSourcePoint maps a pointer coordinate from DISPLAY space (the

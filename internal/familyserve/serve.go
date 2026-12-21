@@ -607,6 +607,27 @@ func (s *server) waitIdle(t *turn) bool {
 	}
 }
 
+// phaseEnd is how the run's last phase ends its turn: the done status and
+// its error text. A done or paused run that wrote no reply but did write an
+// error is a failed turn carrying that error, not an empty reply (FS-1, h351:
+// the turn stopped in the daemon before any model call and the server showed
+// "nothing to say"). The error leaves scrubbed of credential shapes.
+func phaseEnd(phase, text, errText string) (status, errMsg string) {
+	e := strings.TrimSpace(errText)
+	switch {
+	case phase == "error":
+		if e == "" {
+			e = "the agent's run failed"
+		}
+		return StatusError, tools.RedactSecrets(e, nil)
+	case phase == "cancelled":
+		return StatusCancelled, ""
+	case strings.TrimSpace(text) == "" && e != "":
+		return StatusError, tools.RedactSecrets(e, nil)
+	}
+	return StatusDone, ""
+}
+
 // runTurn sends one turn to its pane and streams it to its done.
 func (s *server) runTurn(w *paneWorker, t *turn) {
 	if t.cancelRequested() {
@@ -684,16 +705,12 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 				reply += "\n\n"
 			}
 			s.finishParts(t, StatusDone, reply+"["+why+"]", why, parts.Take())
-		case phase == "error":
-			e := strings.TrimSpace(errText.String())
-			if e == "" {
-				e = "the agent's run failed"
+		default:
+			if st, e := phaseEnd(phase, text.String(), errText.String()); st != StatusDone {
+				s.finish(t, st, text.String(), e)
+			} else { // done, or paused (the reply so far is the answer)
+				s.finishParts(t, StatusDone, text.String(), "", parts.Take())
 			}
-			s.finish(t, StatusError, text.String(), e)
-		case phase == "cancelled":
-			s.finish(t, StatusCancelled, text.String(), "")
-		default: // done, or paused (the reply so far is the answer)
-			s.finishParts(t, StatusDone, text.String(), "", parts.Take())
 		}
 	}
 	// handle applies one event of this turn's run; true when the turn ended.
@@ -796,12 +813,17 @@ func (s *server) runTurn(w *paneWorker, t *turn) {
 var FamilyTools = map[string]bool{"family_ask": true, "family_reply": true, "family_status": true}
 
 // KnowledgeTools are the heymates knowledge tools (rysh-shared knowledge) a
-// hosted avatar may also hold: read-only lookups, no shell, files or web.
+// hosted avatar may also hold: read-only lookups, no shell, files or web;
+// with the live stop tools (ROUTE-P2), which only call the family gateway.
 var KnowledgeTools = func() map[string]bool {
 	out := map[string]bool{}
 	for _, n := range knowledge.AllToolNames() {
 		out[n] = true
 	}
+	for _, n := range knowledge.LiveRouteToolNames() {
+		out[n] = true
+	}
+	out["remember"] = true // MEM-HOSTED: forwards to the family gateway only
 	return out
 }()
 

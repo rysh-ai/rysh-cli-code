@@ -25,7 +25,7 @@ const (
 )
 
 // Change is one file an import writes, relative to the project root. Only
-// paths under .rysh/ are accepted.
+// paths under .rysh/ are accepted, plus AGENTS.md for the cursor import.
 type Change struct {
 	Path string
 	Data []byte
@@ -48,11 +48,18 @@ type Manifest struct {
 	Dir     string         `json:"-"` // the backup folder, relative to the project root
 }
 
+// AgentsFile is the one path outside .rysh/ an import may write: the cursor
+// import's marked section of the project's AGENTS.md (design 065 IMPORT-PACK).
+const AgentsFile = "AGENTS.md"
+
 // checkPath accepts only clean, relative paths inside .rysh/ and outside the
-// backup folder itself.
-func checkPath(p string) error {
+// backup folder itself, and AGENTS.md when source is cursor.
+func checkPath(source, p string) error {
 	if p == "" || strings.HasPrefix(p, "/") || filepath.IsAbs(p) || path.Clean(p) != p || strings.Contains(p, "\\") {
 		return fmt.Errorf("refusing to write %q: not a clean relative path", p)
+	}
+	if p == AgentsFile && source == "cursor" {
+		return nil
 	}
 	if !strings.HasPrefix(p, ".rysh/") || strings.HasPrefix(p, ".rysh/"+BackupDirName+"/") {
 		return fmt.Errorf("refusing to write %q: an import writes only under .rysh/", p)
@@ -68,8 +75,14 @@ func Apply(root, source string, changes []Change, now time.Time) (*Manifest, err
 		return nil, errors.New("nothing to import")
 	}
 	for _, c := range changes {
-		if err := checkPath(c.Path); err != nil {
+		if err := checkPath(source, c.Path); err != nil {
 			return nil, err
+		}
+		// A link at the one path outside .rysh/ would send the write anywhere.
+		if c.Path == AgentsFile {
+			if fi, err := os.Lstat(filepath.Join(root, AgentsFile)); err == nil && !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("refusing to write %s: not a regular file (a link or a folder)", AgentsFile)
+			}
 		}
 	}
 	base := filepath.Join(root, ".rysh", BackupDirName)
@@ -205,7 +218,7 @@ func undo(root string, force bool) (*Manifest, error) {
 		return nil, err
 	}
 	for _, f := range m.Files {
-		if err := checkPath(f.Path); err != nil {
+		if err := checkPath(m.Source, f.Path); err != nil {
 			return nil, fmt.Errorf("backup %s: %w", m.Dir, err)
 		}
 	}

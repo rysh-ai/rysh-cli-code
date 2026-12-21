@@ -5,6 +5,7 @@ package actors
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -27,6 +28,11 @@ func TestRyshBaseDirsRefusesHomeWhenCwdDeleted(t *testing.T) {
 	}
 	t.Chdir(dead) // restored to the original dir at cleanup
 	if err := os.RemoveAll(dead); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows does not remove a directory a process works in, so
+			// the deleted-cwd case cannot arise there.
+			t.Skipf("SKIP on windows (NOT a pass): the working directory cannot be removed: %v", err)
+		}
 		t.Fatal(err)
 	}
 	dirs := ryshBaseDirs()
@@ -90,6 +96,11 @@ func TestDeadCwdCannotReachHomeSecrets(t *testing.T) {
 	}
 	t.Chdir(dead)
 	if err := os.RemoveAll(dead); err != nil {
+		if runtime.GOOS == "windows" {
+			// Windows does not remove a directory a process works in, so
+			// the deleted-cwd case cannot arise there.
+			t.Skipf("SKIP on windows (NOT a pass): the working directory cannot be removed: %v", err)
+		}
 		t.Fatal(err)
 	}
 

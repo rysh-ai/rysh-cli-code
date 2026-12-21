@@ -11,11 +11,11 @@ import (
 )
 
 // Design 119: the remote: section. Defaults: approval required, every scope
-// allowed, routes relay + tailscale, lan off.
+// allowed, routes relay + lan (r5: no tailscale), lan off.
 func TestRemoteDefaults(t *testing.T) {
 	r := Load(t.TempDir()).RemoteRules()
 	if !r.RequireDeviceApproval || r.LAN || r.Reason != "" ||
-		!reflect.DeepEqual(r.MaxScope, RemoteScopes) || !reflect.DeepEqual(r.Routes, []string{"relay", "tailscale"}) {
+		!reflect.DeepEqual(r.MaxScope, RemoteScopes) || !reflect.DeepEqual(r.Routes, []string{"relay", "lan"}) || r.LANAllowed() {
 		t.Fatalf("defaults = %+v", r)
 	}
 	var nilPolicy *Policy
@@ -45,13 +45,15 @@ func TestRemoteSectionFailsClosed(t *testing.T) {
 		"unknown scope": "remote:\n  max_scope: [root]\n",
 		"unknown key":   "remote:\n  open: true\n",
 		"not a map":     "remote: yes\n",
+		// r5 dropped the tailscale route: a file still naming it fails closed.
+		"tailscale": "remote:\n  routes: [relay, tailscale]\n",
 	} {
 		p := Load(writeMemoryPolicy(t, doc))
 		if p.Err == nil {
 			t.Errorf("%s: no error", name)
 		}
 		r := p.RemoteRules()
-		if !r.RequireDeviceApproval || r.LAN || len(r.Routes) != 0 || !reflect.DeepEqual(r.MaxScope, []string{"view"}) || r.Reason == "" {
+		if !r.RequireDeviceApproval || r.LAN || r.LANAllowed() || len(r.Routes) != 0 || !reflect.DeepEqual(r.MaxScope, []string{"view"}) || r.Reason == "" {
 			t.Errorf("%s: broken policy gave %+v, want approval on, no routes, max_scope [view], a reason", name, r)
 		}
 	}
@@ -66,13 +68,13 @@ func TestRemoteMergeStrictestWins(t *testing.T) {
 		}
 		return Load(writeMemoryPolicy(t, doc))
 	}
-	org := load("remote:\n  require_device_approval: true\n  max_scope: [view, control, files]\n  routes: [relay, tailscale]\n  lan: false\n")
-	proj := load("remote:\n  require_device_approval: false\n  max_scope: [control, files, admin]\n  routes: [tailscale, lan]\n  lan: true\n")
+	org := load("remote:\n  require_device_approval: true\n  max_scope: [view, control, files]\n  routes: [relay, lan]\n  lan: false\n")
+	proj := load("remote:\n  require_device_approval: false\n  max_scope: [control, files, admin]\n  routes: [lan]\n  lan: true\n")
 	r := Merge(org, proj).RemoteRules()
 	if !r.RequireDeviceApproval {
 		t.Fatal("project file turned off the org's require_device_approval")
 	}
-	if !reflect.DeepEqual(r.MaxScope, []string{"control", "files"}) || !reflect.DeepEqual(r.Routes, []string{"tailscale"}) || r.LAN {
+	if !reflect.DeepEqual(r.MaxScope, []string{"control", "files"}) || !reflect.DeepEqual(r.Routes, []string{"lan"}) || r.LAN || r.LANAllowed() {
 		t.Fatalf("merged = %+v", r)
 	}
 	// PL-2 (security-lead ledger 1133): require_device_approval: false binds
@@ -93,5 +95,46 @@ func TestRemoteMergeStrictestWins(t *testing.T) {
 	}
 	if r := Merge(LoadOrg(orgFile), load("remote:\n  require_device_approval: true\n")).RemoteRules(); !r.RequireDeviceApproval {
 		t.Fatalf("a project file could not turn approval back on: %+v", r)
+	}
+}
+
+// Design 119 S2 (r5): the lan door opens only when lan: true in every file
+// that has a remote: section AND lan is among the allowed routes.
+func TestRemoteLANNeedsLanAndRoute(t *testing.T) {
+	load := func(doc string) *Policy {
+		if doc == "" {
+			return Load(t.TempDir())
+		}
+		return Load(writeMemoryPolicy(t, doc))
+	}
+	for _, tc := range []struct {
+		name     string
+		org, prj string
+		want     bool
+	}{
+		{"no remote section", "", "", false},
+		{"project lan true, default routes", "", "remote:\n  lan: true\n", true},
+		{"lan true but routes leave lan out", "", "remote:\n  lan: true\n  routes: [relay]\n", false},
+		{"org routes leave lan out", "remote:\n  routes: [relay]\n", "remote:\n  lan: true\n", false},
+		{"org section silent on lan", "remote:\n  max_scope: [view]\n", "remote:\n  lan: true\n", false},
+		{"both say lan", "remote:\n  lan: true\n", "remote:\n  lan: true\n  routes: [lan]\n", true},
+		{"org says no", "remote:\n  lan: false\n", "remote:\n  lan: true\n", false},
+	} {
+		var p *Policy
+		if tc.org == "" {
+			p = load(tc.prj)
+		} else {
+			orgFile := filepath.Join(t.TempDir(), "org.yaml")
+			if err := os.WriteFile(orgFile, []byte(tc.org), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			p = Merge(LoadOrg(orgFile), load(tc.prj))
+		}
+		if got := p.RemoteRules().LANAllowed(); got != tc.want {
+			t.Errorf("%s: LANAllowed = %v, want %v (%+v)", tc.name, got, tc.want, p.RemoteRules())
+		}
+	}
+	if r := load("remote:\n  routes: [relay, tailscale]\n  lan: true\n").RemoteRules(); r.LANAllowed() {
+		t.Fatalf("a broken policy allowed lan: %+v", r)
 	}
 }

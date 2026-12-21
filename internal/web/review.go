@@ -23,7 +23,7 @@ import (
 var reviewWrites = map[string]bool{
 	"comment_add": true, "comment_state": true, "comment_delete": true,
 	"review_send": true, "review_approve": true,
-	"conflict_send": true, "merge_approve": true,
+	"conflict_send": true, "merge_approve": true, "ci_send": true,
 }
 
 // reviewActions are the commands routed to handleReview (handleClientCommand
@@ -34,6 +34,8 @@ var reviewActions = map[string]bool{
 	// SC-C2
 	"pr_status": true, "pr_conflicts": true, "conflict_send": true,
 	"merge_plan": true, "merge_approve": true, "merge_records": true,
+	// CI-LOOP
+	"ci_send": true,
 }
 
 // ownerDoorOnly are the writes a client may send only through the owner's

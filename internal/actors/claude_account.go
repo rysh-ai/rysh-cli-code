@@ -381,6 +381,12 @@ func (w *WorkspaceActor) claudeAccountRestartPanes(out *strings.Builder, callerP
 // claudeAccountRestartVia is the restart over any router (tests use a fake).
 // Without now, a busy pane is listed and left running.
 func claudeAccountRestartVia(out *strings.Builder, r *ansaRouter, callerPaneID string, now bool) {
+	// ORG-POLICY a: a restart is a start. Nothing is stopped that could not
+	// be started again.
+	if why := r.refuseAgent(nativeAgentClaude); why != "" {
+		fmt.Fprintf(out, "  restart: %s — nothing was restarted\n", why)
+		return
+	}
 	panes, err := r.tr.Panes()
 	if err != nil {
 		fmt.Fprintf(out, "  restart: cannot enumerate panes: %v — nothing was restarted\n", err)
@@ -397,6 +403,11 @@ func claudeAccountRestartVia(out *strings.Builder, r *ansaRouter, callerPaneID s
 		}
 		if claudeAccountStamped(p) && !claudeAccountRestartable(p) {
 			continue // rysh launched another agent here (codex)
+		}
+		if why := reviewPRPaneRefusal(p, nativeAgentSessionID(nativeAgentClaude, p.ID, p.meta), r.reviewState); why != "" {
+			// Design 139 N-5: killed, a reviewer could not come back here.
+			fmt.Fprintf(out, "  not restarted %s  %s — %s\n", p.ID, ansaPersona(p), why)
+			continue
 		}
 		if !claudeAccountRestartable(p) {
 			handStarted++
@@ -432,7 +443,7 @@ func claudeAccountRestartVia(out *strings.Builder, r *ansaRouter, callerPaneID s
 			continue
 		}
 		sid := nativeAgentSessionID(nativeAgentClaude, p.ID, p.meta)
-		cmd, lerr := ansaResumeLine(p, nativeAgentClaude, sid)
+		cmd, lerr := r.resumeLine(p, nativeAgentClaude, sid)
 		if lerr == nil {
 			lerr = r.tr.Deliver(p.ID, msg.AnsaModeShell, cmd, "")
 		}

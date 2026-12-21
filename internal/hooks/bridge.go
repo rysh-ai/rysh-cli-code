@@ -64,6 +64,12 @@ func ClaudeSettings(ryshBin, ryshDir, session string) ([]byte, error) {
 
 // ClaudeSettingsFor is ClaudeSettings for a plan-first pane when planFirst.
 func ClaudeSettingsFor(ryshBin, ryshDir, session string, planFirst bool) ([]byte, error) {
+	return claudeSettings(ryshBin, ryshDir, session, planFirst, "")
+}
+
+// claudeSettings renders the settings; a readRoot (reviewer panes, design 139)
+// also holds the plan-first pane's reads to that tree.
+func claudeSettings(ryshBin, ryshDir, session string, planFirst bool, readRoot string) ([]byte, error) {
 	if ryshBin == "" || ryshDir == "" {
 		return nil, errors.New("hooks: claude bridge needs the rysh binary and the .rysh directory")
 	}
@@ -83,6 +89,9 @@ func ClaudeSettingsFor(ryshBin, ryshDir, session string, planFirst bool) ([]byte
 	}
 	gate := " || exit 2"
 	if planFirst {
+		if readRoot != "" {
+			gate = " --read-root " + shellQuote(readRoot) + gate
+		}
 		gate = " --plan-first" + gate
 	}
 	settings := map[string]any{
@@ -109,14 +118,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// claudeInput is the part of claude's hook input emit uses.
+// claudeInput is the part of claude's hook input emit uses. TranscriptPath is
+// claude's conversation file; a turn checkpoint marks where it stood
+// (CHECKPOINT).
 type claudeInput struct {
-	HookEventName string          `json:"hook_event_name"`
-	SessionID     string          `json:"session_id"`
-	Cwd           string          `json:"cwd"`
-	ToolName      string          `json:"tool_name"`
-	ToolInput     json.RawMessage `json:"tool_input"`
-	Message       string          `json:"message"`
+	HookEventName  string          `json:"hook_event_name"`
+	SessionID      string          `json:"session_id"`
+	Cwd            string          `json:"cwd"`
+	ToolName       string          `json:"tool_name"`
+	ToolInput      json.RawMessage `json:"tool_input"`
+	Message        string          `json:"message"`
+	TranscriptPath string          `json:"transcript_path"`
 }
 
 // EmitOptions are `rysh hook emit`'s flags.
@@ -128,6 +140,11 @@ type EmitOptions struct {
 	Event string
 	// PlanFirst: the pane's plan is not approved yet (E7-CORE).
 	PlanFirst bool
+	// ReadRoot holds a reviewer pane's reads to its PR worktree (design 139).
+	ReadRoot string
+	// GateDir is a governed Cursor or Kiro pane's snapshot (WriteGate), read in
+	// place of RyshDir's rules inside its sandbox.
+	GateDir string
 }
 
 // claudeGateEvent is the one claude event whose exit 2 refuses something.
@@ -137,7 +154,7 @@ const claudeGateEvent = "PreToolUse"
 // bad flags). 2 refuses a PreToolUse, and an event that cannot be named might
 // be one; for every other event 0, because 2 on Stop means "do not stop".
 func FailureExit(event string) int {
-	if event == "" || event == claudeGateEvent {
+	if event == "" || event == claudeGateEvent || isCursorGateEvent(event) || isKiroGateEvent(event) {
 		return 2
 	}
 	return 0
@@ -147,9 +164,20 @@ func FailureExit(event string) int {
 func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o EmitOptions) int {
 	_ = stdout // never written; see the file comment
 	data, err := io.ReadAll(io.LimitReader(stdin, emitInputLimit))
+	if isCursorGateEvent(o.Event) {
+		return emitCursorShell(ctx, data, err, stdout, stderr, o)
+	}
+	if isKiroGateEvent(o.Event) {
+		return emitKiroShell(ctx, data, err, stderr, o)
+	}
 	var in claudeInput
 	if err == nil {
 		err = json.Unmarshal(data, &in)
+	}
+	if err == nil && isCursorGateEvent(in.HookEventName) {
+		// A Cursor input on a line that named no event (or another one):
+		// answered, and refused if the line disagrees, in Cursor's terms.
+		return emitCursorShell(ctx, data, nil, stdout, stderr, o)
 	}
 	if err == nil && o.Event != "" && in.HookEventName != "" && in.HookEventName != o.Event {
 		err = fmt.Errorf("input is for %s, the line for %s", in.HookEventName, o.Event)
@@ -187,6 +215,12 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 				return 2
 			}
 		}
+		if o.ReadRoot != "" {
+			if why := planFirstReadScope(data, o.ReadRoot); why != "" {
+				fmt.Fprintln(stderr, why)
+				return 2
+			}
+		}
 		ctx, cancel := context.WithTimeout(ctx, MaxTimeout)
 		defer cancel()
 		if blocked, why := cfg.Gate(ctx, PreTool, p, env); blocked {
@@ -203,7 +237,13 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 		// One checkpoint per turn, before the turn edits anything.
 		if cfg.AutoCheckpoints && in.Cwd != "" {
 			if store, err := checkpoint.Open(in.Cwd, pane); err == nil {
-				if _, _, err := store.Save(ctx, "turn start (claude prompt)"); err != nil {
+				var err error
+				if conv, ok := turnConversation(in); ok {
+					_, _, err = store.SaveTurn(ctx, "turn start (claude prompt)", conv)
+				} else {
+					_, _, err = store.Save(ctx, "turn start (claude prompt)")
+				}
+				if err != nil {
 					fmt.Fprintf(stderr, "rysh hook: checkpoint: %v\n", err)
 				}
 			}
@@ -213,6 +253,26 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 		fmt.Fprintf(stderr, "rysh hook: %v\n", cfg.Err)
 	}
 	return 0
+}
+
+// turnConversation is the conversation mark for a claude turn start: the
+// session and the last entry of its transcript. It is taken only from the
+// session's own file, <session_id>.jsonl, so a hook input can never point the
+// mark (and a later rewind) at another file; anything else is no mark.
+func turnConversation(in claudeInput) (checkpoint.Conversation, bool) {
+	sid := strings.TrimSpace(in.SessionID)
+	if in.TranscriptPath == "" || filepath.Base(in.TranscriptPath) != sid+".jsonl" {
+		return checkpoint.Conversation{}, false
+	}
+	msg, err := checkpoint.LastTranscriptMessage(in.TranscriptPath)
+	if err != nil {
+		return checkpoint.Conversation{}, false
+	}
+	conv := checkpoint.Conversation{Program: "claude", SessionID: sid, Message: msg}
+	if !conv.Valid() {
+		return checkpoint.Conversation{}, false
+	}
+	return conv, true
 }
 
 // planFirstAllowed is what a plan-first pane may call before its plan is

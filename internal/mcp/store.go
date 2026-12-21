@@ -46,6 +46,9 @@ type ServerDef struct {
 const (
 	SourceImport = "import" // rysh import mcp
 	SourceManual = "manual" // ##mcp add
+	// SourcePackage is a server a type-mcp registry package installed (SKILL-STORE); it is never approved by the
+	// install.
+	SourcePackage = "package"
 )
 
 // TransportStdio / TransportHTTP are the supported transport identifiers.

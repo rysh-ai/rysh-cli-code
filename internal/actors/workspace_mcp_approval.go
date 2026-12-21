@@ -194,6 +194,13 @@ func (w *WorkspaceActor) prepareMCPGate(m *msg.MsgCLIMCPGate, io mcpApprovalIO) 
 	if m == nil || !m.WaitApproval {
 		return w.handleCLIMCPGate(m), nil
 	}
+	if msg.MCPGateDigest(m.Tool, m.Target, m.Args, m.ShellCommand) == "" {
+		// Args that are not JSON, spell a character as an escape or repeat a
+		// key have no digest, so no approval or OK could name the call
+		// (security-lead 15446 F-1, 1565 MG-3).
+		_, why := msg.MCPGateArgs(m.Args)
+		return w.refuseMCP(m, fmt.Sprintf("the call's arguments cannot be shown for approval: %v", why), "mcp.args"), nil
+	}
 	reason, rule, waitable := evaluateMCPGateForWait(w.policy, m)
 	if reason == "" {
 		// Allowed outright (the browser gate is still checked there). The
@@ -322,7 +329,7 @@ func mcpApprovalText(m *msg.MsgCLIMCPGate, caller, rule string) string {
 	row("tool", m.Tool)
 	row("target", m.Target)
 	row("rule", rule)
-	row("args", string(m.Args))
+	row("args", msg.MCPArgsShown(m.Args))
 	if m.ShellCommand != "" {
 		row("shell", m.ShellCommand)
 	}

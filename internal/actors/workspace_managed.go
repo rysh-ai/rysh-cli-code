@@ -106,6 +106,10 @@ func (w *WorkspaceActor) syncManagedPolicy() {
 		slog.Warn("policy: the project .rysh/policy.yaml has a managed: section; it is ignored (only the workspace's org policy manages settings)")
 	}
 	w.managed.rules = r
+	// ROUTE: a model the policy pins is never routed away from (row 16122).
+	if w.proxyServer != nil {
+		w.proxyServer.SetRoutingPolicy(r.DefaultModel, r.ModelsAllowed)
+	}
 
 	// Pane environment: the in-process overlay for daemon-side runs, and the
 	// file exec-clean reads in interactive panes. The file is named even if

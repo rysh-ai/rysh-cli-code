@@ -22,8 +22,13 @@ func TestNativeAgentKindKeepsT3bKinds(t *testing.T) {
 		if !isSimpleAgent(k) {
 			t.Errorf("%s is not on the simple path", k)
 		}
-		if !simpleAgentUngoverned(k, func(string) bool { return true }) {
-			t.Errorf("%s reads as governed (an adapter list cannot govern it)", k)
+		// ADAPTERS-REST: pi and fx are governed with their adapters; muse
+		// documents no endpoint, so no adapter list governs it.
+		if got := simpleAgentUngoverned(k, func(string) bool { return true }); got != (k == nativeAgentMuse) {
+			t.Errorf("%s ungoverned with every adapter on = %v", k, got)
+		}
+		if !simpleAgentUngoverned(k, func(string) bool { return false }) {
+			t.Errorf("%s reads as governed with no adapter on", k)
 		}
 	}
 }
@@ -106,26 +111,35 @@ func TestT3bKindsRefuseRyshFlagsTheyDoNotSupport(t *testing.T) {
 func TestT3bStrictLaunchRefusal(t *testing.T) {
 	strict := &WorkspaceActor{cfg: config.Config{RyshDir: t.TempDir()}}
 	strict.cfg.Proxy.Strict = true
-	strict.cfg.Proxy.Adapters = []string{"grok", "pi", "muse", "fx"}
+	// muse with every adapter named; pi and fx with only the others' adapters
+	// (with their own on they start, TestStrictPiAndFxNeedTheirAdapters).
+	strict.cfg.Proxy.Adapters = []string{"grok", "muse"}
 	for _, k := range t3bKinds {
 		var out strings.Builder
 		if err := strict.handleNativeAgentCommand(&out, "pane-1", k, nil); err == nil {
 			t.Errorf("##%s started under proxy strict", k)
 		}
-		if !strings.Contains(out.String(), "cannot govern ##"+k) || !strings.Contains(out.String(), "nothing was started") {
+		want := "cannot govern ##" + k
+		if k != nativeAgentMuse {
+			want = "add " + k + " to [proxy] adapters"
+		}
+		if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "nothing was started") {
 			t.Errorf("##%s strict refusal:\n%s", k, out.String())
 		}
 	}
 }
 
-// A strict restore does not bring them back; a plain restore brings each back
-// as itself.
+// A strict restore without their adapter does not bring them back; a plain
+// restore brings each back as itself.
 func TestT3bResume(t *testing.T) {
 	all := func(string) bool { return true }
 	for kind, want := range map[string]string{nativeAgentPi: "pi --continue", nativeAgentMuse: "exec-clean --agent muse", nativeAgentFx: "fx --continue"} {
 		p := ansaPane{ID: "pane-" + kind, Meta: map[string]string{metaAgentNative: "1", metaAgentKind: kind, metaAgentCwd: "/w"}}
+		// Strict with no adapter on: none comes back (pi and fx with theirs on:
+		// TestStrictPiAndFxNeedTheirAdapters).
+		none := func(string) bool { return false }
 		d, _, _ := nativeResumePlanWith([]ansaPane{p}, func(string) (string, error) { return "", nil }, all, nil,
-			nativeSandboxPolicy{ProxyStrict: true, ProxyAdapted: all})
+			nativeSandboxPolicy{ProxyStrict: true, ProxyAdapted: none})
 		if len(d) != 1 || !strings.Contains(d[0].Command, "strict") || strings.Contains(d[0].Command, "exec-clean") {
 			t.Errorf("%s strict resume = %+v", kind, d)
 		}

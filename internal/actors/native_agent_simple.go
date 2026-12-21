@@ -24,7 +24,10 @@ import (
 //	  private server under a session rysh chose: opencode_server.go);
 //	- no sandbox profile and no first-prompt file: those flags are refused
 //	  rather than ignored, and a workspace that requires a sandbox does not get
-//	  an unsandboxed one on restore.
+//	  an unsandboxed one on restore. ##acp, ##cursor (CURSOR-GOV) and ##kiro
+//	  (KIRO-GOV) take rysh's --sandbox; a sandboxed ##cursor or ##kiro is a
+//	  governed pane: its shell commands pass the rysh policy through the
+//	  agent's own hook, and rysh adds no approval-bypass flag.
 //
 // Both run through agentenv's scrub with their own KEEP names.
 //
@@ -68,23 +71,34 @@ var simpleAgentResumeFlag = map[string]string{
 // start them and stop them later. Cursor keeps its SC-E1 behaviour: strict
 // stops it once it is seen ungoverned.
 //
-// Grok is governed when the operator has turned its adapter on ([proxy]
-// adapters, T3-1 (a)); adapted answers that, and nil means no adapter.
+// Grok, OpenCode, Pi and fx are governed when the operator has turned their
+// adapter on ([proxy] adapters, T3-1 (a), OPENCODE-ADAPTER, ADAPTERS-REST): under
+// strict they start only with it. adapted answers that, and nil means no adapter.
 func simpleAgentUngoverned(kind string, adapted func(binary string) bool) bool {
+	if cli := simpleAgentAdapterCLI(kind); cli != "" {
+		return adapted == nil || !adapted(cli)
+	}
 	switch kind {
-	case nativeAgentGrok:
-		return adapted == nil || !adapted("grok")
-	case nativeAgentKiro, nativeAgentAntigravity, nativeAgentACP,
-		nativeAgentPi, nativeAgentMuse, nativeAgentFx:
+	case nativeAgentKiro, nativeAgentAntigravity, nativeAgentACP, nativeAgentMuse:
 		return true
 	}
 	return false
 }
 
+// simpleAgentAdapterCLI is the [proxy] adapters name that governs kind, or ""
+// when kind has no adapter.
+func simpleAgentAdapterCLI(kind string) string {
+	switch kind {
+	case nativeAgentGrok, nativeAgentOpenCode, nativeAgentPi, nativeAgentFx:
+		return simpleAgentBinary(kind)
+	}
+	return ""
+}
+
 // simpleAgentStrictRefusal is the refusal for an ungoverned kind under strict.
 func simpleAgentStrictRefusal(kind string) string {
-	if kind == nativeAgentGrok {
-		return "proxy strict mode is on, and the rysh proxy governs ##grok only through its adapter: add grok to [proxy] adapters (rysh agents says why)"
+	if cli := simpleAgentAdapterCLI(kind); cli != "" {
+		return "proxy strict mode is on, and the rysh proxy governs ##" + kind + " only through its adapter: add " + cli + " to [proxy] adapters (rysh agents says why)"
 	}
 	return "proxy strict mode is on, and the rysh proxy cannot govern ##" + kind + " (rysh agents says why)"
 }
@@ -97,8 +111,8 @@ func (w *WorkspaceActor) simpleAgentStrictBlock(paneID, kind string) string {
 		return ""
 	case simpleAgentUngoverned(kind, w.cfg.Proxy.AdapterEnabled):
 		return simpleAgentStrictRefusal(kind)
-	case kind == nativeAgentGrok:
-		if why := w.proxyAdapterLogin(paneID, "grok"); why != "" {
+	case simpleAgentAdapterCLI(kind) != "":
+		if why := w.proxyAdapterLogin(paneID, simpleAgentAdapterCLI(kind)); why != "" {
 			return "proxy strict mode is on, and " + why
 		}
 	}
@@ -142,7 +156,7 @@ func simpleAgentArgsCheck(kind string, args []string) error {
 		switch {
 		case name == nativeAgentSandboxFlag, name == nativeAgentNoSandboxFlag,
 			name == nativeAgentPromptFileFlag, name == nativeAgentResumeDirFlag,
-			nativeAgentIsFreshSessionFlag(a):
+			name == nativeAgentCwdFlag, nativeAgentIsFreshSessionFlag(a):
 			return fmt.Errorf("%s is not supported for ##%s yet", name, kind)
 		}
 	}
@@ -155,6 +169,24 @@ func simpleAgentArgsCheck(kind string, args []string) error {
 // rather than passed on, so ##acp agy acp --sandbox box never runs agy
 // unsandboxed while looking sandboxed.
 func acpLaunchArgs(args []string) (rest []string, profile string, noSandbox bool, err error) {
+	return simpleAgentLaunchArgs(nativeAgentACP, args)
+}
+
+// simpleAgentSandboxable are the simple kinds that take rysh's --sandbox.
+func simpleAgentSandboxable(kind string) bool {
+	return kind == nativeAgentACP || simpleAgentHookGoverned(kind)
+}
+
+// simpleAgentHookGoverned are the kinds whose sandboxed pane rysh governs
+// through the agent's own shell hook (CURSOR-GOV, KIRO-GOV): their model
+// calls go to their own services and are never metered.
+func simpleAgentHookGoverned(kind string) bool {
+	return kind == nativeAgentCursor || kind == nativeAgentKiro
+}
+
+// simpleAgentLaunchArgs is acpLaunchArgs for any sandboxable kind: ##cursor
+// --sandbox <profile> [cursor's args] (CURSOR-GOV).
+func simpleAgentLaunchArgs(kind string, args []string) (rest []string, profile string, noSandbox bool, err error) {
 	i := 0
 	if len(args) > 0 && strings.TrimSpace(args[0]) == "new" {
 		rest = append(rest, args[0])
@@ -186,7 +218,7 @@ flags:
 		return nil, "", false, fmt.Errorf("%s and %s contradict each other", nativeAgentSandboxFlag, nativeAgentNoSandboxFlag)
 	}
 	rest = append(rest, args[i:]...)
-	if err := simpleAgentArgsCheck(nativeAgentACP, rest); err != nil {
+	if err := simpleAgentArgsCheck(kind, rest); err != nil {
 		return nil, "", false, err
 	}
 	return rest, profile, noSandbox, nil
@@ -205,8 +237,11 @@ func acpBusDataDirFlag(dir string) string {
 func simpleAgentCommand(s nativeAgentSpec) string {
 	kind := nativeAgentKind(s.Kind)
 	sandboxed := strings.TrimSpace(s.Sandbox) != ""
-	if sandboxed && kind != nativeAgentACP {
+	if sandboxed && !simpleAgentSandboxable(kind) {
 		return nativeAgentNotStarted("##" + kind + " does not run in a rysh sandbox yet")
+	}
+	if sandboxed && simpleAgentHookGoverned(kind) {
+		return governedSandboxedCommand(s)
 	}
 	cmd := simpleAgentBinary(kind)
 	if kind == nativeAgentACP {
@@ -266,22 +301,28 @@ func simpleAgentResumeLine(p ansaPane, kind string, pol nativeSandboxPolicy) str
 	// workspace requires a sandbox.
 	sbx := strings.TrimSpace(p.meta(metaAgentSandbox))
 	sbxDir := strings.TrimSpace(p.meta(metaAgentSandboxDir))
-	if kind == nativeAgentACP && sbx == "" && pol.Err == nil && pol.Settings.Required && pol.Settings.Default != "" {
+	if simpleAgentSandboxable(kind) && sbx == "" && pol.Err == nil && pol.Settings.Required && pol.Settings.Default != "" {
 		sbx, sbxDir = pol.Settings.Default, pol.RyshDir
 	}
 	switch {
-	case sbx != "" && kind != nativeAgentACP:
+	case sbx != "" && !simpleAgentSandboxable(kind):
 		return nativeAgentNotStarted("this ##" + kind + " pane was stamped sandboxed, and ##" + kind + " does not run in a rysh sandbox yet")
 	case sbx == "" && pol.Err != nil:
 		return nativeAgentNotStarted("cannot read this workspace's sandbox settings: " + pol.Err.Error())
-	case sbx == "" && pol.Settings.Required && kind == nativeAgentACP:
-		return nativeAgentNotStarted("this workspace requires a sandbox and names no default profile; restart the agent with ##acp --sandbox <profile>")
+	case sbx == "" && pol.Settings.Required && simpleAgentSandboxable(kind):
+		return nativeAgentNotStarted("this workspace requires a sandbox and names no default profile; restart the agent with ##" + kind + " --sandbox <profile>")
 	case sbx == "" && pol.Settings.Required:
 		return nativeAgentNotStarted("this workspace requires a sandbox, and ##" + kind + " does not run in a rysh sandbox yet")
 	case pol.ProxyStrict && simpleAgentUngoverned(kind, pol.ProxyAdapted):
 		return nativeAgentNotStarted(simpleAgentStrictRefusal(kind))
-	case pol.ProxyStrict && kind == nativeAgentGrok && pol.ProxyAdapterLogin != nil:
-		if why := pol.ProxyAdapterLogin(p.ID, "grok"); why != "" {
+	case pol.ProxyStrict && kind == nativeAgentOpenCode:
+		// Before the login case, which OpenCode also matches: its adapter
+		// keeps no login file, so that case could only hide this one.
+		if why := openCodeProjectBlock(nativeAgentResumeCwd(p)); why != "" {
+			return nativeAgentNotStarted(why)
+		}
+	case pol.ProxyStrict && simpleAgentAdapterCLI(kind) != "" && pol.ProxyAdapterLogin != nil:
+		if why := pol.ProxyAdapterLogin(p.ID, simpleAgentAdapterCLI(kind)); why != "" {
 			return nativeAgentNotStarted("proxy strict mode is on, and " + why)
 		}
 	}
@@ -315,9 +356,9 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 		return fmt.Errorf("##%s: %s", kind, msg)
 	}
 	profileFlag, noSandbox := "", false
-	if kind == nativeAgentACP {
+	if simpleAgentSandboxable(kind) {
 		var err error
-		if args, profileFlag, noSandbox, err = acpLaunchArgs(args); err != nil {
+		if args, profileFlag, noSandbox, err = simpleAgentLaunchArgs(kind, args); err != nil {
 			return refuse("%v", err)
 		}
 		// A profile that does not resolve is refused before the pane is looked at.
@@ -341,21 +382,48 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	if kind == nativeAgentACP && extraArgs == "" {
 		return refuse("##acp needs the agent's command, e.g. ##acp kiro-cli acp, ##acp grok agent stdio or ##acp agy acp")
 	}
+	// MODE-CAP: what the workspace and the org refuse is refused before the
+	// pane is probed; a sandboxed parent after it.
+	set, setErr := w.agentSandboxSettings()
+	if setErr != nil {
+		return refuse("cannot read this workspace's sandbox settings: %v", setErr)
+	}
+	required := func() error {
+		if set.Required && !simpleAgentSandboxable(kind) {
+			return refuse("this workspace requires a sandbox (%s), and ##%s does not run in a rysh sandbox yet", set.RequiredReason(), kind)
+		}
+		if noSandbox {
+			if _, err := resolveNativeAgentSandbox("", true, "", set, nil); err != nil {
+				return refuse("%v", err)
+			}
+		}
+		return nil
+	}
+	if err := required(); err != nil {
+		return err
+	}
 	if prog := w.nativeAgentForeground(paneID); prog != "" {
 		fmt.Fprintf(out, "##%s: this pane is already running %q — exit it first, or open a new pane\n", kind, prog)
 		return fmt.Errorf("##%s: pane is running %s", kind, prog)
 	}
-	set, setErr := sandbox.LoadSettings(w.cfg.RyshDir)
-	if setErr != nil {
-		return refuse("cannot read this workspace's sandbox settings: %v", setErr)
+	parent := nativeAgentParent(w.cliFrom, paneID)
+	parentMeta, pmErr := w.nativeAgentParentMeta(parent)
+	if pmErr != nil {
+		return refuse("%v", pmErr)
 	}
-	if set.Required && kind != nativeAgentACP {
-		return refuse("this workspace requires a sandbox, and ##%s does not run in a rysh sandbox yet", kind)
+	set = parentSandboxFold(set, parent, parentMeta)
+	if err := required(); err != nil {
+		return err
 	}
 	snap := w.paneSnapshotByID(paneID)
 	cwd, cwdSource := nativeAgentCwd(snap)
+	if kind == nativeAgentOpenCode && w.proxyStrict() {
+		if why := openCodeProjectBlock(cwd); why != "" {
+			return refuse("%s", why)
+		}
+	}
 	sbxProfile := ""
-	if kind == nativeAgentACP {
+	if simpleAgentSandboxable(kind) {
 		// T3 (b1): the same precedence as ##claude: --no-sandbox, --sandbox,
 		// this pane's sticky stamp, the workspace default.
 		sticky := ""
@@ -370,6 +438,11 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 			if err := w.checkNativeAgentSandbox(kind, p, cwd, false, false); err != nil {
 				return refuse("%v", err)
 			}
+			if simpleAgentHookGoverned(kind) {
+				if err := governedSandboxCheck(kind, w.cfg.RyshDir, p); err != nil {
+					return refuse("%v", err)
+				}
+			}
 		}
 		sbxProfile = p
 	}
@@ -383,7 +456,7 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	}
 	secretNames := agentSecretNames(snapMeta)
 	if sbxProfile != "" && len(secretNames) > 0 {
-		return refuse("##pane secret-env is not passed into a sandbox; turn it off (##pane secret-env off) or start ##acp without --sandbox")
+		return refuse("##pane secret-env is not passed into a sandbox; turn it off (##pane secret-env off) or start ##%s without --sandbox", kind)
 	}
 	secretDir, err := w.stageAgentSecrets(paneID, kind, secretNames)
 	if err != nil {
@@ -400,7 +473,7 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	}
 	command := nativeAgentCommand(spec)
 	w.stampNativeAgentMeta(paneID, kind, cwd, extraArgs, "", fresh, "")
-	if kind == nativeAgentACP {
+	if simpleAgentSandboxable(kind) {
 		// Stamped every launch, so --no-sandbox also clears an old stamp.
 		for _, kv := range nativeAgentSandboxMeta(sbxProfile, w.cfg.RyshDir) {
 			_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1])
@@ -408,6 +481,12 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	}
 	for _, kv := range oc.Meta {
 		_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1]) // reserved: granted
+	}
+	if kind == nativeAgentACP {
+		// ACP-ANY: a typed ##acp runs no profile; runACPProfile stamps its own.
+		for _, kv := range acpProfileMeta("") {
+			_ = sendPaneMetaAsDaemon(w.pub, paneID, kv[0], kv[1])
+		}
 	}
 	if err := w.sendPaneExec(paneID, command); err != nil {
 		fmt.Fprintf(out, "##%s: could not start it in this pane: %v\n", kind, err)
@@ -434,10 +513,22 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	if cwd != "" {
 		fmt.Fprintf(out, "  directory  : %s%s\n", cwd, nativeAgentCwdNote(cwdSource))
 	}
-	if sbxProfile != "" {
+	switch {
+	case sbxProfile != "" && simpleAgentHookGoverned(kind):
+		fmt.Fprintf(out, "  sandbox    : %s — it writes only to %s; see docs/sandbox.md for what it does not cover\n", sbxProfile, cwd)
+		fmt.Fprintf(out, "  policy     : every shell command passes the rysh policy first (bash.deny refuses, approval.always_gate asks, hooks.yaml pre-tool runs); a ##policy reload reaches it at its next start\n")
+	case sbxProfile != "":
 		fmt.Fprintf(out, "  sandbox    : %s — only the agent runs in it (rysh's ACP client stays on the host); it writes only to %s; see docs/sandbox.md for what it does not cover\n", sbxProfile, cwd)
+	case simpleAgentHookGoverned(kind):
+		fmt.Fprintf(out, "  policy     : not checked — rysh sees none of its commands; ##%s --sandbox <profile> runs them past the rysh policy\n", kind)
 	}
-	fmt.Fprintf(out, "  approvals  : %s\n", nativeAgentApprovalNote(kind, extraArgs))
+	switch kind {
+	case nativeAgentCursor:
+		fmt.Fprintf(out, "  metering   : model calls not metered — cursor-agent sends them to Cursor, not through the rysh proxy\n")
+	case nativeAgentKiro:
+		fmt.Fprintf(out, "  metering   : model calls not metered — kiro-cli sends them to Kiro, not through the rysh proxy\n")
+	}
+	fmt.Fprintf(out, "  approvals  : %s\n", nativeAgentApprovalNoteFor(kind, extraArgs, sbxProfile != ""))
 	for _, a := range agentcli.Agents() {
 		if a.Kind == kind {
 			fmt.Fprintf(out, "  proxy      : %s\n", a.Proxy)
@@ -453,6 +544,49 @@ func (w *WorkspaceActor) handleSimpleAgentCommand(out *strings.Builder, paneID, 
 	if kind == nativeAgentOpenCode {
 		fmt.Fprintf(out, "  mid-turn   : %s\n", oc.Note)
 		fmt.Fprintf(out, "  restore    : after a restart opencode starts again in this directory, without mid-turn delivery; run ##opencode to turn it back on\n")
+	}
+	return nil
+}
+
+// governedSandboxedCommand is the line for a governed ##cursor or ##kiro
+// (CURSOR-GOV, KIRO-GOV): the agent under exec-clean --sandbox, which writes
+// the sandbox home's hook (.cursor/hooks.json, .kiro/hooks/rysh-gate.json) so
+// every shell command passes the rysh policy first. The agent's approvals
+// stay on: rysh adds no bypass flag (one the user typed stays).
+func governedSandboxedCommand(s nativeAgentSpec) string {
+	kind := nativeAgentKind(s.Kind)
+	switch {
+	case len(s.SecretEnv) > 0:
+		return nativeAgentNotStarted("##pane secret-env is not passed into a sandbox; turn it off (##pane secret-env off) or start ##" + kind + " without --sandbox")
+	case !filepath.IsAbs(strings.TrimSpace(s.Workspace)):
+		return nativeAgentNotStarted("sandbox " + s.Sandbox + ": the pane's directory is unknown")
+	case !filepath.IsAbs(strings.TrimSpace(s.SandboxRyshDir)):
+		return nativeAgentNotStarted("sandbox " + s.Sandbox + ": the pane's rysh directory is unknown; re-run ##" + kind + " --sandbox " + s.Sandbox)
+	}
+	cmd := simpleAgentBinary(kind)
+	if s.Resume {
+		cmd += " " + simpleAgentResumeFlag[kind]
+	}
+	if a := strings.Join(strings.Fields(withMode(kind, s.Mode, s.Args)), " "); a != "" {
+		cmd += " " + a
+	}
+	cmd = nativeAgentSandboxed(s, cmd)
+	if dir := strings.TrimSpace(s.Cwd); dir != "" {
+		cmd = nativeAgentInDir(dir, kind, cmd)
+	}
+	return cmd
+}
+
+// governedSandboxCheck refuses, before anything starts, a profile whose
+// backend cannot hold the agent's hook file read-only (only macOS can, today).
+func governedSandboxCheck(kind, ryshDir, profile string) error {
+	prof, err := sandbox.Resolve(ryshDir, profile)
+	if err != nil {
+		return err
+	}
+	// auto is settled by exec-clean, which refuses any backend but macos.
+	if prof.Backend == sandbox.BackendContainer || prof.Backend == sandbox.BackendBwrap {
+		return fmt.Errorf("sandbox %s: a governed ##%s needs a profile with backend: macos for now (this one is %s)", profile, kind, prof.Backend)
 	}
 	return nil
 }

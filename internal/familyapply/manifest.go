@@ -78,7 +78,33 @@ type Avatar struct {
 	Name   string `json:"name"`
 	Kind   string `json:"kind"`
 	Prompt string `json:"prompt"`
+	// LiveTools (ROUTE-P2): the server holds the Overspan key and offers this
+	// routes avatar nearby_stops and line_stops through its gateway.
+	LiveTools bool `json:"live_tools,omitempty"`
+	// Memory (MEM-HOSTED, design 128 section 12): the server keeps this
+	// mate's memory; the pane holds the remember tool.
+	Memory bool `json:"memory,omitempty"`
 }
+
+// AvatarTools is one manifest avatar's allow-list: ToolsFor its kind, plus
+// the live route tools when the server marks a routes avatar live_tools, plus
+// remember when the server keeps the avatar's memory (MEM-HOSTED).
+func AvatarTools(a Avatar) []string {
+	tools := ToolsFor(a.Kind)
+	if a.LiveTools && a.Kind == liveToolsKind {
+		tools = append(tools, knowledge.LiveRouteToolNames()...)
+	}
+	if a.Memory {
+		tools = append(tools, MemoryTool)
+	}
+	return tools
+}
+
+// liveToolsKind is the one kind live_tools may be set on.
+const liveToolsKind = "routes"
+
+// MemoryTool is the heymates memory tool (rysh-cli tools.RememberToolName).
+const MemoryTool = "remember"
 
 // Manifest is the whole desired state of the family session.
 type Manifest struct {
@@ -143,6 +169,9 @@ func (m Manifest) Validate() error {
 		}
 		if err := validPrompt(a.Prompt); err != nil {
 			return fmt.Errorf("manifest: avatar %s: %w", a.ID, err)
+		}
+		if a.LiveTools && a.Kind != liveToolsKind {
+			return fmt.Errorf("manifest: avatar %s: live_tools on kind %q (routes only)", a.ID, a.Kind)
 		}
 	}
 	return nil

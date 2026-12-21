@@ -23,7 +23,10 @@ import (
 // TeamsSend is one activity POSTed to the fake Connector.
 type TeamsSend struct {
 	ConversationID string
-	Text           string
+	// Text is the activity text, or for an approval card the card's text.
+	Text string
+	// ApprovalToken is the token on an approval card's buttons ("" otherwise).
+	ApprovalToken string
 }
 
 // Teams is a fake Bot Framework: the Entra client-credentials token endpoint
@@ -106,12 +109,33 @@ func (f *Teams) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		conv, _ := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(r.URL.EscapedPath(), "/v3/conversations/"), "/activities"))
 		var act struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Attachments []struct {
+				Content struct {
+					Body []struct {
+						Text string `json:"text"`
+					} `json:"body"`
+					Actions []struct {
+						Data struct {
+							Token string `json:"rysh_approval"`
+						} `json:"data"`
+					} `json:"actions"`
+				} `json:"content"`
+			} `json:"attachments"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&act)
+		send := TeamsSend{ConversationID: conv, Text: act.Text}
+		for _, a := range act.Attachments {
+			for _, b := range a.Content.Body {
+				send.Text += b.Text
+			}
+			for _, ac := range a.Content.Actions {
+				send.ApprovalToken = ac.Data.Token
+			}
+		}
 		f.mu.Lock()
-		f.sends = append(f.sends, TeamsSend{ConversationID: conv, Text: act.Text})
+		f.sends = append(f.sends, send)
 		id := f.nextID
 		f.nextID++
 		f.mu.Unlock()
@@ -131,7 +155,18 @@ func (f *Teams) DeliverChannel(hook, conversationID, user, text string) {
 	f.deliver(hook, user, text, conversationID, "channel")
 }
 
+// PressCard POSTs a signed approval-card button press by user in conv: an
+// activity with no text whose value is the button's data.
+func (f *Teams) PressCard(hook, user, conv, token, decision string) {
+	f.deliverActivity(hook, user, "", conv, "personal",
+		map[string]any{"value": map[string]string{"rysh_approval": token, "decision": decision}})
+}
+
 func (f *Teams) deliver(hook, user, text, conv, convType string) {
+	f.deliverActivity(hook, user, text, conv, convType, nil)
+}
+
+func (f *Teams) deliverActivity(hook, user, text, conv, convType string, extra map[string]any) {
 	f.mu.Lock()
 	id := f.nextID
 	f.nextID++
@@ -145,6 +180,9 @@ func (f *Teams) deliver(hook, user, text, conv, convType string) {
 		"recipient":    map[string]string{"id": f.BotID, "name": "rysh"},
 		"text":         text,
 		"conversation": map[string]string{"id": conv, "conversationType": convType, "tenantId": "tenant-fake"},
+	}
+	for k, v := range extra {
+		act[k] = v
 	}
 	body, _ := json.Marshal(act)
 	req, err := http.NewRequest(http.MethodPost, hook, bytes.NewReader(body))

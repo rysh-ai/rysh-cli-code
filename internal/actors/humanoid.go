@@ -280,6 +280,22 @@ type HumanoidActor struct {
 	// goroutine-safe (channels package), so pairingLoop goroutines may call it —
 	// the actor holds no locks of its own.
 	pairing *channels.PairingStore
+
+	// chatTask is the profile's `chat_task` block and chatTaskLaunch starts a
+	// task's worktree pane (CHAT-TASK, design 073 § Chat task).
+	chatTask       chatTaskConfig
+	chatTaskLaunch chatTaskLauncher
+	// chatTaskDecide answers a chat task pane's held call and chatTaskNow is
+	// the clock for its nonces' 10-minute life (T2 ledger 1566 C-4).
+	chatTaskDecide chatTaskDecider
+	chatTaskNow    func() time.Time
+	// chatTaskAuditLog stores every start, refusal, approve and deny durably;
+	// a start whose record cannot be stored does not happen (D-6, C-6).
+	chatTaskAuditLog chatTaskAuditSink
+	// chatTasks is the running tasks, seen event ids and held calls, made on
+	// first use (chatTaskBook).
+	chatTaskOnce sync.Once
+	chatTasks    *chatTaskState
 }
 
 // pendingApproval records a tool-use approval the humanoid is holding
@@ -302,6 +318,9 @@ type pendingApproval struct {
 	// noticeChannel is the channel the platform delivered the notice to
 	// (Slack: the owner's DM). D3 compares only within that channel (C1).
 	noticeChannel string
+	// cardToken is the token on the Approve / Reject buttons of a Teams
+	// approval card (MS-TEAMS T4); empty when the notice was not a card.
+	cardToken string
 }
 
 // genericDraft is a reply captured in human-governed mode for a channel that
@@ -615,7 +634,7 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		}
 		hasAdapters := ct.WhatsApp != nil || ct.Email != nil || ct.Slack != nil
 		if toolsOK && hasAdapters {
-			h.drafts = channels.NewDraftStore()
+			h.drafts = h.newDraftStore()
 			h.watchRoleDrafts()
 			ct.Drafts = h.drafts
 		} else {
@@ -623,6 +642,9 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 			// tools): the adapter-less owner assistant keeps rysh_command.
 			ct = agentic.HumanoidChannelTools{SessionTools: ct.SessionTools, RyshCommand: ct.SessionTools, PinnedPane: ct.PinnedPane,
 				PaneTail: ct.PaneTail, PaneTailAudit: ct.PaneTailAudit}
+		}
+		if toolsOK { // S4-D2 m3d: after the adapter-less reset above, so the hosted assistant keeps it
+			ct.Calendar = assistantCalendarTool(h.isAssistantProfile(), calendarEnv)
 		}
 		h.applyRoleTools(&ct) // G15a: own memory + hand-off; nothing for other humanoids
 		agActor := agSetup.CreateHumanoidLLMWithChannelTools(
@@ -920,6 +942,11 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		// the actor goroutine.
 		h.handleEmailCompose(m)
 
+	case *msg.MsgHumanoidEmailDraftAct:
+		// EM-CONV: the owner's send / discard of a draft from the web thread
+		// view; reply on humanoid.<name>.email.draft.
+		h.handleEmailDraftAct(m)
+
 	case *msg.MsgHumanoidWhatsAppList:
 		// Desktop WhatsApp client listing request; reply on
 		// humanoid.<name>.whatsapp.list ("whatsapp_list" event).
@@ -1102,6 +1129,10 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		case *msg.MsgHumanoidNotifyOwner:
 			// The needs-you notifier's assistant sink (E33, design 086).
 			_ = m.Reply(h.handleNotifyOwner(inner))
+		case *msg.MsgHumanoidEmailDraftAct:
+			// EM-CONV: the web thread view's send / discard, answered once
+			// the send is done.
+			h.emailDraftAct(inner, func(r *msg.MsgHumanoidEmailDraftActReply) { _ = m.Reply(r) })
 		}
 	}
 }
@@ -1472,11 +1503,19 @@ func (h *HumanoidActor) handleInboundMessage(m *msg.MsgHumanoidInboundMessage) {
 	if h.refuseUnauthenticatedEmail(m) {
 		return
 	}
+	// CHAT-TASK (design 073 § Chat task): `task`, `approve <nonce>` and `deny
+	// <nonce>` are parsed by code and never reach the LLM. This runs before
+	// the gate below so a stranger's `task` in a channel opens no pairing
+	// request; chatTaskInbound applies the same gate itself.
+	if h.chatTaskInbound(m) {
+		return
+	}
 	if gated, policy := h.channelPairingGate(m.ChannelType); gated &&
 		!h.pairingAllowed(m.ChannelType, m.SenderID) {
 		h.handleUnpairedInbound(m, policy)
 		return
 	}
+	h.fileEmailThread(m) // EM-CONV: admitted mail only, after every gate above
 	h.rememberOwnerDM(m)
 	if h.handleRoleSendReply(m) {
 		return
@@ -1494,6 +1533,14 @@ func (h *HumanoidActor) handleInboundMessage(m *msg.MsgHumanoidInboundMessage) {
 	// E33 slice E2: /panes and /use are control input too, after the gate.
 	if h.isAssistantProfile() && isPaneCommand(m.Content) {
 		h.handlePaneCommand(m)
+		return
+	}
+
+	// MS-TEAMS T6: a card press that decides nothing is never a prompt, on
+	// any humanoid (security-lead 15393 LOW-1: inside the assistant branch an
+	// unmatched press reached a non-assistant humanoid's LLM as "yes"/"no").
+	if h.teamsStaleCardPress(m) {
+		slog.Info("humanoid: teams card press with no matching approval ignored", "name", h.name)
 		return
 	}
 
@@ -2239,6 +2286,15 @@ func (h *HumanoidActor) handleTextApproval(text string, from *msg.MsgHumanoidInb
 // With no same-thread match, a top-level decision in the owner's Slack DM may
 // resolve the single approval held in that DM (slackDMApproval, e20 D1-D5).
 func (h *HumanoidActor) resolvePendingApproval(from *msg.MsgHumanoidInboundMessage) *pendingApproval {
+	// A spoken reply has no approval rights: caller ID is spoofable and
+	// speech is misheard (VOICE a, security-lead 15723 c).
+	if from != nil && from.Metadata["voice"] == "true" {
+		return nil
+	}
+	if tok := teamsCardToken(from); tok != "" {
+		// A Teams card press names its approval by token (MS-TEAMS T5).
+		return h.teamsCardApproval(from, tok)
+	}
 	var best *pendingApproval
 	for _, pa := range h.pendingApprovals {
 		if from != nil && !(pa.inbound != nil && sameThread(pa.inbound, from)) {
@@ -2444,6 +2500,10 @@ func (h *HumanoidActor) holdApproval(m *msg.MsgApprovalRequest, notifyChannel bo
 		notice = strings.Replace(notice, "Reply \"yes\" to approve", "Reply \"yes\" from your own mailbox to approve", 1) +
 			"\nDo not forward this mail: a reply to it can approve the action."
 	}
+	if pa.inbound != nil && pa.inbound.ChannelType == "teams" {
+		// The Teams notice is a card (MS-TEAMS T4): its buttons answer it.
+		notice = strings.Replace(notice, "Reply \"yes\" to approve", "Press Approve or Reject, or reply \"yes\" to approve", 1)
+	}
 	if isPolicyGatedApproval(m) {
 		notice += "\nPolicy gated this one, so a trust grant does not release it."
 	} else {
@@ -2473,6 +2533,9 @@ func (h *HumanoidActor) holdApproval(m *msg.MsgApprovalRequest, notifyChannel bo
 				Content:     notice,
 				ThreadID:    pa.inbound.ThreadID,
 			}
+			if pa.inbound.ChannelType == "teams" {
+				out.Kind = channels.OutboundKindApproval
+			}
 			var err error
 			if ids, ok := adapter.(channels.MessageIDSender); ok {
 				// Keep the notice's own platform id: a Slack DM-level answer
@@ -2481,6 +2544,7 @@ func (h *HumanoidActor) holdApproval(m *msg.MsgApprovalRequest, notifyChannel bo
 				if sent, err = ids.SendWithID(context.Background(), out); err == nil {
 					pa.noticeTS = sent.ID
 					pa.noticeChannel = sent.Channel
+					pa.cardToken = sent.ApprovalToken
 				}
 			} else {
 				err = adapter.Send(context.Background(), out)
@@ -2548,7 +2612,15 @@ func (h *HumanoidActor) providerOverrideConfig(family string) config.Config {
 	// A same-family selection only re-pins the model, as the pane's does: it
 	// keeps the session's configured key and endpoint. Dropping them left the
 	// assistant profile setup writes (it pins `model:`) with no key at all (E33).
+	// An EMPTY configured key (the daemon was meant to read it from its
+	// environment) falls back to the workspace's ##secret store: a daemon with
+	// a clean environment (credless, a systemd user unit) has the key stored
+	// there only (ASSIST-LIVE 2026-12-07). Only for an empty or official API
+	// URL: a custom one never receives a key from the store (LOW-AK1).
 	if family == providerFamily(h.cfg.ProviderName) {
+		if strings.TrimSpace(cfg.APIKey) == "" && config.ProviderStoreKeyMayGoTo(cfg.ProviderName, cfg.APIURL) {
+			cfg.APIKey = h.secrets.providerAPIKey("", family)
+		}
 		return cfg
 	}
 	cfg.ProviderName = family

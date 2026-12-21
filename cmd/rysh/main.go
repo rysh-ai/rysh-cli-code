@@ -89,6 +89,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-forward" {
 		os.Exit(sandbox.ForwardMain(os.Args[2:], os.Stderr))
 	}
+	// CURSOR-GOV / KIRO-GOV: a governed Cursor or Kiro pane's hook runs inside its sandbox, where
+	// the rysh dir and the host's ~/.rysh are hidden. Like exec-clean: no
+	// config, no daemon, no log.
+	if len(os.Args) > 2 && os.Args[1] == "hook" && hookUsesGateDir(os.Args[2:]) {
+		os.Exit(runHookCmd(os.Args[1:]))
+	}
 
 	// Extract global flags before subcommand dispatch. These are accepted in any
 	// position (before or after the subcommand) and are stripped from the args
@@ -184,7 +190,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		if rec, err := store.Get(sessionName); err == nil &&
 			rec.PID > 0 && session.ProcessAlive(rec.PID) && rec.NATSPort > 0 {
 			// Decide whether to restart the daemon (see maybeUpgradeDaemon).
-			restart, derr := maybeUpgradeDaemon(cfg, upgrade, rec)
+			restart, derr := maybeUpgradeDaemon(cfg, upgrade, force, rec)
 			if derr != nil {
 				return derr
 			}
@@ -266,7 +272,7 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 			// Decide whether to restart the daemon: the explicit --upgrade flag
 			// forces it; otherwise the configured upgrade-on-attach mode decides
 			// based on whether the live daemon's binary differs from this one.
-			restart, derr := maybeUpgradeDaemon(cfg, upgrade, rec)
+			restart, derr := maybeUpgradeDaemon(cfg, upgrade, force, rec)
 			if derr != nil {
 				return derr
 			}
@@ -334,6 +340,27 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 	case "uninstall":
 		return runRegistryUninstall(cfg, args[1:])
 	case "eval":
+		if len(args) > 1 && args[1] == "compare" {
+			// design 127: exits directly, like `rysh run`, so the code reaches
+			// the caller as decided (0 every planned run ran, 4 the cap stopped
+			// runs, 1 an error).
+			code, cerr := runEvalCompare(cfg, configPath, args[2:])
+			if cerr != nil {
+				fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), cerr)
+			}
+			os.Exit(code)
+			return nil // unreachable; satisfies the compiler after os.Exit
+		}
+		if len(args) > 1 && args[1] == "suite" {
+			// EVAL-SUITE: exits like compare (0 every case ran in full, 4 the
+			// cap stopped runs, 1 a case failed to run).
+			code, serr := runEvalSuite(cfg, configPath, args[2:])
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), serr)
+			}
+			os.Exit(code)
+			return nil // unreachable; satisfies the compiler after os.Exit
+		}
 		return runEval(cfg, configPath, args[1:])
 	case "run":
 		// CI mode (design 009): throwaway detached session, prompt-mode
@@ -416,6 +443,8 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// Build, Kiro, Antigravity, Pi, Muse Code and fx: installed, logged in,
 		// and how the proxy covers each (SC-E1, T3-1, T3-1b).
 		runAgentsCmd(context.Background(), os.Stdout, agentcli.DefaultDeps())
+		// ACP-ANY: the ACP profiles ##<name> runs (design 136).
+		runACPProfileRows(os.Stdout, cfg, agentcli.DefaultDeps())
 		return nil
 
 	case "stop-all":
@@ -461,6 +490,15 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		code, serr := runSandboxCmd(cfg, args)
 		if serr != nil {
 			fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), serr)
+		}
+		os.Exit(code)
+		return nil
+	case "uses":
+		// rysh uses [--json]: the use-case dashboard's list (UX-8, design 150).
+		// See uses_cmd.go.
+		code, uerr := runUsesCmd(cfg, args)
+		if uerr != nil {
+			fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), uerr)
 		}
 		os.Exit(code)
 		return nil
@@ -722,6 +760,9 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// hidden token → validate → owner → daemon → verify → binding summary.
 		return runSetup(cfg, configPath, args[1:])
 
+	case "crew":
+		// Role agents with a scheduled task in one line (CREW-ID).
+		return runCrew(cfg, args[1:], os.Stdout)
 	case "assistant":
 		// Personal assistant mode: one-command single-user always-on humanoid
 		// profile with fail-closed safety defaults (design 007, WS7 PM1-PM3).
@@ -1642,9 +1683,11 @@ func describeBuild(versionStr, hash string) string {
 // Otherwise the decision follows cfg.UpgradeOnAttach (off|warn|prompt|auto) and
 // is only relevant when the daemon's binary differs from the current one. It
 // prints any user-facing notice itself and returns whether to restart.
-func maybeUpgradeDaemon(cfg config.Config, forceUpgrade bool, rec session.Record) (restart bool, err error) {
+// A live heavy run in <rysh dir>/upgrade-hold holds every restart except
+// --upgrade --force (UPG-HOLD, see upgrade_hold.go).
+func maybeUpgradeDaemon(cfg config.Config, forceUpgrade, force bool, rec session.Record) (restart bool, err error) {
 	if forceUpgrade {
-		return true, nil
+		return force || !upgradeHeld(cfg.RyshDir, rec.Name), nil
 	}
 	curVer, curHash := binaryIdentity()
 	if !daemonOutdated(rec, curVer, curHash) {
@@ -1660,9 +1703,15 @@ func maybeUpgradeDaemon(cfg config.Config, forceUpgrade bool, rec session.Record
 	case "off":
 		return false, nil
 	case "auto":
+		if upgradeHeld(cfg.RyshDir, rec.Name) {
+			return false, nil
+		}
 		fmt.Printf("[session %q daemon is an older build %s — upgrading to %s]\n", rec.Name, oldDesc, newDesc)
 		return true, nil
 	case "prompt":
+		if upgradeHeld(cfg.RyshDir, rec.Name) {
+			return false, nil
+		}
 		fmt.Printf("session %q daemon is running an older build %s; current binary is %s.\n", rec.Name, oldDesc, newDesc)
 		return promptYesNo("restart the daemon to apply the new version? [y/N] "), nil
 	default: // "warn"

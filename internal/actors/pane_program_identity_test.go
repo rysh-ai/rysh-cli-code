@@ -135,7 +135,7 @@ func TestPaneProgramNamesAVersionNamedClaudeByItsRealName(t *testing.T) {
 // else.
 func TestPaneProgramKeepsTheKernelNameOfAnOrdinaryProgram(t *testing.T) {
 	const name = "ryshplainprog"
-	pid := startProgramAs(t, filepath.Join(t.TempDir(), name), "", name, name)
+	pid := startProgramAs(t, filepath.Join(keptFixtureDir(t), name), "", name, name)
 
 	nc := startInProcessNATS(t)
 	codecs := msg.DefaultCodecRegistry()

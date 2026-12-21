@@ -55,6 +55,9 @@ type Case struct {
 	// the case. When present, the judge runs AFTER assertions and both must
 	// pass — the judge is a signal, structural assertions stay the hard gate.
 	Judge string
+	// Type is the task.md frontmatter `type:` (EVAL-SUITE): `rysh eval suite`
+	// names the best model per type. Empty when the case names none.
+	Type string
 }
 
 // Assertion is one checked rule.
@@ -67,7 +70,12 @@ type Assertion struct {
 // taskFrontmatter is the optional YAML block at the top of task.md.
 type taskFrontmatter struct {
 	Until string `yaml:"until"`
+	Type  string `yaml:"type"`
 }
+
+// caseTypeRe is a case type: a plain lower-case word, because it lands in
+// suite records, file names and a scheduled shell line.
+var caseTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 
 // LoadCase loads evals/<case>/task.md (+ optional frontmatter) and expect.yaml.
 func LoadCase(dir string) (*Case, error) {
@@ -81,6 +89,10 @@ func LoadCase(dir string) (*Case, error) {
 		var t taskFrontmatter
 		if err := yaml.Unmarshal([]byte(fm), &t); err == nil {
 			c.Until = t.Until
+			if t.Type != "" && !caseTypeRe.MatchString(t.Type) {
+				return nil, fmt.Errorf("task.md type %q is not a plain lower-case word (a-z, 0-9, . _ -, up to 32)", t.Type)
+			}
+			c.Type = t.Type
 		}
 	}
 	expData, err := os.ReadFile(filepath.Join(dir, "expect.yaml"))

@@ -129,6 +129,7 @@ const (
 	// Native agent panes — `##claude` / `##codex` (design 029).
 	TagDiscoverCodexSession = "MsgDiscoverCodexSession"
 	TagResumeNativeAgents   = "MsgResumeNativeAgents"
+	TagPaneLimitRotate      = "MsgPaneLimitRotate" // LIMIT-ROTATE (design 135)
 
 	// Per-pane provider override (Workspace → Pane, direct; design 002 §3.4)
 	TagPaneSetProvider = "MsgPaneSetProvider"
@@ -198,6 +199,9 @@ const (
 	TagPaneHopContent = "MsgPaneHopContent"
 	TagPaneHopResume  = "MsgPaneHopResume"
 	TagPaneHopClear   = "MsgPaneHopClear"
+
+	// Wait signs (design 123)
+	TagPaneVisited = "MsgPaneVisited"
 
 	// Pipeline mode
 	TagTogglePipelineMode = "MsgTogglePipelineMode"
@@ -321,38 +325,40 @@ const (
 	TagAgentUnregisterPane = "MsgAgentUnregisterPane"
 
 	// Humanoids (agents with external communication channels)
-	TagHumanoidCreate            = "MsgHumanoidCreate"
-	TagHumanoidDelete            = "MsgHumanoidDelete"
-	TagHumanoidStop              = "MsgHumanoidStop"
-	TagHumanoidContinue          = "MsgHumanoidContinue"
-	TagHumanoidActivate          = "MsgHumanoidActivate"
-	TagHumanoidDeactivate        = "MsgHumanoidDeactivate"
-	TagHumanoidList              = "MsgHumanoidList"
-	TagHumanoidListReply         = "MsgHumanoidListReply"
-	TagHumanoidPrompt            = "MsgHumanoidPrompt"
-	TagHumanoidRegisterPane      = "MsgHumanoidRegisterPane"
-	TagHumanoidUnregisterPane    = "MsgHumanoidUnregisterPane"
-	TagHumanoidChannelStart      = "MsgHumanoidChannelStart"
-	TagHumanoidChannelStop       = "MsgHumanoidChannelStop"
-	TagHumanoidChannelStatus     = "MsgHumanoidChannelStatus"
-	TagHumanoidSetReplyMode      = "MsgHumanoidSetReplyMode"
-	TagHumanoidSetGovernance     = "MsgHumanoidSetGovernance"
-	TagHumanoidGovernanceChanged = "MsgHumanoidGovernanceChanged"
-	TagHumanoidReplyModeChanged  = "MsgHumanoidReplyModeChanged"
-	TagHumanoidSetProvider       = "MsgHumanoidSetProvider"
-	TagHumanoidInboundMessage    = "MsgHumanoidInboundMessage"
-	TagHumanoidOutboundMessage   = "MsgHumanoidOutboundMessage"
-	TagHumanoidEmailList         = "MsgHumanoidEmailList"
-	TagHumanoidEmailRead         = "MsgHumanoidEmailRead"
-	TagHumanoidEmailListReply    = "MsgHumanoidEmailListReply"
-	TagHumanoidEmailReadReply    = "MsgHumanoidEmailReadReply"
-	TagHumanoidEmailChanged      = "MsgHumanoidEmailChanged"
-	TagHumanoidSetFocus          = "MsgHumanoidSetFocus"
-	TagHumanoidEmailCompose      = "MsgHumanoidEmailCompose"
-	TagHumanoidEmailComposeReply = "MsgHumanoidEmailComposeReply"
-	TagHumanoidEmailSetSeen      = "MsgHumanoidEmailSetSeen"
-	TagHumanoidEmailFolders      = "MsgHumanoidEmailFolders"
-	TagHumanoidEmailFoldersReply = "MsgHumanoidEmailFoldersReply"
+	TagHumanoidCreate             = "MsgHumanoidCreate"
+	TagHumanoidDelete             = "MsgHumanoidDelete"
+	TagHumanoidStop               = "MsgHumanoidStop"
+	TagHumanoidContinue           = "MsgHumanoidContinue"
+	TagHumanoidActivate           = "MsgHumanoidActivate"
+	TagHumanoidDeactivate         = "MsgHumanoidDeactivate"
+	TagHumanoidList               = "MsgHumanoidList"
+	TagHumanoidListReply          = "MsgHumanoidListReply"
+	TagHumanoidPrompt             = "MsgHumanoidPrompt"
+	TagHumanoidRegisterPane       = "MsgHumanoidRegisterPane"
+	TagHumanoidUnregisterPane     = "MsgHumanoidUnregisterPane"
+	TagHumanoidChannelStart       = "MsgHumanoidChannelStart"
+	TagHumanoidChannelStop        = "MsgHumanoidChannelStop"
+	TagHumanoidChannelStatus      = "MsgHumanoidChannelStatus"
+	TagHumanoidSetReplyMode       = "MsgHumanoidSetReplyMode"
+	TagHumanoidSetGovernance      = "MsgHumanoidSetGovernance"
+	TagHumanoidGovernanceChanged  = "MsgHumanoidGovernanceChanged"
+	TagHumanoidReplyModeChanged   = "MsgHumanoidReplyModeChanged"
+	TagHumanoidSetProvider        = "MsgHumanoidSetProvider"
+	TagHumanoidInboundMessage     = "MsgHumanoidInboundMessage"
+	TagHumanoidOutboundMessage    = "MsgHumanoidOutboundMessage"
+	TagHumanoidEmailList          = "MsgHumanoidEmailList"
+	TagHumanoidEmailRead          = "MsgHumanoidEmailRead"
+	TagHumanoidEmailListReply     = "MsgHumanoidEmailListReply"
+	TagHumanoidEmailReadReply     = "MsgHumanoidEmailReadReply"
+	TagHumanoidEmailChanged       = "MsgHumanoidEmailChanged"
+	TagHumanoidSetFocus           = "MsgHumanoidSetFocus"
+	TagHumanoidEmailCompose       = "MsgHumanoidEmailCompose"
+	TagHumanoidEmailComposeReply  = "MsgHumanoidEmailComposeReply"
+	TagHumanoidEmailDraftAct      = "MsgHumanoidEmailDraftAct"
+	TagHumanoidEmailDraftActReply = "MsgHumanoidEmailDraftActReply"
+	TagHumanoidEmailSetSeen       = "MsgHumanoidEmailSetSeen"
+	TagHumanoidEmailFolders       = "MsgHumanoidEmailFolders"
+	TagHumanoidEmailFoldersReply  = "MsgHumanoidEmailFoldersReply"
 
 	TagHumanoidEmailSaveAttachment      = "MsgHumanoidEmailSaveAttachment"
 	TagHumanoidEmailSaveAttachmentReply = "MsgHumanoidEmailSaveAttachmentReply"
@@ -539,6 +545,7 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register("MsgTaskWorkspaceReply", "*msg.MsgTaskWorkspaceReply", jsonDecoder[MsgTaskWorkspaceReply]())
 	r.Register(TagDiscoverCodexSession, "*msg.MsgDiscoverCodexSession", jsonDecoder[MsgDiscoverCodexSession]())
 	r.Register(TagResumeNativeAgents, "*msg.MsgResumeNativeAgents", jsonDecoder[MsgResumeNativeAgents]())
+	r.Register(TagPaneLimitRotate, "*msg.MsgPaneLimitRotate", jsonDecoder[MsgPaneLimitRotate]())
 	r.Register(TagPaneProcess, "*msg.MsgPaneProcess", jsonDecoder[MsgPaneProcess]())
 	r.Register(TagPaneSetProvider, "*msg.MsgPaneSetProvider", jsonDecoder[MsgPaneSetProvider]())
 	r.Register(TagLLMPickerOpen, "*msg.MsgLLMPickerOpen", jsonDecoder[MsgLLMPickerOpen]())
@@ -626,6 +633,7 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagPaneHopContent, "*msg.MsgPaneHopContent", jsonDecoder[MsgPaneHopContent]())
 	r.Register(TagPaneHopResume, "*msg.MsgPaneHopResume", jsonDecoder[MsgPaneHopResume]())
 	r.Register(TagPaneHopClear, "*msg.MsgPaneHopClear", jsonDecoder[MsgPaneHopClear]())
+	r.Register(TagPaneVisited, "*msg.MsgPaneVisited", jsonDecoder[MsgPaneVisited]())
 	r.Register(TagTogglePipelineMode, "*msg.MsgTogglePipelineMode", jsonDecoder[MsgTogglePipelineMode]())
 	r.Register(TagTabPipelineEnable, "*msg.MsgTabPipelineEnable", jsonDecoder[MsgTabPipelineEnable]())
 	r.Register(TagTabPipelineDisable, "*msg.MsgTabPipelineDisable", jsonDecoder[MsgTabPipelineDisable]())
@@ -775,6 +783,8 @@ func DefaultCodecRegistry() *CodecRegistry {
 	r.Register(TagHumanoidSetFocus, "*msg.MsgHumanoidSetFocus", jsonDecoder[MsgHumanoidSetFocus]())
 	r.Register(TagHumanoidEmailCompose, "*msg.MsgHumanoidEmailCompose", jsonDecoder[MsgHumanoidEmailCompose]())
 	r.Register(TagHumanoidEmailComposeReply, "*msg.MsgHumanoidEmailComposeReply", jsonDecoder[MsgHumanoidEmailComposeReply]())
+	r.Register(TagHumanoidEmailDraftAct, "*msg.MsgHumanoidEmailDraftAct", jsonDecoder[MsgHumanoidEmailDraftAct]())
+	r.Register(TagHumanoidEmailDraftActReply, "*msg.MsgHumanoidEmailDraftActReply", jsonDecoder[MsgHumanoidEmailDraftActReply]())
 	r.Register(TagHumanoidEmailSetSeen, "*msg.MsgHumanoidEmailSetSeen", jsonDecoder[MsgHumanoidEmailSetSeen]())
 	r.Register(TagHumanoidEmailFolders, "*msg.MsgHumanoidEmailFolders", jsonDecoder[MsgHumanoidEmailFolders]())
 	r.Register(TagHumanoidEmailFoldersReply, "*msg.MsgHumanoidEmailFoldersReply", jsonDecoder[MsgHumanoidEmailFoldersReply]())
@@ -817,8 +827,13 @@ func DefaultCodecRegistry() *CodecRegistry {
 	// Usage history (design 096 H-3)
 	r.Register(TagUsageLedgerDaysRequest, "*msg.MsgUsageLedgerDaysRequest", jsonDecoder[MsgUsageLedgerDaysRequest]())
 	r.Register(TagUsageLedgerDaysReply, "*msg.MsgUsageLedgerDaysReply", jsonDecoder[MsgUsageLedgerDaysReply]())
+	r.Register(TagUsageSpendAlert, "*msg.MsgUsageSpendAlert", jsonDecoder[MsgUsageSpendAlert]())
 	r.Register(TagUsageHistoryRequest, "*msg.MsgUsageHistoryRequest", jsonDecoder[MsgUsageHistoryRequest]())
 	r.Register(TagUsageHistoryReply, "*msg.MsgUsageHistoryReply", jsonDecoder[MsgUsageHistoryReply]())
+
+	// TEAM-INSIGHTS manager page (insights.go)
+	r.Register(TagInsightsRequest, "*msg.MsgInsightsRequest", jsonDecoder[MsgInsightsRequest]())
+	r.Register(TagInsightsReply, "*msg.MsgInsightsReply", jsonDecoder[MsgInsightsReply]())
 
 	return r
 }

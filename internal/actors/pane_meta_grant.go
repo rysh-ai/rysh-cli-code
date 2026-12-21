@@ -35,11 +35,23 @@ func metaKeyReserved(key string) string {
 		return fmt.Sprintf("meta key %q is reserved: the daemon writes it when it starts or adopts an agent (##pane meta may set a valid id)", key)
 	case domain.PaneMetaUsageLimitResume, domain.PaneMetaUsageLimitResumeText:
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##limit resume", key)
+	case domain.PaneMetaUsageLimitRotate, domain.PaneMetaUsageLimitRotateContext:
+		// LIMIT-ROTATE (design 135): which agents a pane may move to is the
+		// driver's choice; an agent must not widen its own list.
+		return fmt.Sprintf("meta key %q is reserved: it is set only by ##limit rotate", key)
+	case domain.PaneMetaUsageLimitRotatedFrom, domain.PaneMetaUsageLimitRotatedSID,
+		domain.PaneMetaUsageLimitRotatedModel, domain.PaneMetaUsageLimitRotatedAt,
+		domain.PaneMetaUsageLimitRotatedReset, domain.PaneMetaUsageLimitRotatedHead:
+		// The session ##limit back resumes; a forged one would resume another.
+		return fmt.Sprintf("meta key %q is reserved: the daemon writes it when it rotates the pane's agent", key)
 	case boatMetaSandbox, boatMetaPane:
 		// BP: the link to the pane's Boat run; an agent must not fake or cut it.
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##boat move", key)
 	case reviewMetaPRURL:
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##review approve", key)
+	case reviewMetaPR:
+		// Design 139 r4 (MED-1): the reviewer mark; cleared, plan-first off would lift the gate.
+		return fmt.Sprintf("meta key %q is reserved: it is set only by ##review pr", key)
 	case metaPaneArchived:
 		// ARCH: archived means hidden and not resumed; only the verb sets it.
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##pane archive", key)
@@ -50,6 +62,12 @@ func metaKeyReserved(key string) string {
 	case courier.MetaCodexAppServer:
 		// N3-CX Codex: the app-server socket the courier steers; same rule.
 		return fmt.Sprintf("meta key %q is reserved: it is set only by ##codex --steerable", key)
+	}
+	if key == domain.PaneMetaUsageLimit || strings.HasPrefix(key, domain.PaneMetaUsageLimit+".") {
+		// USAGE-BAR (security-lead 15459 LOW-2): the limit and the window
+		// reading are the daemon's live view; nobody may fake or hide them.
+		// The two resume keys are matched above and keep their own rule.
+		return fmt.Sprintf("meta key %q is reserved: the daemon writes it from the screen and the CLI's own records", key)
 	}
 	if strings.HasPrefix(key, "meter.") {
 		// SC-E6: the pane's live meter. An agent could otherwise hide its own

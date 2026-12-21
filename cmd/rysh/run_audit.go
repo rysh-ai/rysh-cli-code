@@ -43,6 +43,7 @@ import (
 
 	sharedmsg "github.com/rysh-ai/rysh-cli-shared/msg"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/eval"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/safegit"
@@ -61,7 +62,10 @@ type runAudit struct {
 	Session       string `json:"session"`
 	Skill         string `json:"skill,omitempty"`
 	Provider      string `json:"provider"`
-	Prompt        string `json:"prompt"`
+	// Model is the model the run asked for (design 127, EVAL-CMP), so
+	// `rysh eval compare` can show it; empty for a replay and in older records.
+	Model  string `json:"model,omitempty"`
+	Prompt string `json:"prompt"`
 
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
@@ -89,6 +93,16 @@ type runAudit struct {
 
 	// recordRepo is the base commit for --share; not part of the audit file.
 	recordRepo runRecordRepo
+}
+
+// runAuditModel is the model a run records in its audit (design 127): the
+// effective config model for a live run, empty for a replay, which serves
+// recorded turns and asks no model.
+func runAuditModel(cfg config.Config, replayDir string) string {
+	if replayDir != "" {
+		return ""
+	}
+	return cfg.DefaultModel
 }
 
 // auditToolCall is one observed tool invocation, paired from
@@ -225,6 +239,7 @@ func assembleRunAudit(c *runCollector, opts runOptions, providerName, sessionNam
 		Session:       sessionName,
 		Skill:         opts.SkillName,
 		Provider:      providerName,
+		Model:         opts.AuditModel,
 		Prompt:        opts.Prompt,
 		StartedAt:     startedAt,
 		FinishedAt:    finishedAt,

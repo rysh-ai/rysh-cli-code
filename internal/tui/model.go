@@ -333,6 +333,13 @@ type Model struct {
 	paneLastOutput map[string]time.Time
 	actFrame       int
 	actTicking     bool
+	// FUN-MATRIX (fun_matrix.go): the running ##rysh fun matrix, if any.
+	fun funMatrix
+	// WAIT-SH (wait_sign.go): the revolving-bar and blink step, whether its
+	// ticker is running, and the clock (nil: time.Now; tests set it).
+	waitFrame   int
+	waitTicking bool
+	waitNow     func() time.Time
 	// Raw render-rate cap (see scheduleRawFetch / rawCoalesceFlushMsg).
 	// lastRawFetch is when the TUI last issued a raw-pane VT fetch; rawFetchPending
 	// guards against scheduling more than one trailing flush per coalesce window.

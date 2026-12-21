@@ -70,7 +70,7 @@ func (c *Client) id() json.RawMessage {
 func (c *Client) Initialize(ctx context.Context) error {
 	params := initializeParams{
 		ProtocolVersion: ProtocolVersion,
-		Capabilities:    clientCapabilities{},
+		Capabilities:    clientCapabilities{Extensions: map[string]any{appExtension: map[string]any{"mimeTypes": []string{AppMIMEType}}}},
 		ClientInfo:      implementation{Name: "rysh", Version: clientVersion},
 	}
 	raw, _ := json.Marshal(params)

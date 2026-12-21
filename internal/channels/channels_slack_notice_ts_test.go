@@ -19,6 +19,7 @@ func TestChannelsSlackSendWithIDReturnsPostedTS(t *testing.T) {
 	const bot, app = "xoxb-channels-n1-synthetic", "xapp-channels-n1-synthetic"
 	fake := fakeplatform.NewSlack(bot, app)
 	defer fake.Close()
+	t.Chdir(t.TempDir()) // the adapter keeps its catch-up cursor in .rysh/channel-state
 
 	cfg := channelsSlackCfg(fake.URL())
 	cfg.BotToken, cfg.AppToken = bot, app

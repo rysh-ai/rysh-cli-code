@@ -96,6 +96,28 @@ func (p *PaneActor) syncForegroundProgram(pgid int) {
 		p.publishProcessEvent(ev.event, ev.program, pgid)
 	}
 	p.noteProgramEvents(events)
+	p.noteProgramLayoutDirty()
+}
+
+// programDirtyAfter is how long a program change waits before its
+// ws.layoutDirty. The first change starts the timer and the signal fires
+// programDirtyAfter later; changes inside that window ride on it, so a burst
+// (a loop of short commands) is at most one signal per programDirtyAfter, and
+// the snapshot read on the signal carries the state at that moment.
+const programDirtyAfter = 200 * time.Millisecond
+
+// noteProgramLayoutDirty tells snapshot-driven clients that the pane's program
+// changed. The layout snapshot carries Program, and ?stream=1 clients (the
+// desktop app, the SH-1 share relay, which steers only agent panes) re-read it
+// only on ws.layoutDirty; pane.<id>.process alone never reached them.
+func (p *PaneActor) noteProgramLayoutDirty() {
+	if p.pub == nil || !p.programDirtyPending.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(programDirtyAfter, func() {
+		p.programDirtyPending.Store(false)
+		p.notifyLayoutDirty()
+	})
 }
 
 // programIdent is one identification: the program at pgid whose kernel name

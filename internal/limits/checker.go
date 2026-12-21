@@ -12,6 +12,7 @@ package limits
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -151,6 +152,7 @@ func (c *Checker) FetchLimits() error {
 
 	limits, err := c.doFetchLimits()
 	if err != nil {
+		c.dropIfUnauthorized(err)
 		return err
 	}
 
@@ -260,6 +262,9 @@ func (c *Checker) doFetchLimits() (*ResourceLimits, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, errLimitsUnauthorized
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("fetch limits: HTTP %d: %s", resp.StatusCode, string(body))
@@ -271,6 +276,23 @@ func (c *Checker) doFetchLimits() (*ResourceLimits, error) {
 	}
 
 	return &limits, nil
+}
+
+// errLimitsUnauthorized is a limits fetch the server refused with 401: the
+// key no longer stands for the plan the cache was fetched with.
+var errLimitsUnauthorized = errors.New("fetch limits: HTTP 401: the server does not accept this key")
+
+// dropIfUnauthorized forgets the cached limits after a 401 (PANE-CAP 2,
+// 5c3a1839 3185 RC-C3): a refused key must not go on enforcing its old plan.
+// Any other failure keeps them, so a server blip never lifts a cap.
+func (c *Checker) dropIfUnauthorized(err error) {
+	if !errors.Is(err, errLimitsUnauthorized) {
+		return
+	}
+	c.mu.Lock()
+	c.cached = nil
+	c.lastFetch = time.Now()
+	c.mu.Unlock()
 }
 
 // refreshIfStale checks if the cached limits are stale and refreshes them
@@ -288,6 +310,7 @@ func (c *Checker) refreshIfStale() {
 	go func() {
 		limits, err := c.doFetchLimits()
 		if err != nil {
+			c.dropIfUnauthorized(err)
 			slog.Warn("failed to refresh subscription limits", "err", err)
 			return
 		}

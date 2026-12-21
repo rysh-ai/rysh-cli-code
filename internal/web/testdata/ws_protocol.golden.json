@@ -640,6 +640,14 @@
       ]
     },
     {
+      "action": "ci_send",
+      "params": [
+        "pane_id",
+        "path",
+        "request_id"
+      ]
+    },
+    {
       "action": "clipboard_copy",
       "params": [
         "max_bytes",
@@ -1235,6 +1243,7 @@
         "modifiers",
         "pane_id",
         "profile",
+        "text",
         "url",
         "x",
         "y"

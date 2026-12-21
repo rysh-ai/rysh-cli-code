@@ -14,6 +14,7 @@ import (
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/hooks"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 func TestNativeAgentCommand_ClaudeBridge(t *testing.T) {
@@ -151,6 +152,10 @@ func TestLifecycle_AgentStartAndNeedsYouCheckpoint(t *testing.T) {
 }
 
 func TestLifecycle_HooksFireAndBridgeDedup(t *testing.T) {
+	// Hooks run through bash (hooks.go), and the hook here is `cat`: the
+	// Windows kit has neither, so no hook can fire there (G10 r5).
+	wintest.NeedTool(t, "bash")
+	wintest.NeedTool(t, "cat")
 	seen := filepath.Join(t.TempDir(), "seen")
 	w := hooksWorkspace(t, "checkpoints: off\nhooks:\n  on-needs-you:\n    - run: 'cat >> "+seen+"'\n  on-finish:\n    - run: 'cat >> "+seen+"'\n")
 	w.loadHooks()

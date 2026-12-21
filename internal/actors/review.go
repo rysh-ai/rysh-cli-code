@@ -41,7 +41,15 @@ const (
 	reviewMetaPRURL         = "review.pr_url"
 	reviewMetaApproveState  = "review.approve.state"
 	reviewMetaApproveDetail = "review.approve.detail"
-	reviewTimeout           = 60 * time.Second
+	// STACKED-PR: what a later review needs to stack on this pane's PR, and
+	// the pane this one is stacked on. Under review.approve.*, so reserved
+	// (only approve writes them): an agent cannot point a stack elsewhere.
+	reviewMetaPRNumber   = "review.approve.pr_number"
+	reviewMetaBranch     = "review.approve.branch"
+	reviewMetaRepo       = "review.approve.repo"
+	reviewMetaParentPane = "review.approve.parent_pane"
+
+	reviewTimeout = 60 * time.Second
 	// reviewApproveTimeout bounds approve: a commit, a push and one API call.
 	reviewApproveTimeout = 3 * time.Minute
 
@@ -65,10 +73,14 @@ var reviewWSOps = map[string]bool{
 	// SC-C2: PR status, conflict help, the policy-gated merge and its records.
 	"pr_status": true, "pr_conflicts": true, "conflict_send": true,
 	"merge_plan": true, "merge_approve": true, "merge_records": true,
+	// CI-LOOP: a failed check's log to the agent.
+	"ci_send": true,
+	// STACKED-PR: the panel's stack view (a read of the daemon's stamps).
+	"review_stack": true,
 }
 
 // reviewWSWrites are the web door's writes.
-var reviewWSWrites = map[string]bool{"comment_add": true, "comment_state": true, "comment_delete": true, "review_send": true, "review_approve": true, "review_plan": true, "conflict_send": true, "merge_approve": true}
+var reviewWSWrites = map[string]bool{"comment_add": true, "comment_state": true, "comment_delete": true, "review_send": true, "review_approve": true, "review_plan": true, "conflict_send": true, "merge_approve": true, "ci_send": true}
 
 // reviewService is the one implementation behind both doors.
 type reviewService struct {
@@ -83,9 +95,16 @@ type reviewService struct {
 	approveFn func(ctx context.Context, dir string, base review.Base, opt review.ApproveOptions, planToken string) (review.ApproveResult, error)
 	planFn    func(ctx context.Context, dir string, base review.Base, opt review.ApproveOptions) (review.ApprovePlan, error)
 	stampMeta func(paneID, key, value string)
+	// findPane finds another pane of the workspace (a stack's parent).
+	findPane func(id string) (domain.PaneSnapshot, bool)
+	// listPanes is every pane of the workspace (a merged parent's children).
+	listPanes func() []domain.PaneSnapshot
 	// SC-C2: the merge records, and the merge: rules as on disk now.
 	records    *review.Records
 	mergeRules func() policy.MergeRules
+	// shellRules is the shell verdict on disk now, for the SEC-REVIEW scan of
+	// a merge plan (an added line it denies is a risky command).
+	shellRules func() policy.ShellRules
 	// prWatch polls the PR of a pane a panel read pr_status for, under the
 	// same lease as the diff watch, and tells pr_changed.
 	prWatch *review.Watcher
@@ -95,6 +114,9 @@ type reviewService struct {
 	sending   map[string]bool // panes with a send in flight
 	// tasks is each multi-repo task's last approve (G8).
 	tasks map[string]*taskApproveState
+	// mergedSink takes each PR this daemon merged (TEAM-INSIGHTS,
+	// review_insights.go); nil until the usage ledger is up.
+	mergedSink func(url string, at time.Time)
 }
 
 // reviewParams are an operation's inputs (the WS command's data).
@@ -119,6 +141,8 @@ type reviewParams struct {
 	Branch string `json:"branch,omitempty"`
 	PRBase string `json:"pr_base,omitempty"`
 	Draft  bool   `json:"draft,omitempty"`
+	// ParentPane stacks the PR on that pane's open review (STACKED-PR).
+	ParentPane string `json:"parent_pane,omitempty"`
 	// SC-C2: comment_add's blocking todo; merge_plan/merge_approve's method.
 	Blocking bool   `json:"blocking,omitempty"`
 	Method   string `json:"method,omitempty"`
@@ -127,6 +151,8 @@ type reviewParams struct {
 	// session owner's login (C5-REMOTE).
 	Door  string `json:"door,omitempty"`
 	Login string `json:"login,omitempty"`
+	// ci_send: the failed check run (CI-LOOP).
+	CheckID int64 `json:"check_id,omitempty"`
 }
 
 // reviewPaneDir is where a pane's agent works: an explicit review.dir, else
@@ -286,7 +312,46 @@ func (s *reviewService) send(ctx context.Context, snap *domain.PaneSnapshot, rev
 // (review.Approve), against the pane's review base; the PR URL is stamped on
 // the pane. Callers hold the pane's approve slot (beginApprove).
 func (s *reviewService) approve(ctx context.Context, snap *domain.PaneSnapshot, opt review.ApproveOptions, token string) (review.ApproveResult, error) {
+	return s.approveStack(ctx, snap, opt, token, "")
+}
 
+// withParent fills opt.Parent from the parent pane's own approve stamps
+// (STACKED-PR): its branch, repo and PR number as the daemon wrote them when
+// that pane's PR opened. It returns the parent's pane id ("" stacks on
+// nothing). find looks the pane up (nil: s.findPane, the bus lookup the web
+// door uses; ##review runs on the workspace actor and passes its own).
+func (s *reviewService) withParent(child *domain.PaneSnapshot, parentID string, opt *review.ApproveOptions, find func(string) (domain.PaneSnapshot, bool)) (string, error) {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return "", nil
+	}
+	if find == nil {
+		find = s.findPane
+	}
+	if find == nil {
+		return "", errors.New("review: no parent review lookup here")
+	}
+	ps, ok := find(parentID)
+	if !ok {
+		return "", fmt.Errorf("review: no parent review pane %s", review.Printable(parentID))
+	}
+	if child != nil && ps.ID == child.ID {
+		return "", errors.New("review: a pane cannot be its own parent review")
+	}
+	if isMirrorReviewPane(ps.ID) || isMirrorReviewPane(parentID) {
+		return "", fmt.Errorf("review: pane %s is a mirror of another machine's pane, not a parent review here", shortID(ps.ID))
+	}
+	n, err := strconv.Atoi(ps.Meta[reviewMetaPRNumber])
+	if err != nil || n <= 0 || ps.Meta[reviewMetaBranch] == "" || ps.Meta[reviewMetaRepo] == "" {
+		return "", fmt.Errorf("review: pane %s has no open PR to stack on (approve it first)", shortID(ps.ID))
+	}
+	opt.Parent = &review.ParentReview{Repo: ps.Meta[reviewMetaRepo], Branch: ps.Meta[reviewMetaBranch], PR: n}
+	return ps.ID, nil
+}
+
+// approveStack is approve with the pane its PR is stacked on (parentPane,
+// "" for none), stamped on the pane once the PR is open.
+func (s *reviewService) approveStack(ctx context.Context, snap *domain.PaneSnapshot, opt review.ApproveOptions, token, parentPane string) (review.ApproveResult, error) {
 	if snap == nil {
 		return review.ApproveResult{}, review.ErrPaneGone
 	}
@@ -320,6 +385,10 @@ func (s *reviewService) approve(ctx context.Context, snap *domain.PaneSnapshot, 
 		return res, err
 	}
 	s.stamp(snap.ID, reviewMetaPRURL, res.PR.URL)
+	s.stamp(snap.ID, reviewMetaPRNumber, strconv.Itoa(res.PR.Number))
+	s.stamp(snap.ID, reviewMetaBranch, res.Branch)
+	s.stamp(snap.ID, reviewMetaRepo, res.Repo)
+	s.stamp(snap.ID, reviewMetaParentPane, parentPane)
 	s.stamp(snap.ID, reviewMetaApproveState, "done")
 	s.stamp(snap.ID, reviewMetaApproveDetail, fmt.Sprintf("PR #%d %s", res.PR.Number, res.PR.URL))
 	return res, nil
@@ -352,6 +421,10 @@ func (s *reviewService) endApprove(paneID string) {
 // stamped on the pane (##review status reads it); done, if set, runs at the
 // end.
 func (s *reviewService) approveAsync(snap *domain.PaneSnapshot, opt review.ApproveOptions, token string, done func()) error {
+	return s.approveAsyncStack(snap, opt, token, "", done)
+}
+
+func (s *reviewService) approveAsyncStack(snap *domain.PaneSnapshot, opt review.ApproveOptions, token, parentPane string, done func()) error {
 	if snap == nil {
 		return review.ErrPaneGone
 	}
@@ -368,7 +441,7 @@ func (s *reviewService) approveAsync(snap *domain.PaneSnapshot, opt review.Appro
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), reviewApproveTimeout)
 		defer cancel()
-		_, _ = s.approve(ctx, &cp, opt, token)
+		_, _ = s.approveStack(ctx, &cp, opt, token, parentPane)
 	}()
 	return nil
 }
@@ -474,20 +547,31 @@ func (s *reviewService) webWrite(ctx context.Context, op string, p reviewParams,
 		}
 		return map[string]any{"id": p.ID, "deleted": true}, nil
 	case "review_plan":
-		pl, err := s.plan(ctx, snap, review.ApproveOptions{Title: p.Title, Body: p.Body, Branch: p.Branch, Base: p.PRBase, Draft: p.Draft})
+		opt := review.ApproveOptions{Title: p.Title, Body: p.Body, Branch: p.Branch, Base: p.PRBase, Draft: p.Draft}
+		if _, err := s.withParent(snap, p.ParentPane, &opt, nil); err != nil {
+			return nil, err
+		}
+		pl, err := s.plan(ctx, snap, opt)
 		if err != nil {
 			return nil, err
 		}
 		_, src := reviewPaneDirSource(*snap)
 		return map[string]any{"plan": pl, "dir_source": src}, nil
 	case "review_approve":
+		opt := review.ApproveOptions{Title: p.Title, Body: p.Body, Branch: p.Branch, Base: p.PRBase, Draft: p.Draft}
+		parent, err := s.withParent(snap, p.ParentPane, &opt, nil)
+		if err != nil {
+			return nil, err
+		}
 		if !s.beginApprove(snap.ID) {
 			return nil, errors.New("review: an approve of this pane is already running")
 		}
 		defer s.endApprove(snap.ID)
-		return s.approve(ctx, snap, review.ApproveOptions{Title: p.Title, Body: p.Body, Branch: p.Branch, Base: p.PRBase, Draft: p.Draft}, p.PlanToken)
+		return s.approveStack(ctx, snap, opt, p.PlanToken, parent)
 	case "conflict_send":
 		return s.conflictSend(ctx, snap)
+	case "ci_send":
+		return s.ciSend(ctx, snap, p.CheckID)
 	case "merge_approve":
 		// G3-2 (security-lead ledger 438): a merge is a human act. The web
 		// server lets this op through only from the owner's own app door
@@ -516,6 +600,8 @@ func (s *reviewService) webRead(ctx context.Context, op string, p reviewParams, 
 	switch op {
 	case "pr_status", "pr_conflicts", "merge_plan", "merge_records":
 		return s.prRead(ctx, op, p, snap)
+	case "review_stack":
+		return s.stackView(snap)
 	}
 	var seed string
 	if op == "diff_files" && s.watch != nil && snap != nil {
@@ -572,8 +658,11 @@ func (w *WorkspaceActor) reviewSvc() *reviewService {
 			stampMeta: func(paneID, k, v string) {
 				_ = sendPaneMetaAsDaemon(pub, paneID, k, v)
 			},
+			findPane:   func(id string) (domain.PaneSnapshot, bool) { return findWorkspacePane(pub, id) },
+			listPanes:  func() []domain.PaneSnapshot { return workspacePanes(pub) },
 			records:    review.NewRecords(w.paneKV),
 			mergeRules: mergeRulesFor(w.cfg.RyshDir, w.cfg.Policy.OrgFile, &w.centralPolicySeen),
+			shellRules: shellRulesFor(w.cfg.RyshDir, w.cfg.Policy.OrgFile, &w.centralPolicySeen),
 		}
 		svc := w.review
 		svc.prWatch = review.NewWatcher(func(ctx context.Context, id string) (string, error) {
@@ -658,7 +747,7 @@ func (w *WorkspaceActor) handleReviewCommand(out *strings.Builder, originPane st
 		"##review comments [--pane P] [--path F] [--all] [--json]  read the comments (open ones by default)",
 		"##review resolve|reopen|delete --pane P <id>            change a comment",
 		"##review send --pane P [<id>…]                          send the open comments (or these) to the pane's agent",
-		"##review approve --pane P [--branch B] [--pr-base BASE] [--draft] <title…>  show the plan; with --plan-token T: commit exactly it, push and open the PR",
+		"##review approve --pane P [--branch B] [--pr-base BASE | --parent PANE] [--draft] <title…>  show the plan; with --plan-token T: commit exactly it, push and open the PR (--parent: stack it on that pane's open PR)",
 		"##review status [--pane P]                              the pane's last approve and its PR",
 		"##review <sub> --task <id> …                            the same over a multi-repo task's worktrees (one review; <repo>:<file>:<line>)",
 	}
@@ -813,6 +902,16 @@ func (w *WorkspaceActor) handleReviewCommand(out *strings.Builder, originPane st
 				return
 			}
 			opt := review.ApproveOptions{Title: title, Branch: f.branch, Base: f.prBase, Draft: f.draft}
+			parent, err := svc.withParent(snap, f.parent, &opt, func(ref string) (domain.PaneSnapshot, bool) {
+				if ps := w.paneSnapshotByID(w.resolvePaneID(ref)); ps != nil {
+					return *ps, true
+				}
+				return domain.PaneSnapshot{}, false
+			})
+			if err != nil {
+				fail(err)
+				return
+			}
 			if f.planToken == "" {
 				// No action without a confirmed plan: show it.
 				pl, err := svc.plan(ctx, snap, opt)
@@ -821,12 +920,17 @@ func (w *WorkspaceActor) handleReviewCommand(out *strings.Builder, originPane st
 					return
 				}
 				dir, src := reviewPaneDirSource(*snap)
-				fmt.Fprintf(out, "\n[review] approve plan for pane %s (nothing done yet):\n  dir      %s (from %s)\n  commit   %d changed file(s), %d untracked, on top of %s\n  push     %s -> branch %s\n  PR       %s: %s -> %s\n  plan_token %s\n[review] to do exactly this: ##review approve --pane %s --plan-token %s %s\n",
+				stackLine, parentFlag := "", ""
+				if pl.ParentPR > 0 {
+					stackLine = fmt.Sprintf("  stack    on PR #%d of pane %s\n", pl.ParentPR, shortID(parent))
+					parentFlag = " --parent " + parent
+				}
+				fmt.Fprintf(out, "\n[review] approve plan for pane %s (nothing done yet):\n  dir      %s (from %s)\n  commit   %d changed file(s), %d untracked, on top of %s\n  push     %s -> branch %s\n  PR       %s: %s -> %s\n  plan_token %s\n%s[review] to do exactly this: ##review approve --pane %s%s --plan-token %s %s\n",
 					shortID(target), review.Printable(dir), src, pl.Files, pl.Untracked, shortSHA(pl.Head), review.Printable(pl.PushURL), review.Printable(pl.Branch),
-					review.Printable(pl.Repo), review.Printable(pl.Branch), review.Printable(pl.Base), pl.Token, shortID(target), pl.Token, review.Printable(title))
+					review.Printable(pl.Repo), review.Printable(pl.Branch), review.Printable(pl.Base), pl.Token, stackLine, shortID(target), parentFlag, pl.Token, review.Printable(title))
 				return
 			}
-			if err := svc.approveAsync(snap, opt, f.planToken, nil); err != nil {
+			if err := svc.approveAsyncStack(snap, opt, f.planToken, parent, nil); err != nil {
 				fail(err)
 				return
 			}
@@ -919,6 +1023,7 @@ type reviewFlags struct {
 	pane, base, path, side    string
 	branch, prBase, planToken string
 	task                      string // G8: a multi-repo task's review
+	parent                    string // STACKED-PR: the pane whose review this PR stacks on
 	cursor                    int
 	json, all, draft          bool
 }
@@ -962,6 +1067,9 @@ func parseReviewFlags(args []string) (reviewFlags, []string, error) {
 			i++
 		case "--pr-base":
 			f.prBase, err = val(i, a)
+			i++
+		case "--parent":
+			f.parent, err = val(i, a)
 			i++
 		case "--draft":
 			f.draft = true

@@ -134,6 +134,9 @@ func ansaPaneCwd(p ansaPane) string {
 // wrapper, so it would start that agent unsandboxed. The native resume
 // (`##claude --resume`, the daemon-restart path) re-applies the profile.
 func ansaResumeLine(p ansaPane, agent, sid string) (string, error) {
+	if why := reviewPRPaneRefusal(p, sid, ""); why != "" {
+		return "", fmt.Errorf("%s", why)
+	}
 	if why := claudeHooksRefusal(agent); why != "" {
 		return "", fmt.Errorf("%s", why)
 	}
@@ -372,7 +375,11 @@ func (w *WorkspaceActor) ansaResume(out *strings.Builder, args []string) error {
 	if !ok {
 		return w.ansaUsage(out, "##ansa resume: "+errText)
 	}
-	r := w.ansaRouterFor()
+	return ansaResumeVia(out, w.ansaRouterFor(), fleet)
+}
+
+// ansaResumeVia is ##ansa resume over any router (tests use a fake).
+func ansaResumeVia(out *strings.Builder, r *ansaRouter, fleet string) error {
 	panes, err := r.tr.Panes()
 	if err != nil {
 		return fmt.Errorf("cannot enumerate panes: %v", err)
@@ -410,6 +417,11 @@ func (w *WorkspaceActor) ansaResume(out *strings.Builder, args []string) error {
 		// while codex has no such fallback, because its ids are issued by the
 		// CLI and a pane id names no codex conversation. A codex pane with no
 		// discovered id resumes by `--last`, with its shared-cwd caveat.
+		if why := r.refuseAgent(nativeAgentKind(agent)); why != "" {
+			skipped++
+			fmt.Fprintf(out, "  refused  %s  %s [%s]: %s\n", p.ID, ansaPersona(p), p.fleetRole(), why)
+			continue
+		}
 		sid := nativeAgentSessionID(agent, p.ID, p.meta)
 		// The nudge is the whole point of resume being useful. `claude --resume
 		// <id>` restores the conversation and then SITS IDLE: the kill lost the
@@ -422,7 +434,7 @@ func (w *WorkspaceActor) ansaResume(out *strings.Builder, args []string) error {
 		// and none of the readiness/composer races (F-31/F-35/F-39) that a
 		// post-resume nudge would reopen. The agent has its full history, so
 		// "continue where you left off" is unambiguous to it.
-		cmd, lerr := ansaResumeLine(p, agent, sid)
+		cmd, lerr := r.resumeLine(p, agent, sid)
 		if lerr != nil {
 			fmt.Fprintf(out, "  FAILED   %s  %s [%s]: %v\n", p.ID, ansaPersona(p), p.fleetRole(), lerr)
 			continue

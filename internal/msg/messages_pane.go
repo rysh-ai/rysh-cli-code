@@ -130,7 +130,15 @@ type MsgLaunchClaudeInPane struct {
 	Alias      string `json:"alias"`
 	SessionID  string `json:"session_id"`
 	PromptFile string `json:"prompt_file,omitempty"`
-	Retries    int    `json:"retries"`
+	// PromptOnce removes PromptFile in the same shell line that reads it
+	// (CHAT-TASK c: a chat task's prompt is read once).
+	PromptOnce bool `json:"prompt_once,omitempty"`
+	Retries    int  `json:"retries"`
+
+	// Template is the onboarding template that opened the pane (ONBOARD-2):
+	// once the pane resolves it is marked, so the template's activation word
+	// goes when this launch starts the agent.
+	Template string `json:"template,omitempty"`
 
 	// GivenName and Hidden are applied once the pane resolves, by the same
 	// retry loop that starts claude (design 027 §5.5). They ride along rather
@@ -197,6 +205,16 @@ type MsgDiscoverCodexSession struct {
 // a few hundred milliseconds.
 type MsgResumeNativeAgents struct {
 	Retries int `json:"retries"`
+}
+
+// MsgPaneLimitRotate is a pane's LIMIT-ROTATE nudge (design 135): its usage
+// limit has held for the settle time with nobody typing, and its driver listed
+// agents to continue on. A hint only — ws.inbox is open to any bus client, so
+// the workspace takes the pane id and the limit it names, and re-derives every
+// condition from the pane's own snapshot (S-7).
+type MsgPaneLimitRotate struct {
+	PaneID string `json:"pane_id"`
+	Since  int64  `json:"since"` // unix millis: when the limit was first seen
 }
 
 // MsgPaneProcess announces a change in a pane's FOREGROUND program: a command
@@ -422,6 +440,10 @@ type MsgPaneHopContent struct {
 // When the hop also forked session memory, the prompt continues the forked
 // conversation natively instead of dumping the copied text.
 type MsgPaneHopResume struct{}
+
+// MsgPaneVisited tells a pane the user visited it: it got focus, from the
+// keyboard, a click or the web UI (WAIT-SH-2, design 123 Reset on visit).
+type MsgPaneVisited struct{}
 
 // MsgPaneHopClear clears the stored hopped content from a pane.
 type MsgPaneHopClear struct{}

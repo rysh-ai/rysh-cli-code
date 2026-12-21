@@ -233,3 +233,15 @@ func (w *WorkspaceActor) proxyAdapterLogin(paneID, cli string) string {
 	}
 	return ""
 }
+
+// openCodeProjectBlock is why strict refuses ##opencode in dir, or "": a
+// project config file there sets a provider endpoint (OPENCODE-ADAPTER). The
+// adapter's pin already ranks above it; strict also refuses to start opencode
+// beside a file that tries to point it elsewhere.
+func openCodeProjectBlock(dir string) string {
+	file := proxy.OpenCodeProjectEndpoint(dir)
+	if file == "" {
+		return ""
+	}
+	return "proxy strict mode is on, and " + file + " sets an opencode provider endpoint (baseURL): remove it, or start ##opencode in another directory"
+}

@@ -5,6 +5,7 @@ package actors
 import (
 	"io"
 	"github.com/rysh-ai/rysh-cli-code/internal/web"
+	"strings"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/conpty"
 )
@@ -68,6 +69,25 @@ func planWindowsShell(configured string, interactive bool, base, extras []string
 	}
 	sh, hookEnv := conpty.ShellHook(sh, interactive)
 	argv = append([]string{sh.Path}, sh.Args...)
+	if sh.Kind == conpty.KindWSL {
+		// WSL-PANES: name the pane's own variables in WSLENV, or the shell
+		// and the agent inside WSL would not see them.
+		var names []string
+		for _, kv := range extras {
+			if k, _, ok := strings.Cut(kv, "="); ok {
+				names = append(names, k)
+			}
+		}
+		existing := ""
+		for _, kv := range base {
+			if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "WSLENV") {
+				existing = v
+			}
+		}
+		if e := conpty.WSLEnv(existing, names); e != "" {
+			hookEnv = append(hookEnv, e)
+		}
+	}
 	env = conpty.MergeEnv(base, ryshWebEnv, append(append([]string(nil), extras...), hookEnv...)...)
 	return argv, env, nil
 }

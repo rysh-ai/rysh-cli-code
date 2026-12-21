@@ -232,15 +232,24 @@ const maxTranscribeBody = 24 << 20 // 24 MiB
 // TUI's voice feature uses — so the API key never reaches the page. The reply
 // mirrors the Electron bridge: 200 + {"transcript": ...} or {"error": ...}.
 func (s *Server) handleVoiceTranscribe(c *gin.Context) {
-	// VO-3 (ledger 443): only through the owner's private door, never a shared,
-	// forwarded or tunnelled one.
+	// VO-3 (ledger 443): the owner's private door, never a shared, forwarded or
+	// tunnelled one without a login; VOICE-PANE: or a paired device that holds
+	// control (voice_door.go), within its own rate limit.
 	door := s.voiceDoor
 	if door == nil {
 		door = s.privateDoorOpen
 	}
 	if !door(c.Request) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "voice: transcription is only available on this machine's own rysh window"})
-		return
+		dev, ok := voiceDevice(c)
+		if !ok {
+			c.JSON(http.StatusForbidden, gin.H{"error": "voice: transcription needs this machine's own rysh window or a paired device with the control scope"})
+			return
+		}
+		if !s.voiceLimit.allow(dev.ID, time.Now()) {
+			s.auditRequest(c.Request, dev.ID, "voice_transcribe", "refused", "rate limit")
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "voice: too many recordings from this device; wait a minute"})
+			return
+		}
 	}
 	v := s.voiceSettings()
 	if !v.usable() {
@@ -450,7 +459,7 @@ func (s *Server) handleClientCommand(c *wsClient, action string, data json.RawMe
 	case "clipboard_copy":
 		s.handleClipboardCopy(c, data)
 	case "diff_files", "diff_file", "comment_list", "comment_add", "comment_state", "comment_delete", "review_send", "review_approve", "review_plan",
-		"pr_status", "pr_conflicts", "conflict_send", "merge_plan", "merge_approve", "merge_records":
+		"pr_status", "pr_conflicts", "conflict_send", "merge_plan", "merge_approve", "merge_records", "ci_send":
 		s.handleReview(c, action, data)
 	case "pane_timeline":
 		s.handleTimeline(c, data)

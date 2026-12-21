@@ -18,6 +18,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	approvals.File = func() string { return filepath.Join(dir, "approvals.json") }
+	// No test reaches the real OS keychain (MCP-OAUTH-B).
+	newTokenStore = func() TokenStore { return newMemTokenStore() }
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

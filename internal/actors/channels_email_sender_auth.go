@@ -37,7 +37,7 @@ func (h *HumanoidActor) refuseUnauthenticatedEmail(m *msg.MsgHumanoidInboundMess
 	slog.Warn("humanoid: email sender did not authenticate; not answered",
 		"name", h.name, "message_id", id, "class", class)
 	if h.pairingAllowed("email", m.SenderID) && h.firstEmailAuthNoticeToday(m.SenderID) {
-		h.tellOwnersEmailAuthFailed(id, class)
+		h.tellOwnersEmailAuthFailed(id, class, m.ThreadID)
 	}
 	return true
 }
@@ -59,14 +59,17 @@ func (h *HumanoidActor) firstEmailAuthNoticeToday(sender string) bool {
 	return true
 }
 
-func (h *HumanoidActor) tellOwnersEmailAuthFailed(id, class string) {
+// tellOwnersEmailAuthFailed answers in the refused mail's thread: the email
+// adapter then titles the notice "Re: <its subject>", which keeps the read-only
+// guard's subject tag (no thread = "Re: (no subject)", refused by the guard).
+func (h *HumanoidActor) tellOwnersEmailAuthFailed(id, class, thread string) {
 	adapter, ok := h.adapters["email"]
 	if !ok {
 		return
 	}
 	note := fmt.Sprintf(emailSenderAuthNotice, class, id)
 	for _, owner := range h.contacts["email"].Allowlist {
-		if err := adapter.Send(context.Background(), channels.OutboundMessage{RecipientID: owner, Content: note}); err != nil {
+		if err := adapter.Send(context.Background(), channels.OutboundMessage{RecipientID: owner, Content: note, ThreadID: thread}); err != nil {
 			slog.Warn("humanoid: email sender-auth notice send failed", "name", h.name, "err", err)
 		}
 	}

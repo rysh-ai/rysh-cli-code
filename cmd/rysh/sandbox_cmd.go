@@ -48,6 +48,7 @@ import (
 const sandboxUsage = `usage: rysh sandbox create [--name n] [--size default] [--ssh-key <file.pub>] [--json]
        rysh sandbox list [--include-deleted] [--json]
        rysh sandbox get|stop|resume|delete <id> [--json]
+       rysh sandbox open <id> [--wake] [--no-open]
        rysh sandbox exec <id> [--cwd d] [--timeout s] [--stdin] -- <argv...>
        rysh sandbox cp <local> <id>:<path> | <id>:<path> <local>
        rysh sandbox prompt <id> [--pane p] [--wait s] -- <text>
@@ -57,6 +58,7 @@ const sandboxUsage = `usage: rysh sandbox create [--name n] [--size default] [--
        rysh sandbox create --ssh …   |   rysh sandbox ssh <id> [-- <command…>]
        rysh sandbox port <id> ls | public <port> on|off | url <port>
        rysh sandbox ai <id> block|unblock
+       rysh sandbox share <id> <email|user-id> [--control] | unshare <id> <email|user-id> | shares <id> [--json]
        rysh sandbox screenshot <id> <file.png>
        rysh sandbox fork <id> [--count n]   |   rysh sandbox create --from-snapshot <snap>
        rysh sandbox snapshot create <id> <name> | ls | rm <snap>
@@ -89,6 +91,7 @@ type sandboxArgs struct {
 	Version                                                int      // env get --version, resume --version
 	IncludeDeleted                                         bool     // list --include-deleted
 	ClaudeSignin                                           bool     // create --claude-signin (C1-SUB)
+	Wake, NoOpen                                           bool     // open --wake, --no-open (SM-1)
 }
 
 // extractRepeatedFlag removes every "--name v" / "--name=v" and returns the
@@ -193,6 +196,11 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 	rest, a.Control = extractBoolFlag(rest, "--control")
 	rest, a.IncludeDeleted = extractBoolFlag(rest, "--include-deleted")
 	rest, a.ClaudeSignin = extractBoolFlag(rest, "--claude-signin")
+	rest, a.Wake = extractBoolFlag(rest, "--wake")
+	rest, a.NoOpen = extractBoolFlag(rest, "--no-open")
+	if (a.Wake || a.NoOpen) && a.Sub != "open" {
+		return a, usage
+	}
 	var count string
 	rest, count = extractStringFlag(rest, "--count")
 	rest, a.Snapshot = extractStringFlag(rest, "--from-snapshot")
@@ -344,6 +352,15 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 			return a, usage
 		}
 		a.ID, a.AIOp = rest[0], rest[1]
+	case "share", "unshare":
+		if len(rest) != 2 || hasTail || (a.Control && a.Sub == "unshare") {
+			return a, usage
+		}
+		a.ID, a.Name = rest[0], rest[1]
+	case "shares":
+		if err := needID(); err != nil || hasTail {
+			return a, usage
+		}
 	case "port":
 		if len(rest) < 2 || hasTail {
 			return a, usage
@@ -371,7 +388,7 @@ func parseSandboxArgs(args []string) (sandboxArgs, error) {
 		default:
 			return a, usage
 		}
-	case "get", "stop", "resume", "delete", "events", "interrupt":
+	case "get", "stop", "resume", "delete", "events", "interrupt", "open":
 		if err := needID(); err != nil || hasTail {
 			return a, usage
 		}
@@ -458,7 +475,12 @@ var sandboxEventsPause = 500 * time.Millisecond
 var (
 	sandboxPollEvery = 5 * time.Second
 	sandboxWaitMax   = 10 * time.Minute
+	// sandboxSessionWaitMax bounds the wait for the work session (SM-1 C-3).
+	sandboxSessionWaitMax = 3 * time.Minute
 )
+
+// sandboxOpener opens a link in the local browser (a var for tests).
+var sandboxOpener = openInBrowser
 
 // waitSandboxUp waits on the server's state after a create or resume: until
 // the sandbox runs, fails, or sandboxWaitMax passes (a dev boot takes ~2.5
@@ -580,7 +602,23 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 				return 1, fmt.Errorf("sandbox %s was created but its ssh key could not be saved: %w", sb.ID, err)
 			}
 		}
-		printSandbox(stdout, sb, a.JSON)
+		openURL := ""
+		var up bool
+		if sb, up = waitWorkSession(ctx, c, sb, stderr); up {
+			openURL = sandboxOpenURL(c, sb.ID)
+		}
+		if a.JSON {
+			b, _ := json.Marshal(struct {
+				hosted.Sandbox
+				OpenURL string `json:"open_url"`
+			}{sb, openURL})
+			fmt.Fprintln(stdout, string(b))
+		} else {
+			printSandbox(stdout, sb, false)
+			if openURL != "" {
+				fmt.Fprintf(stdout, "Open it from your phone: the rysh app or rysh.ai, My sessions (signed in as you).\nLink: %s\n", openURL)
+			}
+		}
 		if a.ClaudeSignin && !a.JSON {
 			fmt.Fprint(stderr, claudeSigninSteps(sb.ID, a.SSH || a.SSHKey != ""))
 		}
@@ -591,6 +629,9 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 		}
 		for _, sb := range l {
 			printSandbox(stdout, sb, a.JSON)
+			if !a.JSON && sb.State == "suspended" {
+				fmt.Fprintln(stderr, asleepLine(sb.ID))
+			}
 		}
 	case "get", "stop", "resume", "delete":
 		f := map[string]func(context.Context, string) (hosted.Sandbox, error){
@@ -615,8 +656,14 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			if sb.State != "running" {
 				return 1, nil
 			}
+			sb, _ = waitWorkSession(ctx, c, sb, stderr)
 		}
 		printSandbox(stdout, sb, a.JSON)
+		if a.Sub == "get" && !a.JSON && sb.State == "suspended" {
+			fmt.Fprintln(stderr, asleepLine(sb.ID))
+		}
+	case "open":
+		return sandboxOpen(ctx, c, a, stdout, stderr)
 	case "exec":
 		r := hosted.SandboxExecRequest{Argv: a.Argv, Cwd: a.Cwd, TimeoutSeconds: a.Timeout}
 		if a.Stdin {
@@ -696,6 +743,8 @@ func sandboxDo(ctx context.Context, c *hosted.Client, a sandboxArgs, stdin io.Re
 			argv = append(append(argv, "--"), a.Argv...)
 		}
 		return sandboxRunSSH(argv)
+	case "share", "unshare", "shares":
+		return sandboxShareDo(ctx, c, a, stdout, stderr)
 	case "port":
 		switch a.PortOp {
 		case "ls":

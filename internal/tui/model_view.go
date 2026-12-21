@@ -313,7 +313,7 @@ func (m Model) renderBody() string {
 						break
 					}
 				}
-				rendered := injectBorderTitle(style.Render(panel), title, true, m.activePaneBorderColor(), fsWidth, rightLabel)
+				rendered := m.paintFunMatrix(m.paintWaitSign(injectBorderTitle(style.Render(panel), title, true, m.activePaneBorderColor(), fsWidth, rightLabel), pane, borderTitleStyle(true)), title, pane, borderTitleStyle(true))
 				return m.withTabColumn(lipgloss.NewStyle().Padding(0, 1).Render(rendered))
 			}
 		}
@@ -406,9 +406,9 @@ func (m Model) renderBody() string {
 				if laneName == "" {
 					laneName = "no-pipeline"
 				}
-				renderedPanes = append(renderedPanes, injectBorderTitle(style.Render(panel), title, isActive, m.activePaneBorderColor(), colWidth, laneName))
+				renderedPanes = append(renderedPanes, m.paintFunMatrix(m.paintWaitSign(injectBorderTitle(style.Render(panel), title, isActive, m.activePaneBorderColor(), colWidth, laneName), pane, borderTitleStyle(isActive)), title, pane, borderTitleStyle(isActive)))
 			} else {
-				renderedPanes = append(renderedPanes, injectBorderTitle(style.Render(panel), title, isActive, m.activePaneBorderColor(), colWidth))
+				renderedPanes = append(renderedPanes, m.paintFunMatrix(m.paintWaitSign(injectBorderTitle(style.Render(panel), title, isActive, m.activePaneBorderColor(), colWidth), pane, borderTitleStyle(isActive)), title, pane, borderTitleStyle(isActive)))
 			}
 		}
 		renderedCols[c] = lipgloss.JoinVertical(lipgloss.Left, renderedPanes...)
@@ -700,10 +700,9 @@ func injectBorderTitle(rendered, title string, isActive bool, activeColor lipglo
 	// active pane is emphasised with bold; inactive titles are dimmed with
 	// faint — both relative to the terminal's own foreground.
 	borderColor := inactiveBorderColor
-	tSt := lipgloss.NewStyle().Faint(true)
+	tSt := borderTitleStyle(isActive)
 	if isActive {
 		borderColor = activeColor
-		tSt = lipgloss.NewStyle().Bold(true)
 	}
 	bSt := lipgloss.NewStyle().Foreground(borderColor)
 
@@ -763,6 +762,15 @@ func injectBorderTitle(rendered, title string, isActive bool, activeColor lipglo
 	sb.WriteString(bSt.Render("╮"))
 
 	return sb.String() + rest
+}
+
+// borderTitleStyle is the left title's text style: bold on the active pane,
+// faint elsewhere, both relative to the terminal's own foreground.
+func borderTitleStyle(isActive bool) lipgloss.Style {
+	if isActive {
+		return lipgloss.NewStyle().Bold(true)
+	}
+	return lipgloss.NewStyle().Faint(true)
 }
 
 // autoNameWidth is the width to which the auto-generated name segment is first
@@ -833,6 +841,10 @@ func (m Model) paneBorderTitle(pane domain.PaneSnapshot) string {
 // built, so a collapsed pane can animate exactly the runes it shows (TUI-ACT).
 func (m Model) paneBorderTitleAuto(pane domain.PaneSnapshot, autoName string) string {
 	modeLabel := fixedWidthDots(m.paneModeTitleLabel(pane.ID), modeNameWidth)
+	if l, _, _, ok := m.paneWaitLabel(pane); ok {
+		// WAIT-SH: the wait sign takes the mode segment (wait_sign.go).
+		modeLabel = l + strings.Repeat(" ", max(0, modeNameWidth-len([]rune(l))))
+	}
 	var base string
 	if pane.GivenName != "" {
 		base = fmt.Sprintf("%s | %s | %s", autoName, modeLabel, pane.GivenName)
@@ -842,6 +854,13 @@ func (m Model) paneBorderTitleAuto(pane domain.PaneSnapshot, autoName string) st
 	// Design 066: a sandboxed agent pane carries its profile in the title.
 	if p := strings.TrimSpace(pane.Meta["agent.sandbox"]); p != "" {
 		base += " | [sbx:" + p + "]"
+	}
+	// USAGE-BAR (design 129): a limit hit or the subscription window reading.
+	if u := paneUsageLabel(pane.Meta, time.Now(), time.Local); u != "" {
+		base += " | " + u
+	}
+	if a := m.paneArrowLabel(pane); a != "" {
+		base += " | " + a
 	}
 	if pane.StackTotal > 1 {
 		index := pane.StackPosition + 1
@@ -862,7 +881,7 @@ func (m Model) renderCollapsedStackPane(pane domain.PaneSnapshot, colWidth int) 
 	// shows; the given name and the real names are untouched.
 	autoName := fixedWidthAutoName(pane.Title)
 	letter := -1 // rune index of the moving capital in label, painted green
-	if m.paneShowsActivity(pane, time.Now()) {
+	if m.paneShowsActivity(pane, time.Now()) && !m.funMatrixOn(pane.ID) {
 		letter = activityLetter(autoName, m.actFrame)
 		autoName = activityName(autoName, m.actFrame)
 	}
@@ -903,7 +922,8 @@ func (m Model) renderCollapsedStackPane(pane domain.PaneSnapshot, colWidth int) 
 			lipgloss.NewStyle().Foreground(activityLetterColor).Render(string(r[letter])) +
 			titleStyle.Render(string(r[letter+1:]))
 	}
-	return dashStyle.Render("──") + title + dashStyle.Render(strings.Repeat("─", trailingDashes))
+	line := m.paintWaitSign(dashStyle.Render("──")+title+dashStyle.Render(strings.Repeat("─", trailingDashes)), pane, titleStyle)
+	return m.paintFunMatrix(line, label, pane, titleStyle)
 }
 
 // paneMetaText builds the meta/header line shown at the top of a pane's text

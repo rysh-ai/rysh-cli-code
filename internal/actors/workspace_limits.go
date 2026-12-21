@@ -22,6 +22,20 @@ import (
 // Called once from Started. When this workspace's upstream is disabled (or
 // misconfigured) the checker stays nil and no limits are enforced.
 func (w *WorkspaceActor) initLimitChecker(ctx actor.Context) {
+	w.startLimitChecker(ctx.Self(), ctx.ActorSystem())
+}
+
+// rebuildLimitChecker replaces the checker after the running session's
+// upstream URL or key changed (##upstream connect / login, PANE-CAP 2): the
+// one built at start holds the old key's plan, or none at all.
+func (w *WorkspaceActor) rebuildLimitChecker() {
+	w.limitChecker = nil
+	w.startLimitChecker(w.selfPID, w.actorSystem)
+}
+
+// startLimitChecker builds the checker from w.cfg.Upstream and fetches its
+// limits in the background; a failure is sent to self when there is one.
+func (w *WorkspaceActor) startLimitChecker(self *actor.PID, system *actor.ActorSystem) {
 	if !w.cfg.Upstream.Enabled {
 		return
 	}
@@ -43,13 +57,13 @@ func (w *WorkspaceActor) initLimitChecker(ctx actor.Context) {
 	// (never actor state). On failure it sends a message back so the actor can
 	// surface the error from within its mailbox.
 	checker := w.limitChecker
-	self := ctx.Self()
-	system := ctx.ActorSystem()
 	wsName := w.workspaceName
 	go func() {
 		if err := checker.FetchLimits(); err != nil {
 			slog.Warn("subscription limits fetch failed", "workspace", wsName, "err", err)
-			system.Root.Send(self, &limitsFetchErrorMsg{err: err.Error()})
+			if system != nil && self != nil {
+				system.Root.Send(self, &limitsFetchErrorMsg{err: err.Error()})
+			}
 		}
 	}()
 }
@@ -93,10 +107,19 @@ func (w *WorkspaceActor) emitLimitError(err error) {
 
 // initResourceCounts calculates the initial resource counts from the current
 // actor state. Called after restore from KV or bootstrap.
+//
+// A restored tab is counted from the layout it was restored from: asked for a
+// snapshot right after its spawn, a tab busy restoring many panes can miss the
+// timeout, and counting it as 0 let a 99-pane session pass for 31 against the
+// plan's pane limit (PANE-CAP, 2026-12-15).
 func (w *WorkspaceActor) initResourceCounts() {
 	w.resCounts.panes = 0
 
 	for _, info := range w.tabs {
+		if info.restored {
+			w.resCounts.panes += info.restoredPanes
+			continue
+		}
 		tabSnap := w.queryTabSnapshot(info.id)
 		if tabSnap == nil {
 			continue

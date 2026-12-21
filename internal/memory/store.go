@@ -5,10 +5,12 @@
 // <RyshDir>/memory/entries/. The folder is the file form — a user can read,
 // edit, add or delete entries by hand, and rysh re-reads it.
 //
-// Memory is local and per workspace. Nothing here uploads or syncs anything;
-// the store drops a .gitignore so a git push does not carry it either. The one
-// place an entry leaves the machine is the prompt to the model the user chose
-// (InjectionBlock).
+// Memory is local and per workspace. Nothing in this store uploads or syncs
+// anything; the store drops a .gitignore so a git push does not carry it
+// either. The one place an entry leaves the machine is the prompt to the model
+// the user chose (InjectionBlock). The opt-in team scope (team.go, design 010
+// §3b) is separate: only an entry a person adds with --team is sent, scrubbed,
+// to the workspace's own rysh server.
 //
 // Credential-shaped text is refused on write and withheld on read
 // (CredentialShaped), because a hand-edited file can hold anything.

@@ -43,7 +43,7 @@ func TestProcessNameResolvesARealProcess(t *testing.T) {
 	// passed on macOS and could never pass in CI. It went unnoticed because CI
 	// was disabled while already red (2026-08-08 to 2026-08-15).
 	const want = "ryshprocname"
-	dir := t.TempDir()
+	dir := keptFixtureDir(t)
 	bin := filepath.Join(dir, want)
 	buildSleeper(t, bin)
 
@@ -54,6 +54,13 @@ func TestProcessNameResolvesARealProcess(t *testing.T) {
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() {
+		// GK-ACTORS: a stand-in gone before this stop was killed by something
+		// else, so the checks above proved nothing; it is not signalled.
+		if err := standInGone(pid, bin); err != nil {
+			_ = cmd.Wait()
+			t.Errorf("%v; exit: %v", err, cmd.ProcessState)
+			return
+		}
 		_ = syscall.Kill(-processPgid(pid), syscall.SIGKILL)
 		_ = cmd.Wait()
 	})
@@ -125,6 +132,13 @@ func TestForegroundCLIResolvesAVersionNamedClaude(t *testing.T) {
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() {
+		// GK-ACTORS: a stand-in gone before this stop was killed by something
+		// else, so the checks above proved nothing; it is not signalled.
+		if err := standInGone(pid, link); err != nil {
+			_ = cmd.Wait()
+			t.Errorf("%v; exit: %v", err, cmd.ProcessState)
+			return
+		}
 		_ = syscall.Kill(-processPgid(pid), syscall.SIGKILL)
 		_ = cmd.Wait()
 	})
@@ -158,7 +172,7 @@ func TestForegroundCLIResolvesAVersionNamedClaude(t *testing.T) {
 // program is its own name, and that name has no profile — which is what keeps
 // strict away from it (F-13).
 func TestForegroundCLIOfAnUnknownProgramIsNotAKnownCLI(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "ryshbuildjob")
+	bin := filepath.Join(keptFixtureDir(t), "ryshbuildjob")
 	buildSleeper(t, bin)
 	cmd := exec.Command(bin, "60")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -167,6 +181,13 @@ func TestForegroundCLIOfAnUnknownProgramIsNotAKnownCLI(t *testing.T) {
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() {
+		// GK-ACTORS: a stand-in gone before this stop was killed by something
+		// else, so the checks above proved nothing; it is not signalled.
+		if err := standInGone(pid, bin); err != nil {
+			_ = cmd.Wait()
+			t.Errorf("%v; exit: %v", err, cmd.ProcessState)
+			return
+		}
 		_ = syscall.Kill(-processPgid(pid), syscall.SIGKILL)
 		_ = cmd.Wait()
 	})

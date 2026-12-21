@@ -34,7 +34,7 @@ var (
 
 // Code is the reply code for err ("" for nil, "error" for anything else).
 func Code(err error) string {
-	for _, e := range []error{ErrNotARepo, ErrPathOutsideRepo, ErrNotInDiff, ErrTooLarge, ErrStale, ErrBadBase, ErrPaneGone, ErrNoWorktree, ErrNoPR, ErrNoToken, ErrGitHub, ErrGateClosed} {
+	for _, e := range []error{ErrNotARepo, ErrPathOutsideRepo, ErrNotInDiff, ErrTooLarge, ErrStale, ErrBadBase, ErrPaneGone, ErrNoWorktree, ErrNoPR, ErrNoToken, ErrGitHub, ErrGateClosed, ErrMaxTries, ErrNoCheck} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}

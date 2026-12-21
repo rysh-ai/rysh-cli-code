@@ -20,6 +20,7 @@ type fakeSession struct {
 	tabs     []domain.TabSnapshot
 	subjects []string
 	dirty    func(interface{})
+	fns      map[string]func(interface{}) // every exact subscription
 	requests int
 }
 
@@ -50,6 +51,10 @@ func (f *fakeSession) SubscribeExact(subject string, fn func(interface{})) (func
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.subjects = append(f.subjects, subject)
+	if f.fns == nil {
+		f.fns = map[string]func(interface{}){}
+	}
+	f.fns[subject] = fn
 	if subject == msg.T("ws", "layoutDirty") {
 		f.dirty = fn
 	}

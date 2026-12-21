@@ -3,6 +3,7 @@
 package actors
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asynkron/protoactor-go/actor"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 
@@ -398,4 +400,101 @@ func (u *UpstreamShareActor) subscribeRouteProbe() {
 		}
 		return map[string]string{"tag": routeprobe.Tag(key, u.sessionName, nonce)}
 	})
+}
+
+// WEB-FULL a (out/t3w-relay/design-webfull-a.md): the web app rysh.ai serves
+// for this session share sends its API calls to the server, which asks the
+// host on ws.<W>.share.<id>.api (the server's alone: rysh-server
+// serverOnlySubject) with the caller it took from the bearer. The host's web
+// server answers them (web.ServeRelay: registrant only, allow-list, audit).
+
+// relayAPITimeout bounds one relayed call on the host (a diff read included).
+const relayAPITimeout = 10 * time.Second
+
+// relayAPIInFlight caps relayed calls running at once on one share.
+const relayAPIInFlight = 4
+
+// subscribeRelayAPI answers .api on a session share's current connection.
+func (u *UpstreamShareActor) subscribeRelayAPI() {
+	if u.remoteNC == nil || u.entityType != selfShareEntityType {
+		return
+	}
+	if u.relaySub != nil {
+		_ = u.relaySub.Unsubscribe()
+		u.relaySub = nil
+	}
+	if u.relaySlots == nil {
+		u.relaySlots = make(chan struct{}, relayAPIInFlight)
+	}
+	subject := fmt.Sprintf("ws.%s.share.%s.api", u.workspace, u.shareID)
+	sub, err := u.remoteNC.Subscribe(subject, func(m *nats.Msg) {
+		if m.Reply == "" {
+			return
+		}
+		select {
+		case u.relaySlots <- struct{}{}:
+		default:
+			u.respondRelay(m, web.RelayResponse{Status: 429, Error: "too many calls in flight; retry when one answers"})
+			return
+		}
+		go func() {
+			defer func() { <-u.relaySlots }()
+			u.respondRelay(m, u.serveRelayAPI(m.Data))
+		}()
+	})
+	if err != nil {
+		slog.Warn("upstream-share: subscribe relay api failed", "shareID", u.shareID, "err", err)
+		return
+	}
+	u.relaySub = sub
+}
+
+// serveRelayAPI decodes one .api request and has the web server answer it.
+func (u *UpstreamShareActor) serveRelayAPI(data []byte) web.RelayResponse {
+	if len(data) > 2*web.RelayMaxBody {
+		return web.RelayResponse{Status: 413, Error: "the call is too large"}
+	}
+	var env struct {
+		Sender  string           `json:"sender"`
+		Request web.RelayRequest `json:"request"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return web.RelayResponse{Status: 400, Error: "malformed relay call"}
+	}
+	var srv *web.Server
+	if u.relayWeb != nil {
+		srv = u.relayWeb()
+	}
+	if srv == nil {
+		return web.RelayResponse{ID: env.Request.ID, Status: 503, Error: "the rysh web app is not running on this computer (##rysh web start)"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayAPITimeout)
+	defer cancel()
+	return srv.ServeRelay(ctx, web.RelayCaller{Sender: env.Sender, Registrant: u.myRelayID(), ShareID: u.shareID, RyshDir: u.ryshDir}, env.Request)
+}
+
+func (u *UpstreamShareActor) respondRelay(m *nats.Msg, res web.RelayResponse) {
+	if out, err := json.Marshal(res); err == nil {
+		_ = m.Respond(out)
+	}
+}
+
+// relayWebQuery asks the workspace, in-process, for its web server.
+type relayWebQuery struct{}
+
+// relayWebAnswer is the workspace's web server (nil = not running).
+type relayWebAnswer struct{ srv *web.Server }
+
+// relayWebOf returns a lookup of the workspace's current web server.
+func relayWebOf(sys *actor.ActorSystem, wsPID *actor.PID) func() *web.Server {
+	return func() *web.Server {
+		res, err := sys.Root.RequestFuture(wsPID, &relayWebQuery{}, 2*time.Second).Result()
+		if err != nil {
+			return nil
+		}
+		if a, ok := res.(*relayWebAnswer); ok {
+			return a.srv
+		}
+		return nil
+	}
 }

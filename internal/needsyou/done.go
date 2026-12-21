@@ -23,6 +23,9 @@ import (
 const (
 	EventNeedsYou = "needs_you"
 	EventDone     = "done"
+	EventDigest   = "digest"
+	// EventHealth is an AGENT-HEALTH raise (health.go): stuck, loop or idle.
+	EventHealth = "health"
 
 	ReasonDone   = "done"   // the run ended normally
 	ReasonFailed = "failed" // the pane's status went to "error"
@@ -72,6 +75,7 @@ type DoneWatcher struct {
 	after, cooldown time.Duration
 	busySince       map[string]time.Time
 	lastAlert       map[string]time.Time
+	rules           *rules // notify.rules; nil = none (rules.go)
 }
 
 // NewDoneWatcher alerts for runs of at least after (0 = off), at most once per
@@ -83,7 +87,7 @@ func NewDoneWatcher(after, cooldown time.Duration) *DoneWatcher {
 
 // Observe takes every pane now and returns the runs that just finished.
 func (w *DoneWatcher) Observe(now time.Time, panes []PaneState) []Done {
-	if w.after <= 0 {
+	if w.after <= 0 && !w.rules.anyFires(TriggerTestsFailed) {
 		return nil
 	}
 	seen := make(map[string]bool, len(panes))
@@ -102,17 +106,27 @@ func (w *DoneWatcher) Observe(now time.Time, panes []PaneState) []Done {
 		}
 		delete(w.busySince, p.ID)
 		ran := now.Sub(since)
-		if ran < w.after || p.NeedsYou {
+		if p.NeedsYou {
 			continue
+		}
+		reason := ReasonDone
+		if p.Status == "error" {
+			reason = ReasonFailed
+		}
+		r := w.rules.match(p.Name)
+		// tests_failed: a failed run of a matching pane, however short and
+		// whatever done_after says.
+		testsFailed := r != nil && reason == ReasonFailed && r.fires(TriggerTestsFailed)
+		if !testsFailed && (w.after <= 0 || ran < w.after) {
+			continue
+		}
+		if r != nil && r.holds(now, w.rules.loc, reason) {
+			continue // a finished run in quiet hours is dropped, like one in the cooldown
 		}
 		if last, ok := w.lastAlert[p.ID]; ok && now.Sub(last) < w.cooldown {
 			continue
 		}
 		w.lastAlert[p.ID] = now
-		reason := ReasonDone
-		if p.Status == "error" {
-			reason = ReasonFailed
-		}
 		out = append(out, Done{ID: p.ID, Name: p.Name, Reason: reason, Ran: ran})
 	}
 	for id := range w.busySince {

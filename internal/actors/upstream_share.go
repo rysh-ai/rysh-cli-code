@@ -26,6 +26,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/localonly"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/upstream"
+	"github.com/rysh-ai/rysh-cli-code/internal/web"
 )
 
 // forgeOpRunner runs a forge-registered operation by name. Implemented by
@@ -154,6 +155,13 @@ type UpstreamShareActor struct {
 	routeKey   []byte
 	probeSubs  []*nats.Subscription
 
+	// WEB-FULL a: relayWeb is the workspace's web server for relayed web-app
+	// calls on .api (nil = none running); relaySub answers them, relaySlots
+	// bounds how many run at once.
+	relayWeb   func() *web.Server
+	relaySub   *nats.Subscription
+	relaySlots chan struct{}
+
 	// Actor identity for sending messages from nats.go callbacks to the actor thread.
 	selfPID     *actor.PID
 	actorSystem *actor.ActorSystem
@@ -167,6 +175,10 @@ type UpstreamShareActor struct {
 	// metrics holds lightweight atomic raw-forward counters (Tier 0). Written from
 	// the actor thread and the flusher goroutine; read by metricsLoop.
 	metrics shareMetrics
+
+	// dial opens the upstream connection; nil = nats.Connect (tests use an
+	// in-process broker).
+	dial func(url string, opts ...nats.Option) (*nats.Conn, error)
 }
 
 // shareMetrics holds lock-free counters describing the raw-forward pipeline, so a
@@ -381,6 +393,7 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 		// merged topics — subscribing to both would double-forward.
 		for _, paneID := range u.paneIDs {
 			u.subscribePaneConversation(paneID)
+			u.subscribePaneApprovals(paneID) // CHROME b A1
 			// Subscribe to memory topics for sharing summarized context.
 			for _, mode := range []string{"ai", "email", "slack", "chatbot"} {
 				sub := msg.T("pane", paneID, "memory", mode)
@@ -422,7 +435,6 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 		// Use SendPaneRyshOutput so the message appears in the rysh output
 		// buffer (the user just ran ##share, so they are viewing rysh output).
 		if u.connected {
-			u.registerShare()
 			go u.heartbeatLoop()
 			for _, paneID := range u.paneIDs {
 				_ = u.pub.SendPaneRyshOutput(paneID,
@@ -551,7 +563,6 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 			"shareID", u.shareID, "entityID", u.entityID)
 		u.connectRemote()
 		if u.connected {
-			u.registerShare()
 			u.subscribeFileBrowse()
 			u.publishRemoteStatus("connected")
 			u.forwardRestrictionsToRemote()
@@ -611,6 +622,10 @@ func (u *UpstreamShareActor) Receive(ctx actor.Context) {
 	// entity id, so multi-pane shares attribute chat/ai/rysh to the right pane.
 	case *forwardConvMsg:
 		u.forwardPerModeWithMeta(m.Mode, m.PaneID, u.entityAlias, m.Source, m.Role, m.Content)
+
+	// CHROME b A1: a shared pane's approval request/resolved, payload built in the NATS callback.
+	case *forwardApprovalMsg:
+		u.forwardApprovalToRemote(m.Payload)
 
 	// Memory entry forwarding (Phase 3).
 	case *msg.MsgMemoryAppend:
@@ -779,7 +794,13 @@ func (u *UpstreamShareActor) connectRemote() {
 		u.connected = false
 		return
 	}
-	nc, err := nats.Connect(wsURL, opts...)
+	dial := u.dial
+	if dial == nil {
+		// A call, not the bare func value: the SC-E9 outbound inventory
+		// (internal/localonly/guard_test.go) finds this dial only by that call.
+		dial = func(url string, opts ...nats.Option) (*nats.Conn, error) { return nats.Connect(url, opts...) }
+	}
+	nc, err := dial(wsURL, opts...)
 	if err != nil {
 		slog.Error("upstream-share: connect failed",
 			"shareID", u.shareID, "url", wsURL, "err", err)
@@ -793,6 +814,12 @@ func (u *UpstreamShareActor) connectRemote() {
 	// Flush()). startFlusher stops any prior flusher first, so it is safe across
 	// fresh reconnects that create a new *nats.Conn.
 	u.startFlusher(nc)
+
+	// SHARE-REG-1: register first and wait for the server's ok. The proxy
+	// refuses a SUB on the owner-only leaves (.fs, .buffer, .command,
+	// .comment) until the share has a registrant, and says so only
+	// asynchronously, so a share that subscribed first answered nothing.
+	u.registerShare()
 
 	// In control mode, subscribe to the remote command subject.
 	if u.mode == "control" {
@@ -809,6 +836,7 @@ func (u *UpstreamShareActor) connectRemote() {
 	u.subscribeBufferRequests()
 	u.subscribeServerStop()
 	u.subscribeRouteProbe()
+	u.subscribeRelayAPI()
 
 	// Answer .fs file-browse requests for the life of the connection. File
 	// browsing is always enabled; AllowAbsolute (from restrictions) only widens
@@ -872,6 +900,10 @@ func (u *UpstreamShareActor) disconnectRemote() {
 		_ = sub.Unsubscribe()
 	}
 	u.probeSubs = nil
+	if u.relaySub != nil {
+		_ = u.relaySub.Unsubscribe()
+		u.relaySub = nil
+	}
 	if u.remoteNC != nil {
 		u.publishRemoteStatus("disconnected")
 		_ = u.remoteNC.Drain()
@@ -1432,6 +1464,9 @@ func (u *UpstreamShareActor) collectEntityPanes(snap domain.WorkspaceSnapshot) [
 	return panes
 }
 
+// registerReplyWait bounds the wait for the server's share.register reply.
+const registerReplyWait = 3 * time.Second
+
 // registerShare sends a share registration message to the upstream server.
 func (u *UpstreamShareActor) registerShare() {
 	if u.remoteNC == nil || !u.connected {
@@ -1461,11 +1496,27 @@ func (u *UpstreamShareActor) registerShare() {
 		return
 	}
 
-	if err := u.remoteNC.Publish(subject, data); err != nil {
+	// A request, so the caller subscribes the owner-only leaves only after the
+	// server has recorded the registrant (SHARE-REG-1). An older server sends
+	// no reply: after registerReplyWait the share goes on as before.
+	reply, err := u.remoteNC.Request(subject, data, registerReplyWait)
+	switch {
+	case err == nil:
+		var r struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if json.Unmarshal(reply.Data, &r) != nil || r.Status != "ok" {
+			slog.Warn("upstream-share: register refused",
+				"shareID", u.shareID, "error", r.Error)
+		}
+	case errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrTimeout):
+		slog.Info("upstream-share: register not acknowledged",
+			"shareID", u.shareID, "err", err)
+	default:
 		slog.Warn("upstream-share: register failed",
 			"shareID", u.shareID, "err", err)
 	}
-	_ = u.remoteNC.Flush() // Force immediate delivery so the server sees the share before subscribers query
 
 	// Forged-API sharing (Task 2 phase 2a): co-publish the shareable operation
 	// specs whenever the share (re)registers, so a (re)joining subscriber gets them.
@@ -2669,6 +2720,7 @@ func (u *UpstreamShareActor) reconcileMirrorPaneSubscriptions(paneIDs []string) 
 		// attributed to this pane id. Previously dynamic mirror panes only got
 		// raw/mode, so non-shell modes never streamed for shared tabs.
 		u.subscribePaneConversation(id)
+		u.subscribePaneApprovals(id) // CHROME b A1
 		u.subscribedPanes[id] = true
 		// NOTE: we deliberately do NOT append to u.paneIDs here. That slice is read
 		// from the remote-command nats.go callback goroutine (handleRemoteCommand),

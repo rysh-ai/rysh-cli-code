@@ -99,3 +99,108 @@ func TestConductorScriptAndErrorNameTheInvokedBinary(t *testing.T) {
 		t.Errorf("no-workspaces error must name ry, got %v", err)
 	}
 }
+
+// --- IMPORT-PACK (0.2.26): Conductor polish, CM-3 / CM-6 / CM-8 -------------
+
+func changeData(p *Plan, path string) (Change, bool) {
+	for _, c := range p.Changes("") {
+		if c.Path == path {
+			return c, true
+		}
+	}
+	return Change{}, false
+}
+
+// CM-8: a worktree outside Conductor's folders is named in a note, not
+// skipped silently.
+func TestConductorWorktreeOutsideFoldersNoted(t *testing.T) {
+	p, err := ParseConductor(conductorFixture(t), fixtureHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasNote(p, "$HOME/other-worktrees/shop-hotfix") || !hasNote(p, "outside Conductor's workspace folders") {
+		t.Errorf("notes = %q", p.Notes)
+	}
+	if hasNote(p, "$HOME/src/shop is outside") {
+		t.Error("the main checkout is not a workspace and needs no note")
+	}
+}
+
+// CM-3: run in the repository, the setup script becomes the workspace setup
+// that rysh runs in each new task workspace, named in .rysh/workspace.yaml.
+func TestConductorSetupToWorkspaceYAML(t *testing.T) {
+	in := conductorFixture(t)
+	in.SetupHere = true
+	p, err := ParseConductor(in, fixtureHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, ok := changeData(p, ConductorSetupScript)
+	if !ok || sc.Mode != 0o755 || !strings.Contains(string(sc.Data), "\npnpm install\n") {
+		t.Fatalf("setup script change = %+v (ok %v)\n%s", sc, ok, sc.Data)
+	}
+	for _, want := range []string{`CONDUCTOR_ROOT_PATH="${RYSH_ROOT_PATH:-}"`, `CONDUCTOR_WORKSPACE_PATH="${RYSH_WORKSPACE_PATH:-$PWD}"`, "CONDUCTOR_IS_LOCAL=1"} {
+		if !strings.Contains(string(sc.Data), want) {
+			t.Errorf("setup script lacks %q:\n%s", want, sc.Data)
+		}
+	}
+	wy, ok := changeData(p, ".rysh/workspace.yaml")
+	if !ok || !strings.Contains(string(wy.Data), "setup: "+ConductorSetupScript) {
+		t.Errorf("workspace.yaml change = %q (ok %v)", wy.Data, ok)
+	}
+	if p.Setup == nil || !p.Setup.Written || p.Setup.Commands[0].Command != "pnpm install" {
+		t.Errorf("preview setup = %+v", p.Setup)
+	}
+	if !hasNote(p, "archive script") {
+		t.Error("archive stays a note")
+	}
+}
+
+func TestConductorSetupKeepsAnExistingWorkspaceYAML(t *testing.T) {
+	in := conductorFixture(t)
+	in.SetupHere = true
+	in.WorkspaceYAML = []byte("setup: scripts/mine.sh\n")
+	p, err := ParseConductor(in, fixtureHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := changeData(p, ".rysh/workspace.yaml"); ok {
+		t.Error("an existing workspace.yaml is never changed")
+	}
+	if !hasNote(p, "setup: "+ConductorSetupScript) {
+		t.Errorf("the note must give the line to add, notes = %q", p.Notes)
+	}
+}
+
+// Not run in the repository: nothing about setup is written (as t3code).
+func TestConductorSetupNotWrittenElsewhere(t *testing.T) {
+	p, err := ParseConductor(conductorFixture(t), fixtureHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := changeData(p, ConductorSetupScript); ok {
+		t.Error("setup written from outside the repository")
+	}
+}
+
+// CM-6: settings and no local workspaces (a fresh clone) still import the
+// setup script; with no setup either, it is the error it was.
+func TestConductorSettingsWithoutWorkspaces(t *testing.T) {
+	in := conductorFixture(t)
+	in.Worktrees = []byte("worktree /fixture-home/src/shop\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n")
+	in.SetupHere = true
+	p, err := ParseConductor(in, fixtureHome)
+	if err != nil {
+		t.Fatalf("settings without workspaces must import the setup, got %v", err)
+	}
+	if len(p.Tabs) != 0 {
+		t.Errorf("no workspaces, so no tabs: %+v", p.Tabs)
+	}
+	if _, ok := changeData(p, ConductorSetupScript); !ok || !hasNote(p, "no Conductor workspaces") {
+		t.Errorf("changes %v notes %q", p.changePaths(), p.Notes)
+	}
+	in.Settings = []byte("[scripts]\nrun = \"make dev\"\n")
+	if _, err := ParseConductor(in, fixtureHome); err == nil {
+		t.Error("no workspaces and no setup script must still refuse")
+	}
+}

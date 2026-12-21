@@ -76,6 +76,8 @@ type Plan struct {
 	Policy  *PolicyPlan `json:"policy,omitempty"`  // rules added to .rysh/policy.yaml
 	Notes   []string    `json:"notes,omitempty"`
 	Setup   *SetupPlan  `json:"setup,omitempty"` // a workspace setup script (t3code)
+	Tasks   []TaskItem  `json:"tasks,omitempty"` // task board items (vibe-kanban)
+	Rules   []RuleItem  `json:"rules,omitempty"` // agent rules written to AGENTS.md (cursor)
 
 	mcpExisting []json.RawMessage // .rysh/mcp.json entries kept as they are
 	extra       []Change          // other files a source writes (t3code: the workspace setup)
@@ -169,6 +171,23 @@ func (p *Plan) Render(rw func(string) string) string {
 			}
 		}
 		b.WriteString("  Start commands are not run now: they run when you run the generated script.\n")
+	}
+	if len(p.Tasks) > 0 {
+		fmt.Fprintf(&b, "\nTasks: %d to add to the session's task board (each opens as an open task)\n", len(p.Tasks))
+		for _, k := range p.Tasks {
+			fmt.Fprintf(&b, "  %-10s %q", k.Status, k.Title)
+			if k.Project != "" {
+				fmt.Fprintf(&b, "  (project %q)", k.Project)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("  Nothing is added now: run the generated script in the session that should get them.\n")
+	}
+	if len(p.Rules) > 0 {
+		fmt.Fprintf(&b, "\nAgent rules: %d into the marked rysh import section of %s (the rest of the file is kept)\n", len(p.Rules), AgentsFile)
+		for _, r := range p.Rules {
+			fmt.Fprintf(&b, "  %s  applies: %s\n", r.Source, r.Applies)
+		}
 	}
 	if len(p.MCP) > 0 {
 		fmt.Fprintf(&b, "\nMCP servers: %d to add to .rysh/mcp.json (each gated: requires_approval)\n", len(p.MCP))
@@ -272,6 +291,9 @@ func (p *Plan) Changes(root string) []Change {
 	var out []Change
 	if len(p.Tabs) > 0 {
 		out = append(out, Change{Path: p.scriptPath(), Data: []byte(Script(p))})
+	}
+	if len(p.Tasks) > 0 {
+		out = append(out, Change{Path: p.scriptPath(), Data: []byte(TaskScript(p))})
 	}
 	if len(p.MCP) > 0 {
 		out = append(out, Change{Path: ".rysh/mcp.json", Data: p.mcpStore()})

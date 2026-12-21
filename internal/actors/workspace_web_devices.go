@@ -22,7 +22,7 @@ func (w *WorkspaceActor) syncWebRemoteRules() {
 		return
 	}
 	r := w.policy.RemoteRules()
-	w.webServer.SetRemoteRules(web.RemoteRules{RequireDeviceApproval: r.RequireDeviceApproval, MaxScope: r.MaxScope})
+	w.webServer.SetRemoteRules(web.RemoteRules{RequireDeviceApproval: r.RequireDeviceApproval, MaxScope: r.MaxScope, LAN: r.LANAllowed()})
 	// Design 120 S2: browser.port_forward (a broken policy forwards nothing).
 	w.webServer.SetPortForward(w.policy.BrowserRules().PortForward)
 }

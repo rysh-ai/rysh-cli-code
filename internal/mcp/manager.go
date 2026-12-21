@@ -39,6 +39,7 @@ type Manager struct {
 	registry   *sharedtools.ToolRegistry
 	workDir    string
 	httpClient *http.Client
+	tokens     TokenStore // MCP-OAUTH-B tokens (the OS keychain; tests swap newTokenStore)
 
 	mu      sync.Mutex
 	servers map[string]*serverState
@@ -49,6 +50,8 @@ type Manager struct {
 	scopeTargets map[string]*sharedtools.ToolRegistry
 
 	storeMu sync.Mutex // serializes .rysh/mcp.json read-modify-write
+
+	apps appOpens // MCP-APPS: the open app ids, each bound to its server
 
 	// Heartbeat lifecycle (follow-up 6b). When stopHeartbeat is non-nil
 	// the heartbeat goroutine is running; Close() / RemoveServer cleanup
@@ -121,6 +124,7 @@ type registeredTool struct {
 	remote      string // tool name on the server (used in tools/call)
 	registered  string // prefixed/sanitized name in the registry
 	description string
+	ui          string // MCP-APPS: the tool's ui:// resource, or ""
 }
 
 // ServerStatus is a snapshot of one server for `##mcp list`.
@@ -149,6 +153,7 @@ func NewManager(registry *sharedtools.ToolRegistry, workDir string) *Manager {
 		registry:     registry,
 		workDir:      workDir,
 		httpClient:   &http.Client{}, // no client timeout; per-request ctx bounds calls
+		tokens:       newTokenStore(),
 		servers:      make(map[string]*serverState),
 		scopeTargets: make(map[string]*sharedtools.ToolRegistry),
 	}
@@ -636,7 +641,13 @@ func (m *Manager) connect(ctx context.Context, def ServerDef) (int, error) {
 		}
 		tr = st
 	case TransportHTTP:
-		tr = newHTTPTransport(def.Name, def.URL, def.Headers, m.httpClient)
+		ht := newHTTPTransport(def.Name, def.URL, def.Headers, m.httpClient)
+		// MCP-OAUTH-B: a server with no Authorization header of its own may
+		// want an OAuth sign-in; its token comes from the token store.
+		if !hasAuthHeader(def.Headers) && m.tokens != nil {
+			ht.withAuth(newOAuthAuth(m.tokens, def.URL, m.oauthHTTPClient()))
+		}
+		tr = ht
 	default:
 		return 0, fmt.Errorf("unknown transport %q", def.Transport)
 	}
@@ -738,7 +749,7 @@ func (m *Manager) registerTools(def ServerDef, client *Client, discovered []Tool
 			},
 		}
 		reg.Register(finalName, exec)
-		registered = append(registered, registeredTool{remote: t.Name, registered: finalName, description: t.Description})
+		registered = append(registered, registeredTool{remote: t.Name, registered: finalName, description: t.Description, ui: t.UIResource()})
 	}
 	return registered
 }

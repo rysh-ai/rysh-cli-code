@@ -57,10 +57,21 @@ type PR struct {
 
 // ApproveOptions are approve's inputs: the PR title (also the commit
 // message), its body, the branch to push (default: the current one), the PR
-// base (default: the review base without its remote), and draft.
+// base (default: the review base without its remote), draft, and the parent
+// review to stack on (STACKED-PR): its branch becomes the PR base.
 type ApproveOptions struct {
 	Title, Body, Branch, Base string
 	Draft                     bool
+	Parent                    *ParentReview
+}
+
+// ParentReview is an open review a PR is stacked on: the repository and
+// branch its PR was opened from, and that PR's number. The daemon fills it
+// from the parent pane's own approve stamps, never from the caller.
+type ParentReview struct {
+	Repo   string `json:"repo"`
+	Branch string `json:"branch"`
+	PR     int    `json:"pr"`
 }
 
 // ApproveResult is what approve did.
@@ -77,6 +88,8 @@ type ApproveResult struct {
 	DirSource string `json:"dir_source,omitempty"`
 	// Pushed is true once the push succeeded (a later PR failure keeps it).
 	Pushed bool `json:"pushed,omitempty"`
+	// ParentPR is the PR this one is stacked on (0: none).
+	ParentPR int `json:"parent_pr,omitempty"`
 }
 
 // pushTransports re-allow, for the push only, the transports a GitHub
@@ -96,6 +109,7 @@ type ApprovePlan struct {
 	Head      string `json:"head"` // HEAD the commit's parent will be
 	Files     int    `json:"files"`
 	Untracked int    `json:"untracked"`
+	ParentPR  int    `json:"parent_pr,omitempty"` // the PR it is stacked on (0: none)
 	Token     string `json:"plan_token"`
 }
 
@@ -421,7 +435,7 @@ func ApproveCommit(ctx context.Context, dir string, base Base, opt ApproveOption
 		local = p.Branch
 	}
 	st := Staged{dir: dir, p: p, opt: opt}
-	st.Result = ApproveResult{Remote: p.Remote, Branch: p.Branch, Base: p.Base, Repo: p.Repo}
+	st.Result = ApproveResult{Remote: p.Remote, Branch: p.Branch, Base: p.Base, Repo: p.Repo, ParentPR: p.ParentPR}
 	st.Result.Commit, st.Result.Committed, err = commitTree(ctx, p.r, local, msg, func(tree string) error {
 		cs, err := p.r.treeChanges(ctx, base, tree)
 		if err != nil {
@@ -445,7 +459,16 @@ func (st Staged) Publish(ctx context.Context) (ApproveResult, error) {
 		return res, err
 	}
 	res.Pushed = true
+	body := st.opt.Body
+	if st.p.ParentPR > 0 {
+		// The reviewer of a stacked PR sees what it sits on.
+		line := fmt.Sprintf("Stacked on #%d.", st.p.ParentPR)
+		if b := strings.TrimRight(body, " \t\r\n"); b != "" {
+			line = b + "\n\n" + line
+		}
+		body = line
+	}
 	var err error
-	res.PR, err = OpenPR(ctx, st.p.api, st.p.token, st.p.owner, st.p.name, PRRequest{Title: oneLine(st.opt.Title), Head: st.p.Branch, Base: st.p.Base, Body: st.opt.Body, Draft: st.opt.Draft})
+	res.PR, err = OpenPR(ctx, st.p.api, st.p.token, st.p.owner, st.p.name, PRRequest{Title: oneLine(st.opt.Title), Head: st.p.Branch, Base: st.p.Base, Body: body, Draft: st.opt.Draft})
 	return res, err
 }

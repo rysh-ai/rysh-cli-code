@@ -12,6 +12,8 @@ package main
 //	rysh import claude [file]                  Claude Code permissions -> policy.yaml (stricter only)
 //	rysh import conductor [repo] [--workspaces DIR]  local Conductor workspaces (git worktrees)
 //	rysh import t3code [repo] [--workspaces DIR]     a repository's t3.json (T3 Code) and its worktrees
+//	rysh import vibe-kanban [rows.json] [--project NAME]  Vibe Kanban tasks -> a ##task add script
+//	rysh import cursor                         Cursor rules -> AGENTS.md section, .cursor/mcp.json -> .rysh/mcp.json
 //	  [--apply | --dry-run] [--json] [--dir DIR]
 //	rysh import --undo [--force] [--dir DIR]   restore the files the last import changed
 //
@@ -28,6 +30,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,12 +42,15 @@ import (
 )
 
 // importDeps are the import's only links to the machine: the home directory
-// (to show paths as $HOME/…), the tmux client and git (read-only: rev-parse
-// and worktree list, run in dir). Tests replace all three.
+// (to show paths as $HOME/…), the tmux client, git (read-only: rev-parse
+// and worktree list, run in dir) and sqlite3 (read-only, one fixed query of
+// Vibe Kanban's database). Tests replace all four.
 type importDeps struct {
 	home string
 	tmux func(args []string) (string, error)
 	git  func(dir string, args []string) (string, error)
+	// sqlite runs `sqlite3 -readonly -json db query` (design 065 IMPORT-PACK).
+	sqlite func(db, query string) (string, error)
 }
 
 func defaultImportDeps() importDeps {
@@ -72,6 +79,17 @@ func defaultImportDeps() importDeps {
 			}
 			return string(out), nil
 		},
+		sqlite: func(db, query string) (string, error) {
+			out, err := exec.Command("sqlite3", "-readonly", "-json", db, query).Output()
+			if err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+					return "", fmt.Errorf("sqlite3: %s", strings.TrimSpace(string(ee.Stderr)))
+				}
+				return "", fmt.Errorf("sqlite3 (needed to read Vibe Kanban's database; or pass an export file): %w", err)
+			}
+			return string(out), nil
+		},
 	}
 }
 
@@ -87,6 +105,8 @@ const importUsage = `usage: rysh import tmux [file] [--session NAME] [--apply|--
        rysh import claude [settings.json] [--apply|--dry-run] [--json] [--dir DIR]
        rysh import conductor [repo-dir] [--workspaces DIR] [--apply|--dry-run] [--json] [--dir DIR]
        rysh import t3code [repo-dir] [--workspaces DIR] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import vibe-kanban [rows.json] [--project NAME] [--apply|--dry-run] [--json] [--dir DIR]
+       rysh import cursor [--apply|--dry-run] [--json] [--dir DIR]
        rysh import --undo [--force] [--dir DIR]`
 
 func runImport(args []string, out io.Writer, deps importDeps) error {
@@ -94,7 +114,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 		apply, asJSON, undo, force bool
 		dryRun                     bool
 		session, dir, arrangement  string
-		workspaces                 string
+		workspaces, project        string
 		pos                        []string
 	)
 	for i := 0; i < len(args); i++ {
@@ -110,7 +130,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 			undo = true
 		case "--force":
 			force = true
-		case "--session", "--dir", "--arrangement", "--workspaces":
+		case "--session", "--dir", "--arrangement", "--workspaces", "--project":
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s needs a value\n%s", a, progname.Rewrite(importUsage))
 			}
@@ -121,6 +141,8 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 				arrangement = args[i+1]
 			case "--workspaces":
 				workspaces = args[i+1]
+			case "--project":
+				project = args[i+1]
 			default:
 				dir = args[i+1]
 			}
@@ -172,7 +194,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 		return errors.New(progname.Rewrite(importUsage))
 	}
 
-	plan, err := buildImportPlan(root, pos, session, arrangement, workspaces, deps)
+	plan, err := buildImportPlan(root, pos, session, arrangement, workspaces, project, deps)
 	if err != nil {
 		return err
 	}
@@ -199,7 +221,9 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 	fmt.Fprintf(out, "imported from %s (backup: %s; undo with: %s)\n", plan.Source, m.Dir, progname.Rewrite("rysh import --undo"))
 	for _, c := range changes {
 		fmt.Fprintf(out, "  wrote %s\n", c.Path)
-		if strings.HasSuffix(c.Path, ".rysh") {
+		if strings.HasSuffix(c.Path, ".rysh") && len(plan.Tasks) > 0 {
+			fmt.Fprintf(out, "  add the tasks inside your session with: %s\n", progname.Rewrite("rysh script "+c.Path))
+		} else if strings.HasSuffix(c.Path, ".rysh") {
 			fmt.Fprintf(out, "  build the layout inside your session with: %s\n", progname.Rewrite("rysh script "+c.Path))
 		}
 	}
@@ -210,7 +234,7 @@ func runImport(args []string, out io.Writer, deps importDeps) error {
 }
 
 // buildImportPlan reads the source named by pos[0].
-func buildImportPlan(root string, pos []string, session, arrangement, workspaces string, deps importDeps) (*importer.Plan, error) {
+func buildImportPlan(root string, pos []string, session, arrangement, workspaces, project string, deps importDeps) (*importer.Plan, error) {
 	source := pos[0]
 	if len(pos) > 2 {
 		return nil, fmt.Errorf("too many arguments\n%s", progname.Rewrite(importUsage))
@@ -224,6 +248,9 @@ func buildImportPlan(root string, pos []string, session, arrangement, workspaces
 			return nil, fmt.Errorf("rysh import %s needs a file\n%s", source, progname.Rewrite(importUsage))
 		}
 		return os.ReadFile(file)
+	}
+	if project != "" && source != "vibe-kanban" {
+		return nil, errors.New("--project applies to vibe-kanban only")
 	}
 	if arrangement != "" && source != "iterm2" {
 		return nil, errors.New("--arrangement applies to iterm2 only")
@@ -335,6 +362,19 @@ func buildImportPlan(root string, pos []string, session, arrangement, workspaces
 		if cerr != nil {
 			return nil, cerr
 		}
+		// CM-3: the setup script is written only into the repository itself.
+		if in.SetupHere = sameDir(root, in.Root); in.SetupHere {
+			data, rerr := os.ReadFile(filepath.Join(in.Root, filepath.FromSlash(workspacecfg.File)))
+			switch {
+			case rerr == nil:
+				if data == nil {
+					data = []byte{}
+				}
+				in.WorkspaceYAML = data
+			case !os.IsNotExist(rerr):
+				return nil, rerr
+			}
+		}
 		plan, err = importer.ParseConductor(in, deps.home)
 	case "t3code":
 		if file == "" {
@@ -345,8 +385,34 @@ func buildImportPlan(root string, pos []string, session, arrangement, workspaces
 			return nil, terr
 		}
 		plan, err = importer.ParseT3Code(in, deps.home)
+	case "vibe-kanban":
+		var rows []byte
+		label := ""
+		if file != "" {
+			if rows, err = os.ReadFile(file); err != nil {
+				return nil, err
+			}
+			label = importDisplayPath(file, deps.home)
+		} else {
+			db := vibeKanbanDB(deps.home)
+			out, serr := deps.sqlite(db, importer.VibeKanbanQuery)
+			if serr != nil {
+				return nil, fmt.Errorf("%s: %w", importDisplayPath(db, deps.home), serr)
+			}
+			rows, label = []byte(out), importDisplayPath(db, deps.home)
+		}
+		plan, err = importer.ParseVibeKanban(rows, label, project)
+	case "cursor":
+		if file != "" {
+			return nil, errors.New(progname.Rewrite("rysh import cursor takes no file; it reads .cursor/ in the project (--dir)"))
+		}
+		in, cerr := cursorInput(root)
+		if cerr != nil {
+			return nil, cerr
+		}
+		plan, err = importer.ParseCursor(in)
 	default:
-		return nil, fmt.Errorf("unknown import source %q (have: tmux, zellij, warp, iterm2, mcp, claude, conductor, t3code)\n%s", source, progname.Rewrite(importUsage))
+		return nil, fmt.Errorf("unknown import source %q (have: tmux, zellij, warp, iterm2, mcp, claude, conductor, t3code, vibe-kanban, cursor)\n%s", source, progname.Rewrite(importUsage))
 	}
 	return plan, err
 }
@@ -475,4 +541,71 @@ func importDisplayPath(file, home string) string {
 		return "$HOME/" + filepath.ToSlash(strings.TrimPrefix(file, home+string(filepath.Separator)))
 	}
 	return file
+}
+
+// vibeKanbanDB is Vibe Kanban's database: db.sqlite in its data directory,
+// ProjectDirs::from("ai", "bloop", "vibe-kanban").data_dir(). Only this file
+// is read; credentials.json beside it never is.
+func vibeKanbanDB(home string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "ai.bloop.vibe-kanban", "db.sqlite")
+	case "windows":
+		if d := os.Getenv("APPDATA"); d != "" {
+			return filepath.Join(d, "bloop", "vibe-kanban", "data", "db.sqlite")
+		}
+	}
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" && filepath.IsAbs(d) {
+		return filepath.Join(d, "vibe-kanban", "db.sqlite")
+	}
+	return filepath.Join(home, ".local", "share", "vibe-kanban", "db.sqlite")
+}
+
+// cursorInput reads a project's Cursor setup: .cursor/rules/*.mdc (sorted),
+// .cursorrules, .cursor/mcp.json, and the files they are merged into. Rule
+// files that are links or not regular files are skipped with an error.
+func cursorInput(root string) (importer.CursorInput, error) {
+	var in importer.CursorInput
+	read := func(rel string) ([]byte, error) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		fi, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file (a link or a folder); not read", rel)
+		}
+		return os.ReadFile(p)
+	}
+	mdc, err := filepath.Glob(filepath.Join(root, ".cursor", "rules", "*.mdc"))
+	if err != nil {
+		return in, err
+	}
+	sort.Strings(mdc)
+	rels := []string{}
+	for _, m := range mdc {
+		rel, _ := filepath.Rel(root, m)
+		rels = append(rels, filepath.ToSlash(rel))
+	}
+	for _, rel := range append(rels, ".cursorrules") {
+		data, err := read(rel)
+		if err != nil {
+			return in, err
+		}
+		if data != nil {
+			in.Rules = append(in.Rules, importer.NamedFile{Label: rel, Data: data})
+		}
+	}
+	if in.MCP, err = read(".cursor/mcp.json"); err != nil {
+		return in, err
+	}
+	in.MCPLabel = ".cursor/mcp.json"
+	if in.MCPExisting, err = read(".rysh/mcp.json"); err != nil {
+		return in, err
+	}
+	in.AgentsMD, err = read(importer.AgentsFile)
+	return in, err
 }

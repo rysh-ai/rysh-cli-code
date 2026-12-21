@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // A fake process table: pane p1's shell 100 runs a dev server (110) whose
@@ -51,17 +53,23 @@ func TestOwnedListsOnlyPaneOwnedListeners(t *testing.T) {
 
 // The scan runs tools only by their fixed paths: no PATH lookup, and a tool
 // that is not configured fails the scan instead of falling back.
+//
+// The tools are fakes, so their paths need only be absolute on this host:
+// wintest.AbsPath keeps the unix literals on unix and makes them C:\ paths on
+// Windows, where "/bin/ps" is not absolute and the scan rightly fails closed
+// (G10 Windows run).
 func TestScanUsesFixedToolPathsAndFailsClosed(t *testing.T) {
+	ps, lsof := wintest.AbsPath("/bin/ps"), wintest.AbsPath("/usr/sbin/lsof")
 	var ran []string
 	tools := Tools{
-		PS:   "/bin/ps",
-		Lsof: "/usr/sbin/lsof",
+		PS:   ps,
+		Lsof: lsof,
 		Run: func(path string, args ...string) ([]byte, error) {
 			ran = append(ran, path+" "+strings.Join(args, " "))
 			switch path {
-			case "/bin/ps":
+			case ps:
 				return []byte("    1     0 launchd\n  100     1 zsh\n  110   100 /usr/local/bin/node server.js\n  900     1 postgres\n"), nil
-			case "/usr/sbin/lsof":
+			case lsof:
 				return []byte("p110\nf20\nn127.0.0.1:5173\nf21\nn[::1]:5173\np900\nf3\nn127.0.0.1:5432\n"), nil
 			}
 			return nil, errors.New("unexpected tool " + path)
@@ -74,15 +82,15 @@ func TestScanUsesFixedToolPathsAndFailsClosed(t *testing.T) {
 	if len(got) != 1 || got[0].Port != 5173 || got[0].Pane != "p1" || got[0].PID != 110 {
 		t.Fatalf("Scan = %+v, want one row p1:5173 pid 110", got)
 	}
-	if len(ran) != 2 || !strings.HasPrefix(ran[1], "/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -a -p ") ||
+	if len(ran) != 2 || !strings.HasPrefix(ran[1], lsof+" -nP -iTCP -sTCP:LISTEN -a -p ") ||
 		!strings.Contains(ran[1], "100") || !strings.Contains(ran[1], "110") || strings.Contains(ran[1], "900") {
 		t.Fatalf("tools run = %q, want ps then lsof limited to the pane tree", ran)
 	}
 
 	for _, bad := range []Tools{
-		{PS: "", Lsof: "/usr/sbin/lsof", Run: tools.Run},
-		{PS: "ps", Lsof: "/usr/sbin/lsof", Run: tools.Run},
-		{PS: "/bin/ps", Run: tools.Run},
+		{PS: "", Lsof: lsof, Run: tools.Run},
+		{PS: "ps", Lsof: lsof, Run: tools.Run},
+		{PS: ps, Run: tools.Run},
 	} {
 		if _, err := bad.Scan(map[string]int{"p1": 100}); err == nil {
 			t.Errorf("Scan with tools %+v succeeded, want a closed failure", bad)
@@ -91,7 +99,7 @@ func TestScanUsesFixedToolPathsAndFailsClosed(t *testing.T) {
 	// lsof exits 1 when nothing listens: that is an empty list, not an error.
 	quiet := tools
 	quiet.Run = func(path string, args ...string) ([]byte, error) {
-		if path == "/bin/ps" {
+		if path == ps {
 			return tools.Run(path, args...)
 		}
 		return nil, errors.New("exit status 1")
@@ -133,7 +141,7 @@ func TestScanProcMatchesSocketInodes(t *testing.T) {
 		}
 	}
 	tools := Tools{
-		PS:      "/bin/ps",
+		PS:      wintest.AbsPath("/bin/ps"), // a fake: absolute on this host, see above
 		ProcDir: root,
 		Run: func(path string, args ...string) ([]byte, error) {
 			return []byte("  100     1 bash\n  110   100 python3\n  900     1 postgres\n"), nil

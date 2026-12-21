@@ -46,17 +46,25 @@ func (w *WorkspaceActor) handleUpstreamConnect(out io.Writer, args []string) {
 		return
 	}
 
+	w.applyUpstreamKey(o, "connect", url, apiKey)
+}
+
+// applyUpstreamKey is the shared tail of ##upstream connect and ##upstream
+// login (PHONE-SIGNIN CC-1): probe the key against url, store it, write the
+// config, apply it to the running session. It returns false when nothing was
+// applied.
+func (w *WorkspaceActor) applyUpstreamKey(o ryshOut, verb, url, apiKey string) bool {
 	// Resolve the workspace from the key BEFORE touching the config. A
 	// half-written [upstream] block is worse than no command at all: the next
 	// start would come up "enabled" against a server that rejected us.
 	probe := config.UpstreamConfig{URL: url, APIKey: apiKey}
 	info, err := upstream.FetchWorkspaceInfo(probe)
 	if err != nil {
-		o.Header("upstream connect failed")
+		o.Header("upstream %s failed", verb)
 		o.Row("  %v", err)
 		o.Row("  nothing was written to rysh.config.yaml")
-		w.failRysh("upstream connect: %v", err)
-		return
+		w.failRysh("upstream %s: %v", verb, err)
+		return false
 	}
 
 	// The key goes into the secrets tier beside the config and the YAML gets
@@ -65,16 +73,16 @@ func (w *WorkspaceActor) handleUpstreamConnect(out io.Writer, args []string) {
 	cfgFile := config.ConfigPath(strings.TrimSpace(w.cfg.ConfigFile))
 	ref, secretsPath, err := config.StoreUpstreamKey(config.RyshDirForConfigFile(cfgFile), apiKey)
 	if err != nil {
-		o.Header("upstream connect failed")
+		o.Header("upstream %s failed", verb)
 		o.Row("  resolved workspace %q (%s) but could not store the key: %v", info.Name, info.ID, err)
-		w.failRysh("upstream connect: store key: %v", err)
-		return
+		w.failRysh("upstream %s: store key: %v", verb, err)
+		return false
 	}
 	if err := config.SetUpstreamConnection(cfgFile, url, ref, info.ID); err != nil {
-		o.Header("upstream connect failed")
+		o.Header("upstream %s failed", verb)
 		o.Row("  resolved workspace %q (%s) but could not write %s: %v", info.Name, info.ID, cfgFile, err)
-		w.failRysh("upstream connect: write config: %v", err)
-		return
+		w.failRysh("upstream %s: write config: %v", verb, err)
+		return false
 	}
 
 	// Apply to the running session too, so ##upstream status stops reporting
@@ -85,12 +93,15 @@ func (w *WorkspaceActor) handleUpstreamConnect(out io.Writer, args []string) {
 	w.cfg.Upstream.URL = url
 	w.cfg.Upstream.APIKey = apiKey
 	w.cfg.Upstream.Workspace = info.ID
+	// Limits follow the new key now, not at the next start (PANE-CAP 2).
+	w.rebuildLimitChecker()
 
 	o.Header("upstream connected")
 	o.Rule()
 	o.Field("url", "%s", url)
 	o.Field("workspace", "%s", info.Name)
 	o.Field("workspace_id", "%s", info.ID)
+	o.Field("account", "%s", maskAccount(info.Account))
 	o.Field("governance", "off (unchanged)")
 	o.Rule()
 	o.Row("  written to %s", cfgFile)
@@ -100,4 +111,30 @@ func (w *WorkspaceActor) handleUpstreamConnect(out io.Writer, args []string) {
 	o.Row("  restart rysh for sharing to activate, then: ##share pane")
 	w.warnIfOverSessionCap(o)
 	o.Row("")
+	return true
+}
+
+// maskAccount shows an account e-mail the way server-info is meant to send it
+// (p***@example.com), masking again if the server sent it raw; "unknown" when
+// the server named none (T2 ledger 1805 DV-3).
+func maskAccount(a string) string {
+	a = strings.TrimSpace(a)
+	if a == "" {
+		return "unknown (the server did not say whose key this is)"
+	}
+	local, domain, ok := strings.Cut(a, "@")
+	if !ok {
+		local, domain = a, ""
+	}
+	if strings.Contains(local, "***") && len(local) <= 4 {
+		return a
+	}
+	head := ""
+	if r := []rune(local); len(r) > 0 {
+		head = string(r[0])
+	}
+	if !ok {
+		return head + "***"
+	}
+	return head + "***@" + domain
 }

@@ -70,11 +70,16 @@ type jiraEvent struct {
 			Project struct {
 				Key string `json:"key"`
 			} `json:"project"`
+			Assignee *struct {
+				AccountID string `json:"accountId"`
+			} `json:"assignee"`
 		} `json:"fields"`
 	} `json:"issue"`
 	Changelog struct {
 		Items []struct {
 			Field      string `json:"field"`
+			FieldID    string `json:"fieldId"`
+			From       string `json:"from"`
 			FromString string `json:"fromString"`
 			ToString   string `json:"toString"`
 		} `json:"items"`
@@ -86,7 +91,10 @@ var jiraActions = map[string]string{"jira:issue_created": "created", "jira:issue
 // MatchJira decides whether a verified Jira delivery fires: an issue created
 // with the label, or updated so that the label was just added. The issue's
 // own REST URL must be on the configured site; the ticket URL is built from
-// the site and the key, never taken from the payload.
+// the site and the key, never taken from the payload. With --assignee: created
+// assigned to the account, or updated with an assignee change that left the
+// issue assigned to it (the issue's own assignee decides, not the change's
+// "to", whose form Jira does not document for user fields).
 func MatchJira(s Spec, body []byte) (*Ticket, string) {
 	var ev jiraEvent
 	if err := json.Unmarshal(body, &ev); err != nil || ev.Issue == nil {
@@ -112,12 +120,27 @@ func MatchJira(s Spec, body []byte) (*Ticket, string) {
 	has := func(list []string) bool {
 		return slices.ContainsFunc(list, func(l string) bool { return strings.EqualFold(l, s.Label) })
 	}
-	switch action {
-	case "created":
+	switch {
+	case s.Assignee != "":
+		if a := ev.Issue.Fields.Assignee; a == nil || a.AccountID != s.Assignee {
+			return nil, "the issue is not assigned to the user"
+		}
+		if action == "updated" {
+			assigned := false
+			for _, it := range ev.Changelog.Items {
+				if (it.FieldID == "assignee" || it.Field == "assignee") && it.From != s.Assignee {
+					assigned = true
+				}
+			}
+			if !assigned {
+				return nil, "the user was not just assigned"
+			}
+		}
+	case action == "created":
 		if !has(ev.Issue.Fields.Labels) {
 			return nil, "the issue does not carry the label"
 		}
-	case "updated":
+	case action == "updated":
 		added := false
 		for _, it := range ev.Changelog.Items {
 			// Jira labels hold no spaces; the change strings are space-separated lists.

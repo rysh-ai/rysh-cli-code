@@ -152,8 +152,8 @@ func TestDefaultReplyBase(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type fakeReq struct {
-	Method, Path, Auth, Token string
-	Body                      map[string]any
+	Method, Path, Query, Auth, Token string
+	Body                             map[string]any
 }
 
 type fakeTracker struct {
@@ -168,7 +168,7 @@ func newFakeTracker(t *testing.T, reply func(w http.ResponseWriter, r fakeReq)) 
 	f := &fakeTracker{reply: reply}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		fr := fakeReq{Method: r.Method, Path: r.URL.EscapedPath(), Auth: r.Header.Get("Authorization"), Token: r.Header.Get("PRIVATE-TOKEN")}
+		fr := fakeReq{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"), Token: r.Header.Get("PRIVATE-TOKEN")}
 		_ = json.Unmarshal(raw, &fr.Body)
 		f.mu.Lock()
 		f.reqs = append(f.reqs, fr)

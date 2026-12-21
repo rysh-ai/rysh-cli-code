@@ -41,6 +41,9 @@ type ryshCmd struct {
 	out       *strings.Builder
 	paneID    string
 	inputMode string
+	// word is the command word as typed, so an entry with aliases knows which
+	// name was used (##sandbox routes ##boat and ##hosted by it).
+	word string
 	// args is everything after the command word, so args[0] is the subcommand.
 	args []string
 	// rawText is the full command line including the ## prefix.
@@ -197,6 +200,8 @@ func init() {
 			help: []string{
 				"  ##limit [list]               panes where claude/codex stopped at a usage limit, and when it resets\n",
 				"  ##limit resume on|off <pane> [--text T]  type T (default: continue) into that pane once, after the reset\n",
+				"  ##limit rotate <pane> <kind[:model]>[,...] [--context screen|none] | off  at a limit, continue on another provider's agent (claude <-> codex)\n",
+				"  ##limit back <pane> [--now]  return a rotated pane to its own agent and conversation\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleLimit(c.out, c.args) },
@@ -358,14 +363,6 @@ func init() {
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleRemoteCommand(c.out, c.args) },
 		},
 		{
-			name: "boat",
-			help: []string{
-				"  ##boat move [<pane>] [--yes]  move an agent pane's repo + session into a Boat sandbox (shows what leaves first)\n",
-			},
-			statusAware: true,
-			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleBoatCommand(c.out, c.paneID, c.args) },
-		},
-		{
 			name: "task",
 			help: []string{
 				"  ##task add|list|show|claim|release|handoff|done  the session's task board (atomic claim, @mention hand-off)\n",
@@ -374,18 +371,48 @@ func init() {
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleTaskCommand(c.out, c.paneID, c.args) },
 		},
 		{
-			name: "hosted",
+			name: "swarm",
 			help: []string{
-				"  ##hosted [--llm anthropic|gemini|openai[/model]] [--name N]  start a run on rysh.ai's hosted runner and attach (uses upstream: from rysh.config.yaml); with --llm your model key is passed into the run, where programs in it can read it\n",
-				"  ##hosted list                 your hosted runs\n",
-				"  ##hosted attach [run-id]      show a running hosted run's tabs here\n",
-				"  ##hosted stop [run-id]        end a run and delete its key from this machine\n",
-				"  ##hosted fork [run-id] [-n N] [--llm …]  start N runs from a running run's current state (only where the server enables it)\n",
-				"  ##hosted snapshot [run-id] --name N  keep a run's files under a name; ##hosted snapshots lists, ##hosted up --from <id> starts from one\n",
-				"  ##hosted status               is the connection and are the model keys in place\n",
+				"  ##swarm <n 2..8> [--review <who>] <prompt>  split a goal into n parts, one task + worktree + pane each; a merger task starts when all are done\n",
+				"  ##swarm status                 the session's swarms (starts a ready merger)\n",
 			},
 			statusAware: true,
-			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleHostedCommand(c.out, c.args) },
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleSwarmCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			name: "onboard",
+			help: []string{
+				"  ##onboard templates | template <name>  start from a template: review-my-pr, fix-a-bug (own worktree), nightly-report (07:00 schedule)\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleOnboardCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			// RN-5 / SEP-4 (founder 2026-12-15): one command for sandboxes, with
+			// the old names as full aliases (no deprecation text) that behave
+			// exactly as before. See sandboxCommandRoute.
+			name:    "sandbox",
+			aliases: []string{"boat", "hosted"},
+			help: []string{
+				"  ##sandbox                     aliases ##boat, ##hosted (the same command)\n",
+				"  ##sandbox [--llm anthropic|gemini|openai[/model]] [--name N]  start a run on rysh.ai's hosted runner and attach (uses upstream: from rysh.config.yaml); with --llm your model key is passed into the run, where programs in it can read it\n",
+				"  ##sandbox list                your hosted runs\n",
+				"  ##sandbox attach [run-id]     show a running hosted run's tabs here\n",
+				"  ##sandbox stop [run-id]       end a run and delete its key from this machine\n",
+				"  ##sandbox fork [run-id] [-n N] [--llm …]  start N runs from a running run's current state (only where the server enables it)\n",
+				"  ##sandbox snapshot [run-id] --name N  keep a run's files under a name; ##sandbox snapshots lists, ##sandbox up --from <id> starts from one\n",
+				"  ##sandbox status              is the connection and are the model keys in place\n",
+				"  ##sandbox move [<pane>] [--yes]  move an agent pane's repo + session into a sandbox (shows what leaves first)\n",
+				"  ##sandbox back [<pane>]      bring a moved pane's work back from its sandbox\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				if sandboxCommandRoute(c.word, c.args) == "boat" {
+					c.err = w.handleBoatCommand(c.out, c.paneID, c.args)
+					return
+				}
+				c.err = w.handleHostedCommand(c.out, c.args)
+			},
 		},
 		{
 			name: "company",
@@ -502,6 +529,8 @@ func init() {
 				"  ##email [status]              show the selected email provider and missing configuration\n",
 				"  ##email use imap-smtp        keep an existing mailbox via IMAP + SMTP\n",
 				"  ##email use mailgun          use Mailgun API + signed inbound webhooks\n",
+				"  ##email threads [<address>]  list e-mail conversations, newest first\n",
+				"  ##email thread <id>          show one conversation (headers only)\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleEmailCommand(c.out, c.args) },
@@ -525,6 +554,14 @@ func init() {
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.sendWebAIPrompt(c.out, c.paneID, strings.Join(c.args, " ")) },
+		},
+		{
+			name: "preview",
+			help: []string{
+				"  ##preview [port]             open this pane's dev server (a loopback port it listens on) in its browser\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handlePreview(c.out, c.paneID, c.args) },
 		},
 		{
 			name: "auto",
@@ -581,6 +618,14 @@ func init() {
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleTriggerCommand(c.out, c.rawText) },
+		},
+		{
+			name: "crew",
+			help: []string{
+				"  ##crew sync [name]           schedule crews added with rysh crew add now (and start <name>)\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleCrewCommand(c.out, c.paneID, c.args) },
 		},
 		{
 			name: "agent",
@@ -680,11 +725,20 @@ func init() {
 				"  ##cost week|7d                spend over the last 7 days\n",
 				"  ##cost budget <n>             set a spend ceiling (e.g. ##cost budget 500k)\n",
 				"  ##cost csv [week]             cost per pane, agent and task as CSV in <rysh dir>/reports\n",
-				"  ##cost history [7|30|90] [by model|workspace|day] [csv]\n"+
-				"                                this machine's Claude Code / Codex usage (list-price equivalent)\n",
+				"  ##cost history [7|30|90] [by model|workspace|day] [csv]\n" +
+					"                                this machine's Claude Code / Codex usage (list-price equivalent)\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleCostCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			name: "report",
+			help: []string{
+				"  ##report daily                when the daily report is written (notify.daily_report), and the last one\n",
+				"  ##report daily --now          write a report of the last 24 hours to <rysh dir>/reports now\n",
+			},
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handleReportCommand(c.out, c.paneID, c.args) },
 		},
 		{
 			name: "memory",
@@ -713,6 +767,7 @@ func init() {
 			help: []string{
 				"  ##policy                      show the resolved policy (.rysh/policy.yaml + org policy; fail-closed)\n",
 				"  ##policy reload               re-read the policy file(s)\n",
+				"  ##policy test <file> [--since 7d]  dry-run a candidate policy against last week's claude shell calls\n",
 			},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { w.handlePolicyCommand(c.out, c.paneID, c.args) },
@@ -878,6 +933,12 @@ func init() {
 				"                               refuses (changing nothing) if it is missing or empty\n",
 				"  ##claude --prompt-file <f>   start with <f> as the first prompt — one-shot: unlike a\n",
 				"                               quoted prompt arg it is never replayed on restore\n",
+				"  ##claude --cwd <dir>         start it in <dir> (absolute, plain characters): the launch\n",
+				"                               line cd's there first and agent.cwd records it — for a\n",
+				"                               pane whose shell you did not cd yourself, e.g. another one:\n",
+				"                               rysh exec --pane-id <p> -- '##claude --cwd <d> --prompt-file <f>'\n",
+				"                               --session-id/--resume/--continue are rysh's (the pane\n",
+				"                               id) and refused; use new or --fresh-session\n",
 				"                               runs autonomously (--dangerously-skip-permissions);\n",
 				"                               pass --permission-mode manual to be asked instead\n",
 				"  ##claude account             list subscription accounts (workspace secrets\n",
@@ -952,6 +1013,9 @@ func init() {
 				"                               session stop/start; kiro asks before its tools run\n",
 				"                               (rysh adds no --trust-all-tools; the rysh proxy cannot\n",
 				"                               govern it: rysh agents) (T3-1)\n",
+				"  ##kiro --sandbox <profile> [args]\n",
+				"                               the same in a macOS rysh sandbox, where every shell\n",
+				"                               command passes the rysh policy first (KIRO-GOV)\n",
 			},
 			statusAware: true,
 			run: func(w *WorkspaceActor, c *ryshCmd) {
@@ -1166,6 +1230,9 @@ func (w *WorkspaceActor) ryshHelp(out *strings.Builder) {
 				continue
 			}
 			fmt.Fprint(out, line)
+		}
+		if c.name == "acp" {
+			fmt.Fprint(out, w.acpProfileHelp())
 		}
 	}
 	fmt.Fprintf(out, "\n")

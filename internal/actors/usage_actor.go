@@ -82,6 +82,8 @@ type UsageActor struct {
 	persistWarned bool
 	// meterHooks: the live pane meter (usage_meter.go, SC-E6).
 	meterHooks
+	// spendHooks: the 75/90/100 % alerts (usage_spend_alert.go, SPEND-ALERT).
+	spendHooks
 }
 
 // usageAgg is the in-memory rollup persisted per (day, pane).
@@ -285,6 +287,9 @@ func (u *UsageActor) ingest(rec *msg.MsgUsageRecord) {
 		u.persistAgg(tenantAggKVKey(day, rec.Tenant), tenantAgg)
 	}
 
+	// Spend alerts (SPEND-ALERT): after the call is counted everywhere.
+	u.noteSpend(rec, day, paneAgg)
+
 	// The org-wide observer (design 023 §4.4). It batches the SAME record to
 	// the server; it is additive and never authoritative, so `##cost` stays a
 	// local, offline-capable view whether or not governance is on. Cost is
@@ -381,6 +386,14 @@ func (u *UsageActor) spentTodayTenant(tenant string) int64 {
 func (u *UsageActor) applyBudgetSet(m *msg.MsgUsageBudgetSet) {
 	if m == nil || m.PaneID == "" {
 		return
+	}
+	// A changed ceiling starts the pane's levels over; the same one again
+	// does not (security-lead-rysh-code 15461 LOW-1).
+	if m.USD && u.usdCeilings[m.PaneID] != max(m.CeilingMicroUSD, 0) {
+		u.forgetSpendAlerts(msg.UsageScopePaneUSD, m.PaneID)
+	}
+	if !m.USD && u.ceilings[m.PaneID] != max(m.CeilingTokens, 0) {
+		u.forgetSpendAlerts(msg.UsageScopePane, m.PaneID)
 	}
 	switch {
 	case m.USD && m.CeilingMicroUSD <= 0:
@@ -554,8 +567,11 @@ func mergeWindow(byDay map[string]map[string]*usageAgg, days []string) []msg.Usa
 func (u *UsageActor) windowDays(window string) []string {
 	now := time.Now().UTC()
 	n := 1
-	if window == "week" {
+	switch window {
+	case "week":
 		n = 7
+	case "2d": // today and yesterday: the daily report's night (MORNING-REPORT)
+		n = 2
 	}
 	out := make([]string, 0, n)
 	for i := 0; i < n; i++ {
@@ -789,6 +805,10 @@ func (u *UsageActor) restoreFromKV() {
 			_ = json.Unmarshal(entry.Value(), &u.usdCeilings)
 			continue
 		}
+		if key == spendAlertedKVKey {
+			_ = json.Unmarshal(entry.Value(), &u.spendAlerted)
+			continue
+		}
 		// "agentagg/" must be checked before "agg/" (it is not a prefix of it,
 		// but keeping them explicit avoids a future refactor mixing them up).
 		if strings.HasPrefix(key, "agentagg/") {
@@ -834,6 +854,7 @@ func restoreAgg(byDay map[string]map[string]*usageAgg, suffix string, data []byt
 // pruneOld drops in-memory and KV aggregates older than the retention window.
 func (u *UsageActor) pruneOld() {
 	cutoff := time.Now().UTC().AddDate(0, 0, -u.retentionDays).Format("2006-01-02")
+	u.pruneSpendAlerts(cutoff)
 	for day := range u.byDayPane {
 		if day < cutoff {
 			if u.kv != nil {

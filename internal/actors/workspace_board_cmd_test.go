@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
 // Design 050 (polling-stream): `board send` puts a COMMAND on the board, and the
@@ -79,10 +80,11 @@ func TestBoardCmdTouchesNoPaneAndIsAddressed(t *testing.T) {
 func TestBoardCmdKeepsCallerIDAndThread(t *testing.T) {
 	w, nc := newBoardTestWorkspace(t)
 	boardTraffic := recordSubject(t, nc, msg.BoardPostSubject(""))
+	file := wintest.AbsPath("/tmp/order.md") // --file must be absolute on this host
 
 	resp := sendCmd(t, w, &msg.MsgCLIBoardPost{
 		AsPaneID: "pA", To: "pB", CmdID: "msg-0042", ThreadID: "pA/7",
-		Text: "see file", File: "/tmp/order.md",
+		Text: "see file", File: file,
 	})
 	if resp == nil || !resp.OK {
 		t.Fatalf("command refused: %+v", resp)
@@ -95,7 +97,7 @@ func TestBoardCmdKeepsCallerIDAndThread(t *testing.T) {
 	}
 	var got msg.MsgBoardPost
 	_ = json.Unmarshal(payloads[0], &got)
-	if got.CmdID != "msg-0042" || got.ThreadID != "pA/7" || got.File != "/tmp/order.md" {
+	if got.CmdID != "msg-0042" || got.ThreadID != "pA/7" || got.File != file {
 		t.Errorf("caller's id/thread/file not kept: id=%q thread=%q file=%q", got.CmdID, got.ThreadID, got.File)
 	}
 }

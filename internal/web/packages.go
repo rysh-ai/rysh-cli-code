@@ -69,6 +69,21 @@ type packageRow struct {
 	Type        string `json:"type"`
 	Description string `json:"description,omitempty"`
 	Installed   string `json:"installed"` // installed version, "" if not
+	// SKILL-STORE: the install's verdict from the lock. signed (with signer) = a verified rysh.pkg.sig at install;
+	// unsigned = installed without one; unchecked = not installed (the index never carries trust, design 126).
+	Trust  string `json:"trust"`
+	Signer string `json:"signer,omitempty"`
+}
+
+// verdict is the trust of an installed lock entry, or unchecked when the package is not installed.
+func verdict(e registry.LockEntry, installed bool) (trust, signer string) {
+	switch {
+	case !installed:
+		return "unchecked", ""
+	case e.Signer != "":
+		return "signed", e.Signer
+	}
+	return "unsigned", ""
 }
 
 func packagesUnavailable(c *gin.Context) {
@@ -93,8 +108,10 @@ func (s *Server) handlePackagesSearch(c *gin.Context) {
 	}
 	rows := []packageRow{}
 	for _, r := range idx.Search(c.Query("q")) {
+		e, installed := lock.Packages[r.Name]
+		trust, signer := verdict(e, installed)
 		rows = append(rows, packageRow{Name: r.Name, Latest: r.Latest, Type: r.Type,
-			Description: cleanDescription(r.Description), Installed: lock.Packages[r.Name].Version})
+			Description: cleanDescription(r.Description), Installed: e.Version, Trust: trust, Signer: signer})
 	}
 	c.JSON(http.StatusOK, gin.H{"packages": rows})
 }
@@ -112,7 +129,8 @@ func (s *Server) handlePackagesInstalled(c *gin.Context) {
 	}
 	rows := []packageRow{}
 	for name, e := range lock.Packages {
-		rows = append(rows, packageRow{Name: name, Type: e.Type, Installed: e.Version})
+		trust, signer := verdict(e, true)
+		rows = append(rows, packageRow{Name: name, Type: e.Type, Installed: e.Version, Trust: trust, Signer: signer})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 	c.JSON(http.StatusOK, gin.H{"packages": rows})
@@ -149,6 +167,11 @@ func (s *Server) handlePackagesInstall(c *gin.Context) {
 		if ce.Manifest != nil {
 			body["spec"] = ce.Manifest.Name + "@" + ce.Manifest.Version
 			body["version"] = ce.Manifest.Version
+			// 15722 C-1: the verdict on THIS archive; only a key trusted for its namespace makes it signed.
+			body["trust"] = "unsigned"
+			if k := ce.Manifest.Signer(); k != "" {
+				body["trust"], body["signer"] = "signed", k
+			}
 		}
 		c.JSON(http.StatusConflict, body)
 		return
@@ -158,8 +181,14 @@ func (s *Server) handlePackagesInstall(c *gin.Context) {
 	}
 	body := gin.H{"name": res.Name, "version": res.Version, "type": res.Type, "path": res.Path,
 		"consent": res.Consent, "sensitive": res.Sensitive, "warnings": res.Warnings}
-	if res.Type == "agent" {
+	if res.Signer != "" {
+		body["signer"] = res.Signer
+	}
+	switch res.Type {
+	case "agent":
 		body["next"] = "##agent spawn " + registry.InstallName(res.Name)
+	case "mcp":
+		body["next"] = "##mcp approve " + registry.InstallName(res.Name)
 	}
 	c.JSON(http.StatusOK, gin.H{"installed": body})
 }

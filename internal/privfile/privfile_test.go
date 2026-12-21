@@ -5,6 +5,7 @@ package privfile
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +60,38 @@ func TestMkdirAllMakesPrivateDirs(t *testing.T) {
 func TestCheckRefusesAMissingPath(t *testing.T) {
 	if err := Check(filepath.Join(t.TempDir(), "nope")); err == nil {
 		t.Fatal("Check of a missing path passed")
+	}
+}
+
+// security-lead-rysh-code 15262 R1: private temp names follow os.CreateTemp's
+// pattern rules on every OS: the last '*' is the random part, else the random
+// part is appended. The Windows maker kept the '*' in the name, which
+// CreateFile refuses (the gateway's ".machine-secret-*" secret was never made).
+func TestTempNameFollowsCreateTempPatternRules(t *testing.T) {
+	for _, c := range []struct{ pattern, want string }{
+		{"x-*.y", "x-R.y"},
+		{".t.tmp-", ".t.tmp-R"},
+		{"a*b*c", "a*bRc"},
+		{"*", "R"},
+	} {
+		if got := tempName(c.pattern, "R"); got != c.want {
+			t.Errorf("tempName(%q) = %q, want %q", c.pattern, got, c.want)
+		}
+	}
+}
+
+func TestCreateTempNameHasNoStarAndPassesCheck(t *testing.T) {
+	f, err := CreateTemp(t.TempDir(), "x-*.y")
+	if err != nil {
+		t.Fatalf("CreateTemp: %v", err)
+	}
+	name := f.Name()
+	f.Close()
+	base := filepath.Base(name)
+	if strings.Contains(base, "*") || !strings.HasPrefix(base, "x-") || !strings.HasSuffix(base, ".y") || len(base) <= len("x-.y") {
+		t.Errorf("CreateTemp name %q, want x-<random>.y", base)
+	}
+	if err := Check(name); err != nil {
+		t.Errorf("Check: %v", err)
 	}
 }

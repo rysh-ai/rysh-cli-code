@@ -88,6 +88,18 @@ type Spec struct {
 	// ReadOnly become read-only, ReadWrite re-open a path inside a read-only
 	// one, Deny are hidden.
 	Rules PathRules
+	// HomeReadOnly are paths under Home the agent may read but never write,
+	// rename or replace (CURSOR-GOV: the hook file Cursor runs before every
+	// shell command, and the rules snapshot that hook reads).
+	HomeReadOnly []string
+	// HomePinned are directories at or under Home that cannot be renamed,
+	// removed or replaced, while what is inside them stays writable (the
+	// home itself and ~/.cursor, so neither can be swapped for one without
+	// the hook file).
+	HomePinned []string
+	// ReadFiles are single host files the agent may read and run (CURSOR-GOV:
+	// the rysh binary its hook names), even where Home hides them.
+	ReadFiles []string
 	// ID names this sandbox instance (the container name suffix).
 	ID string
 }
@@ -261,6 +273,16 @@ func (s Spec) stateDirs() []string {
 	return out
 }
 
+// macOSOnly is why a backend other than macOS refuses a spec with read-only
+// or pinned home paths or readable files: only the macOS profile enforces
+// them today.
+func (s Spec) macOSOnly(backend string) error {
+	if len(s.HomeReadOnly)+len(s.HomePinned)+len(s.ReadFiles) == 0 {
+		return nil
+	}
+	return fmt.Errorf("sandbox: the %s backend cannot hold the hook files read-only; use a profile with backend: macos", backend)
+}
+
 // within reports whether p is base or below it.
 func within(p, base string) bool {
 	if base == "" {
@@ -294,6 +316,16 @@ func SensitivePaths(hostHome string) []string {
 	if runtime.GOOS == "linux" {
 		out = append(out, filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "rysh"))
 	}
+	// F-124 BC-2: the peer runtime's control socket dir (internal/peercoord)
+	// lies outside $HOME; reaching it would hand a pane what its pane
+	// credential takes away. Both spellings where /tmp is a symlink (macOS).
+	if runtime.GOOS != "windows" {
+		d := filepath.Join("/tmp", "rysh-peer-"+strconv.Itoa(os.Getuid()))
+		out = append(out, d)
+		if r, err := filepath.EvalSymlinks("/tmp"); err == nil && r != "/tmp" {
+			out = append(out, filepath.Join(r, filepath.Base(d)))
+		}
+	}
 	return out
 }
 
@@ -314,6 +346,26 @@ func CheckSpec(s Spec) error {
 	}
 	if fi, err := os.Stat(s.Workspace); err != nil || !fi.IsDir() {
 		return fmt.Errorf("sandbox: workspace %s is not a directory", s.Workspace)
+	}
+	for _, p := range s.HomeReadOnly {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == s.Home || !within(p, s.Home) {
+			return fmt.Errorf("sandbox: read-only path %q must be an absolute, clean path under the sandbox home", p)
+		}
+	}
+	for _, p := range s.HomePinned {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || !within(p, s.Home) {
+			return fmt.Errorf("sandbox: pinned path %q must be an absolute, clean path at or under the sandbox home", p)
+		}
+	}
+	for _, p := range s.ReadFiles {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("sandbox: readable file %q must be an absolute, clean path", p)
+		}
+		for _, sp := range SensitivePaths(s.HostHome) {
+			if within(p, sp) {
+				return fmt.Errorf("sandbox: readable file %s is inside %s, which a sandbox never exposes", p, sp)
+			}
+		}
 	}
 	// A workspace that IS $HOME, or contains it, would expose everything the
 	// sandbox exists to hide.

@@ -136,6 +136,12 @@ type PhoneAdapter struct {
 	// retryBaseDelay seeds the backoff on rate-limited sends; a field so tests
 	// can shrink it to milliseconds.
 	retryBaseDelay time.Duration
+
+	// VOICE a (phone_voice.go): now is the clock for call caps, voiceWait how
+	// long a speech post waits for the agent's reply before it redirects.
+	now       func() time.Time
+	voiceWait time.Duration
+	voice     voiceCalls
 }
 
 // NewPhoneAdapter creates a Twilio SMS adapter from the config.
@@ -153,6 +159,8 @@ func NewPhoneAdapter(config msg.ChannelConfig) *PhoneAdapter {
 		baseURL:        twilioAPIBase,
 		port:           port,
 		retryBaseDelay: 500 * time.Millisecond,
+		now:            time.Now,
+		voiceWait:      8 * time.Second,
 	}
 	p.mu.Lock()
 	p.loadPersisted()
@@ -424,16 +432,13 @@ func (p *PhoneAdapter) handleWebhook(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A voice webhook carries CallSid and no message body. Answering it would
-	// mean speaking TwiML this adapter cannot generate, so reject the call
-	// explicitly rather than returning an empty response and leaving the caller
-	// listening to silence.
+	// A voice webhook carries CallSid and no message body (VOICE a,
+	// phone_voice.go): rejected unless voice is on and the caller is listed.
 	if form.Get("CallSid") != "" && form.Get("MessageSid") == "" {
-		slog.Warn("phone: voice call webhook received but this adapter is SMS-only — rejecting the call",
-			"call_sid", form.Get("CallSid"), "from", form.Get("From"))
+		resp := p.handleVoice(form)
 		rw.Header().Set("Content-Type", "text/xml")
 		rw.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(rw, `<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>`)
+		_, _ = io.WriteString(rw, resp)
 		return
 	}
 
@@ -638,6 +643,10 @@ func verifyTwilioSignature(publicURL string, form url.Values, header, authToken 
 // REST API's 1600-character limit; each chunk is a separate message, which is
 // how a long reply arrives on a phone regardless.
 func (p *PhoneAdapter) Send(ctx context.Context, outbound OutboundMessage) error {
+	// A reply to a live call is spoken, never sent as SMS (VOICE a).
+	if p.voiceReply(outbound) {
+		return nil
+	}
 	p.mu.RLock()
 	connected := p.connected
 	p.mu.RUnlock()

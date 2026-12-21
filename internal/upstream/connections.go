@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/limits"
@@ -55,8 +54,14 @@ func FetchConnectionCredentials(cfg config.Config, connType string) (*Connection
 		return nil, fmt.Errorf("upstream api_key not set")
 	}
 
+	// The fetch carries the workspace key: https only (plain http to this
+	// machine), over the key client — no env proxy, no redirect followed.
+	base, err := CheckKeyBase(cfg.Upstream.URL)
+	if err != nil {
+		return nil, err
+	}
 	wsName := cfg.Upstream.WorkspaceName()
-	url := strings.TrimRight(cfg.Upstream.URL, "/") +
+	url := base +
 		fmt.Sprintf("/api/workspaces/%s/connections/by-type/%s/credentials", wsName, connType)
 
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -65,7 +70,8 @@ func FetchConnectionCredentials(cfg config.Config, connType string) (*Connection
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.Upstream.APIKey)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Bound to client so the outbound inventory (internal/localonly) still sees the call.
+	client := KeyClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch credentials: %w", err)

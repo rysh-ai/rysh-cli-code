@@ -31,6 +31,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/domain"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/timeline"
+	"github.com/rysh-ai/rysh-cli-code/internal/waitsign"
 )
 
 const (
@@ -311,11 +312,18 @@ func (p *PaneActor) attentionChanged(before string) {
 func (p *PaneActor) withAttentionMeta(meta map[string]string) map[string]string {
 	p.syncLimitQuiet()
 	reason, since := p.attn.effective()
-	if reason == "" && !p.limit.active {
+	wait := waitSignMeta(p.waitShown())
+	if reason == "" && !p.limit.active && len(wait) == 0 && len(p.health) == 0 && p.window.ResetAt.IsZero() {
 		return meta
 	}
-	out := make(map[string]string, len(meta)+6)
+	out := make(map[string]string, len(meta)+10+len(wait)+len(p.health))
 	for k, v := range meta {
+		out[k] = v
+	}
+	for k, v := range wait {
+		out[k] = v
+	}
+	for k, v := range p.health {
 		out[k] = v
 	}
 	if reason != "" {
@@ -324,13 +332,14 @@ func (p *PaneActor) withAttentionMeta(meta map[string]string) map[string]string 
 		out[domain.PaneMetaAttentionSince] = strconv.FormatInt(since, 10)
 	}
 	p.addLimitMeta(out)
+	p.addWindowMeta(out)
 	return out
 }
 
 // withoutAttentionMeta drops attention keys from restored meta.
 func withoutAttentionMeta(meta map[string]string) map[string]string {
 	for k := range meta {
-		if domain.IsAttentionMetaKey(k) || domain.IsUsageLimitLiveKey(k) {
+		if domain.IsAttentionMetaKey(k) || domain.IsUsageLimitLiveKey(k) || domain.IsWaitSignMetaKey(k) || domain.IsHealthMetaKey(k) {
 			delete(meta, k)
 		}
 	}
@@ -366,8 +375,19 @@ func (p *PaneActor) watchAttention(vt screenReader, stop <-chan struct{}) {
 			f(st)
 		}
 	}
+	var shownWindow usageWindow
+	sendWindow := func(w usageWindow) {
+		if w == shownWindow {
+			return
+		}
+		shownWindow = w
+		if f, ok := p.windowSend.Load().(func(usageWindow)); ok && f != nil {
+			f(w)
+		}
+	}
 	var tr attentionTracker
 	var lt limitTracker
+	var wr waitReader
 	tick := time.NewTicker(attentionTick)
 	defer tick.Stop()
 	nanos := func(n int64) time.Time {
@@ -382,9 +402,11 @@ func (p *PaneActor) watchAttention(vt screenReader, stop <-chan struct{}) {
 			if tr.active {
 				send(false)
 			}
+			p.sendWait(waitsign.State{})
 			if lt.st.active {
 				sendLimit(limitState{})
 			}
+			sendWindow(usageWindow{})
 			return
 		case now := <-tick.C:
 			// One screen read serves both verdicts: step reads it only when the
@@ -417,6 +439,13 @@ func (p *PaneActor) watchAttention(vt screenReader, stop <-chan struct{}) {
 					sendLimit(st)
 				}
 			}
+			p.pollWait(&wr, program, now)
+			// USAGE-BAR: only a codex pane asks for Codex's readings.
+			var w usageWindow
+			if program == "codex" {
+				w, _ = usageWindowFor(program, codexWindows.get(now), now)
+			}
+			sendWindow(w)
 		}
 	}
 }

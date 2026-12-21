@@ -64,7 +64,7 @@ func (h *HumanoidActor) startRole() error {
 		}
 	}
 	if h.drafts == nil {
-		h.drafts = channels.NewDraftStore()
+		h.drafts = h.newDraftStore()
 	}
 	h.watchRoleDrafts()
 	h.watchCompany()

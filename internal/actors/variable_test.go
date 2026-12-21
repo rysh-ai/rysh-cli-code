@@ -80,7 +80,7 @@ func TestVariableCommand(t *testing.T) {
 
 	out.Reset()
 	w.handleVariableSubcommand(&out, "pane-1", []string{"list"})
-	if s := out.String(); !strings.Contains(s, "API_BASE") || !strings.Contains(s, "[persist]") || !strings.Contains(s, ".rysh/variables") {
+	if s := out.String(); !strings.Contains(s, "API_BASE") || !strings.Contains(s, "[persist]") || !strings.Contains(s, filepath.Join(".rysh", "variables")) {
 		t.Fatalf("list output unexpected: %q", s)
 	}
 

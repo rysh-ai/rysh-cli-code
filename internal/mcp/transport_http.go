@@ -29,6 +29,7 @@ type httpTransport struct {
 	url     string
 	headers map[string]string
 	client  *http.Client
+	auth    *oauthAuth // MCP-OAUTH-B bearer (nil = none)
 
 	mu        sync.Mutex
 	sessionID string
@@ -42,6 +43,12 @@ func newHTTPTransport(name, url string, headers map[string]string, client *http.
 		headers: headers,
 		client:  client,
 	}
+}
+
+// withAuth turns on the OAuth bearer for this transport.
+func (t *httpTransport) withAuth(a *oauthAuth) *httpTransport {
+	t.auth = a
+	return t
 }
 
 func (t *httpTransport) onNotification(fn func(method string, params json.RawMessage)) {
@@ -88,10 +95,43 @@ func (t *httpTransport) notify(ctx context.Context, req jsonrpcRequest) error {
 
 // post sends one JSON-RPC payload and returns the raw response body plus its
 // Content-Type. It captures the Mcp-Session-Id header for session continuity.
+// With OAuth on (MCP-OAUTH-B), a 401 is answered by the stored token, then by
+// one refresh, and else by ErrSignInNeeded.
 func (t *httpTransport) post(ctx context.Context, body []byte) ([]byte, string, error) {
+	bearer := ""
+	if t.auth != nil {
+		bearer = t.auth.bearer()
+	}
+	// At most: no bearer, the stored one, the refreshed one.
+	for try := 0; ; try++ {
+		data, ct, status, wwwAuth, err := t.send(ctx, body, bearer)
+		if err != nil {
+			return nil, "", err
+		}
+		if status == http.StatusUnauthorized && t.auth != nil && try < 3 {
+			next, aerr := t.auth.onUnauthorized(ctx, t.name, bearer, wwwAuth)
+			if aerr != nil {
+				return nil, "", aerr
+			}
+			bearer = next
+			continue
+		}
+		if status == http.StatusAccepted || status == http.StatusNoContent {
+			return nil, ct, nil
+		}
+		if status < 200 || status >= 300 {
+			return nil, "", fmt.Errorf("mcp server %q returned HTTP %d: %s", t.name, status, truncate(string(data), 512))
+		}
+		return data, ct, nil
+	}
+}
+
+// send makes one POST. A request with a bearer goes on the OAuth client (no
+// redirects, no env proxy); one without goes on the transport's client.
+func (t *httpTransport) send(ctx context.Context, body []byte, bearer string) (data []byte, ct string, status int, wwwAuth string, err error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(body))
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	// Streamable HTTP requires the client to accept both response framings.
@@ -99,15 +139,20 @@ func (t *httpTransport) post(ctx context.Context, body []byte) ([]byte, string, 
 	for k, v := range t.headers {
 		httpReq.Header.Set(k, v)
 	}
+	client := t.client
+	if bearer != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+bearer)
+		client = t.auth.client
+	}
 	t.mu.Lock()
 	if t.sessionID != "" {
 		httpReq.Header.Set("Mcp-Session-Id", t.sessionID)
 	}
 	t.mu.Unlock()
 
-	resp, err := t.client.Do(httpReq)
+	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, "", fmt.Errorf("reach %q: %w", t.name, err)
+		return nil, "", 0, "", fmt.Errorf("reach %q: %w", t.name, err)
 	}
 	defer resp.Body.Close()
 
@@ -117,18 +162,11 @@ func (t *httpTransport) post(ctx context.Context, body []byte) ([]byte, string, 
 		t.mu.Unlock()
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, httpMaxBody))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, httpMaxBody))
 	if err != nil {
-		return nil, "", fmt.Errorf("read %q response: %w", t.name, err)
+		return nil, "", 0, "", fmt.Errorf("read %q response: %w", t.name, err)
 	}
-
-	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return nil, resp.Header.Get("Content-Type"), nil
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("mcp server %q returned HTTP %d: %s", t.name, resp.StatusCode, truncate(string(data), 512))
-	}
-	return data, resp.Header.Get("Content-Type"), nil
+	return data, resp.Header.Get("Content-Type"), resp.StatusCode, resp.Header.Get("WWW-Authenticate"), nil
 }
 
 func (t *httpTransport) close() error {

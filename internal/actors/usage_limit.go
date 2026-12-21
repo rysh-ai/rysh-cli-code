@@ -148,6 +148,7 @@ func (p *PaneActor) applyLimit(st limitState) {
 	}
 	p.syncLimitQuiet()
 	p.scheduleLimitResume()
+	p.scheduleLimitRotate()
 	p.attentionChanged(before)
 }
 
@@ -156,6 +157,7 @@ func (p *PaneActor) refreshLimitResume() {
 	before, _ := p.attn.effective()
 	p.syncLimitQuiet()
 	p.scheduleLimitResume()
+	p.scheduleLimitRotate()
 	p.attentionChanged(before)
 }
 

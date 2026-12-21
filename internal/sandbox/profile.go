@@ -109,6 +109,17 @@ type Settings struct {
 	// Required refuses every agent launch in this workspace that would run
 	// unsandboxed: no `--no-sandbox`, and no restore of an unsandboxed pane.
 	Required bool
+	// RequiredBy names what set Required, for the refusal ("" is
+	// sandbox.yaml): the org policy or a sandboxed parent pane (MODE-CAP).
+	RequiredBy string
+}
+
+// RequiredReason is what makes a sandbox required here, for a refusal.
+func (s Settings) RequiredReason() string {
+	if s.RequiredBy != "" {
+		return s.RequiredBy
+	}
+	return "sandbox.yaml: required: true"
 }
 
 func (s Settings) String() string {

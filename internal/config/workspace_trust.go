@@ -31,10 +31,10 @@ const (
 )
 
 // WorkspaceTrustFiles lists the project files trust covers — config, not
-// state: the config file, .rysh/policy.yaml, every channel plugin manifest,
-// every humanoid SKILL.md, and .rysh/workspace.yaml with the setup and archive
-// scripts it names (SC-E2, security-lead ledger 435 E2-1). Missing ones are
-// left out.
+// state: the config file, .rysh/policy.yaml, .rysh/agents.yaml (ACP-ANY),
+// every channel plugin manifest, every humanoid SKILL.md, and
+// .rysh/workspace.yaml with the setup and archive scripts it names (SC-E2,
+// security-lead ledger 435 E2-1). Missing ones are left out.
 func WorkspaceTrustFiles(ryshDir, configFile string) []string {
 	return readTrustFiles(ryshDir, configFile).list
 }
@@ -77,6 +77,8 @@ func readTrustFiles(ryshDir, configFile string) trustFiles {
 		add(absOrEmpty(configFile))
 	}
 	add(filepath.Join(ryshDir, "policy.yaml"))
+	// ACP-ANY (design 136): agents.yaml names programs ##<name> runs.
+	add(filepath.Join(ryshDir, "agents.yaml"))
 	ws := filepath.Join(ryshDir, "workspace.yaml")
 	read(ws)
 	if data, ok := tf.data[ws]; ok {
@@ -257,6 +259,7 @@ func WorkspaceTrustPreview(ryshDir, configFile string) (lines []string, hash str
 			add("notify.needs_you.command", raw.NotifyNeedsYou.Command, len(raw.NotifyNeedsYou.Command) == 0)
 			add("notify.needs_you.webhook", raw.NotifyNeedsYou.Webhook, raw.NotifyNeedsYou.Webhook == "")
 			add("notify.needs_you.push", raw.NotifyNeedsYou.Push, raw.NotifyNeedsYou.Push == "")
+			add("notify.rules", raw.NotifyNeedsYou.Rules, len(raw.NotifyNeedsYou.Rules) == 0)
 			add("voice.recorder_cmd", raw.Voice.RecorderCmd, raw.Voice.RecorderCmd == def.Voice.RecorderCmd)
 			add("voice_control.tts_provider_name", raw.VoiceControl.TTSProviderName, raw.VoiceControl.TTSProviderName == def.VoiceControl.TTSProviderName)
 			add("voice_control.cloud_audio", raw.VoiceControl.CloudAudio, !raw.VoiceControl.CloudAudio)
@@ -323,6 +326,12 @@ func WorkspaceTrustPreview(ryshDir, configFile string) (lines []string, hash str
 				}
 				show(s, p)
 			}
+		}
+	}
+	// ACP-ANY: agents.yaml names the programs ##<name> runs: shown whole too.
+	if ag := filepath.Join(ryshDir, "agents.yaml"); !whole[ag] {
+		if _, ok := tf.data[ag]; ok {
+			show(".rysh/agents.yaml", ag)
 		}
 	}
 	// The other files: show their lines that run something or loosen policy.

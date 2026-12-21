@@ -4,7 +4,10 @@ package actors
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,6 +26,8 @@ import (
 //	##mcp tools <name>
 //	##mcp approve <name>     approve (on this machine, MC-4) and start a server
 //	##mcp reconnect <name>
+//	##mcp login <name>       OAuth sign-in in the browser (MCP-OAUTH-B)
+//	##mcp logout <name>
 //	##mcp remove <name>
 func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string, args []string) {
 	if w.agSetup == nil || w.agSetup.MCP == nil {
@@ -77,6 +82,10 @@ func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			n, err := mgr.AddServerScoped(ctx, def, target)
+			if errors.Is(err, mcp.ErrSignInNeeded) {
+				// MCP-OAUTH-B: the server wants an OAuth sign-in; do it now.
+				n, err = mcpSignInAndConnect(pub, paneID, mgr, def.Name)
+			}
 			if err != nil {
 				emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q failed to connect: %v (definition saved; will retry on restart)\n", def.Name, err))
 				return
@@ -128,6 +137,38 @@ func (w *WorkspaceActor) handleMCPSubcommand(out *strings.Builder, paneID string
 			}
 			emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q reconnected — %d tool(s).\n", name, n))
 		}()
+
+	case "login", "signin":
+		// ##mcp login <name> — MCP-OAUTH-B: sign in to an http server in the
+		// browser; the token goes to the OS keychain.
+		if len(args) != 2 {
+			ryshWriter(out).UsageLineIn("mcp", "##mcp login <name>")
+			w.failRyshUsage("usage: %s", "##mcp login <name>")
+			return
+		}
+		name := args[1]
+		pub := w.pub
+		go func() {
+			n, err := mcpSignInAndConnect(pub, paneID, mgr, name)
+			if err != nil {
+				emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q: %v\n", name, err))
+				return
+			}
+			emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q connected — %d tool(s).\n", name, n))
+		}()
+
+	case "logout", "signout":
+		if len(args) != 2 {
+			ryshWriter(out).UsageLineIn("mcp", "##mcp logout <name>")
+			w.failRyshUsage("usage: %s", "##mcp logout <name>")
+			return
+		}
+		if err := mgr.SignOut(args[1]); err != nil {
+			w.failRysh("%v", err)
+			fmt.Fprintf(out, "\n[mcp] %v\n", err)
+			return
+		}
+		fmt.Fprintf(out, "\n[mcp] signed out of %q (its token is removed from the keychain)\n", args[1])
 
 	case "remove", "rm", "delete":
 		if len(args) < 2 {
@@ -201,6 +242,8 @@ func (w *WorkspaceActor) mcpHelp(out *strings.Builder) {
 	fmt.Fprintf(out, "  ##mcp tools <name>                     list a server's registered tools\n")
 	fmt.Fprintf(out, "  ##mcp approve <name>                   approve a server on this machine and start it (shows its command)\n")
 	fmt.Fprintf(out, "  ##mcp reconnect <name>                 reconnect a server\n")
+	fmt.Fprintf(out, "  ##mcp login <name>                     sign in to an http server in the browser (OAuth; token in the OS keychain)\n")
+	fmt.Fprintf(out, "  ##mcp logout <name>                    forget a server's sign-in\n")
 	fmt.Fprintf(out, "  ##mcp remove <name>                    disconnect + forget a server\n")
 	fmt.Fprintf(out, "  flags: --scope pane|panegroup|lane|tab (default tab) --approve --prefix P --max-tools N\n")
 	fmt.Fprintf(out, "         --header K:V (http, repeatable) --env K=V (stdio, repeatable)\n")
@@ -215,4 +258,29 @@ func (w *WorkspaceActor) mcpHelp(out *strings.Builder) {
 func emitMCP(pub *msg.NATSPublisher, paneID, text string) {
 	_ = pub.SendPaneOutput(paneID, text)
 	_ = pub.SendPaneRyshOutput(paneID, text)
+}
+
+// mcpSignInWait bounds an OAuth sign-in: the user has this long to finish it
+// in the browser.
+const mcpSignInWait = 6 * time.Minute
+
+// mcpSignInAndConnect runs the OAuth sign-in for name (MCP-OAUTH-B): the
+// sign-in link is shown in the pane and, on macOS, opened in the browser;
+// then the server is connected with the new token. The link's redirect is a
+// loopback page on this machine, so the browser must run here too.
+func mcpSignInAndConnect(pub *msg.NATSPublisher, paneID string, mgr *mcp.Manager, name string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), mcpSignInWait)
+	defer cancel()
+	open := func(authURL string) error {
+		emitMCP(pub, paneID, fmt.Sprintf("[mcp] %q needs a sign-in. Open this link in a browser on this machine:\n  %s\n", name, authURL))
+		if runtime.GOOS == "darwin" {
+			go func() { _ = exec.Command("/usr/bin/open", authURL).Run() }()
+		}
+		return nil
+	}
+	if err := mgr.SignIn(ctx, name, open); err != nil {
+		return 0, err
+	}
+	emitMCP(pub, paneID, fmt.Sprintf("[mcp] signed in to %q (token kept in the OS keychain); connecting…\n", name))
+	return mgr.Reconnect(ctx, name)
 }

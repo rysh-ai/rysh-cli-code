@@ -21,15 +21,20 @@ import (
 // SlackAdapter implements the ChannelAdapter interface for Slack using Socket Mode.
 // It listens for messages on configured channels and replies in-thread.
 type SlackAdapter struct {
-	config          msg.ChannelConfig
-	inbound         chan InboundMessage
-	mu              sync.RWMutex
-	connected       bool
-	err             string
-	cancel          context.CancelFunc
-	client          *slack.Client
-	socketClient    *socketmode.Client
-	botUserID       string
+	config       msg.ChannelConfig
+	inbound      chan InboundMessage
+	mu           sync.RWMutex
+	connected    bool
+	err          string
+	cancel       context.CancelFunc
+	client       *slack.Client
+	socketClient *socketmode.Client
+	botUserID    string
+	homeTeamID   string // the bot install's team (auth.test)
+	// cursor is the catch-up position per DM channel (slack_catchup.go),
+	// guarded by curMu.
+	curMu           sync.Mutex
+	cursor          *slackCursor
 	allowedChannels map[string]bool
 	replyMode       string // "messages" (default) or "mentions"
 	// mentionDedup tracks message timestamps already processed as mentions
@@ -45,6 +50,9 @@ type SlackAdapter struct {
 	// up rather than that a goroutine was launched. Replaced on every Start
 	// (adapters are reused across stop/start cycles).
 	connectSig *connectSignal
+	// loopDone is closed when the CURRENT Start's connection loop has
+	// exited; Stop waits on it so no state is written after Stop returns.
+	loopDone chan struct{}
 
 	// received holds recent inbound messages for the human-governed
 	// slack_list/slack_read tools, capped at slackRecvCap. In-memory only:
@@ -55,6 +63,10 @@ type SlackAdapter struct {
 
 // slackRecvCap bounds the in-memory received-message store.
 const slackRecvCap = 200
+
+// slackCatchUpMax bounds how many direct messages per channel that arrived
+// while the adapter was stopped are read on a connect (ASSIST-HOSTED c).
+const slackCatchUpMax = 50
 
 // slackConnectTimeout bounds how long Start waits for the first Socket Mode
 // connection before reporting the channel as failed. A WebSocket handshake is
@@ -251,8 +263,10 @@ func (s *SlackAdapter) Start(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.botUserID = authResp.UserID
+	s.homeTeamID = authResp.TeamID
 	s.client = api
 	s.mu.Unlock()
+	s.loadCursor(authResp.TeamID, authResp.UserID)
 
 	// Build channel filter set from configured channel names/IDs.
 	s.allowedChannels = make(map[string]bool)
@@ -283,7 +297,14 @@ func (s *SlackAdapter) Start(ctx context.Context) error {
 	// Start the connection loop goroutine. It runs the event loop and
 	// RunContext, and automatically reconnects with exponential backoff
 	// when the connection drops (e.g., internet outage).
-	go s.connectionLoop(ctx, api)
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.loopDone = done
+	s.mu.Unlock()
+	go func() {
+		defer close(done)
+		s.connectionLoop(ctx, api)
+	}()
 
 	// Block until the socket is genuinely up. Reporting success at goroutine-
 	// launch time made every failure mode — invalid app token above all — look
@@ -316,6 +337,9 @@ func (s *SlackAdapter) Start(ctx context.Context) error {
 	return nil
 }
 
+// slackStopWait bounds how long Stop waits for the connection loop to exit.
+const slackStopWait = 10 * time.Second
+
 // Stop gracefully disconnects from Slack.
 // slackAPIOptions turns a ChannelConfig.APIBase into slack-go options. Empty
 // means production (slack.com). A non-empty value must pass ValidateAPIBase;
@@ -335,6 +359,19 @@ func (s *SlackAdapter) Stop() error {
 	slog.Debug("slack: stopping adapter")
 	if s.cancel != nil {
 		s.cancel()
+	}
+	// Wait for the loop: a catch-up still running would save its cursor
+	// (relative .rysh/channel-state path) after Stop returned. Bounded, since
+	// the user-name lookup takes no context.
+	s.mu.RLock()
+	done := s.loopDone
+	s.mu.RUnlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(slackStopWait):
+			slog.Warn("slack: connection loop still running after stop", "waited", slackStopWait)
+		}
 	}
 	s.mu.Lock()
 	s.connected = false
@@ -632,6 +669,13 @@ func (s *SlackAdapter) eventLoop(ctx context.Context, smClient *socketmode.Clien
 				s.mu.Unlock()
 				s.signalFirstConnect(nil) // releases a waiting Start
 				slog.Info("slack: connected via socket mode")
+				// Socket Mode keeps no backlog: read the direct messages that
+				// came while disconnected before any live event of this
+				// connection is handled, so each is delivered once, in order.
+				s.catchUp(ctx)
+				s.mu.Lock()
+				s.lastEventTime = time.Now()
+				s.mu.Unlock()
 			case socketmode.EventTypeDisconnect:
 				s.mu.Lock()
 				s.connected = false
@@ -672,6 +716,7 @@ func (s *SlackAdapter) handleEventsAPI(event slackevents.EventsAPIEvent) {
 	// Snapshot immutable fields under lock to avoid races with Stop().
 	s.mu.RLock()
 	botUserID := s.botUserID
+	homeTeam := s.homeTeamID
 	client := s.client
 	s.mu.RUnlock()
 
@@ -706,6 +751,12 @@ func (s *SlackAdapter) handleEventsAPI(event slackevents.EventsAPIEvent) {
 		if len(s.allowedChannels) > 0 && !s.isAllowedChannel(ev.Channel) {
 			slog.Debug("slack: drop message — channel not in allow-list",
 				"channel", ev.Channel, "allowed", s.allowedChannels)
+			return
+		}
+		// A direct message already handled (live or by a catch-up) is not
+		// handled again.
+		if ev.ChannelType == "im" && !s.admitTS(ev.Channel, ev.TimeStamp) {
+			slog.Debug("slack: drop direct message already handled", "channel", ev.Channel, "ts", ev.TimeStamp)
 			return
 		}
 		// Check if this MessageEvent contains a bot @mention. We need to know
@@ -786,6 +837,7 @@ func (s *SlackAdapter) handleEventsAPI(event slackevents.EventsAPIEvent) {
 		if isDM {
 			tagDirectMessage(metadata)
 		}
+		tagSlackWorkspace(metadata, homeTeam, event.TeamID, ev.UserTeam)
 
 		inMsg := InboundMessage{
 			SenderID:   ev.User,
@@ -855,6 +907,10 @@ func (s *SlackAdapter) handleEventsAPI(event slackevents.EventsAPIEvent) {
 				"thread_ts": ev.ThreadTimeStamp,
 				"mention":   "true",
 			},
+		}
+		tagSlackWorkspace(inMsg.Metadata, homeTeam, event.TeamID, ev.UserTeam)
+		if ev.Edited != nil {
+			inMsg.Metadata["edited"] = "true"
 		}
 		slog.Debug("slack: enqueueing app_mention to channel",
 			"sender", senderName, "thread", threadID)
@@ -960,4 +1016,23 @@ func truncateForLog(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+// tagSlackWorkspace records who an event comes from for the CHAT-TASK owner
+// check (T2 1566 C-3, 15457 LOW-1): workspace_id is the bot install's own team
+// (auth.test), never a value from the event; team_id is the event's team and
+// user_team the sender's. A sender whose team is not home is marked external.
+func tagSlackWorkspace(md map[string]string, home, eventTeam, userTeam string) {
+	if home != "" {
+		md["workspace_id"] = home
+	}
+	if eventTeam != "" {
+		md["team_id"] = eventTeam
+	}
+	if userTeam != "" {
+		md["user_team"] = userTeam
+	}
+	if home == "" || userTeam != home {
+		md["external"] = "true"
+	}
 }

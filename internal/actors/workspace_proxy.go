@@ -170,6 +170,14 @@ func (w *WorkspaceActor) startProxy() {
 	srv.SetBudgetFailClosed(w.cfg.Proxy.BudgetFailClosed)
 	// Model allowlist (design 001 §4.7). Empty ⇒ every model, as before.
 	srv.SetModelRules(w.cfg.Proxy.Models)
+	// Cheap-model routing (ROUTE). Empty ⇒ nothing is rewritten; an unsafe
+	// rule turns all routing off and says why.
+	if err := srv.SetRoutingRules(w.cfg.Proxy.Routing); err != nil {
+		slog.Warn("proxy: routing rules refused, routing is off", "err", err)
+	}
+	// A model the org policy pins is never routed away from (row 16122);
+	// syncManagedPolicy keeps it current on every policy load.
+	srv.SetRoutingPolicy(w.managed.rules.DefaultModel, w.managed.rules.ModelsAllowed)
 	// Org-wide ceiling (design 023 §4.2). Installed only when governance is
 	// actually on: a typed-nil in the interface would make every request take
 	// the lease path and read an empty lease as a partition.
@@ -244,14 +252,17 @@ func (w *WorkspaceActor) startLedgerClient() {
 	})
 	// T-1 (design 096): day totals for the usage history upload, built on
 	// the client's goroutine; sent only while the admin's setting is on.
-	days, limits := usageHistoryFeed(w.pub, w.sessionWorkspace())
+	days, limits, activity := usageHistoryFeed(w.pub, w.sessionWorkspace())
 	c.SetHistorySource(days)
+	c.SetActivitySource(activity) // TEAM-INSIGHTS agent hours, same switch
 	// T3-6: the batch names this machine (two machines of one member add up
 	// on the server) and carries the newest limit readings.
 	c.SetLimitsSource(limits)
 	c.SetMachineKey(usageMachineKey(w.cfg.Upstream.Workspace))
 	c.Start()
 	w.ledger = c
+	// TEAM-INSIGHTS: PRs this daemon merges go to the ledger as a URL hash.
+	w.reviewSvc().setMergedSink(c.RecordMergedPR)
 	// GW-FWD: batches go to the server over the upstream connection (the
 	// server reads ws.<workspace-uuid>.gateway.usage there, never this
 	// daemon's own bus). Dialled off the mailbox; until it is up, batches

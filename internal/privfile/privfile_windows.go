@@ -57,7 +57,7 @@ func createPrivateTemp(dir, pattern string) (*os.File, error) {
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return nil, err
 		}
-		name := filepath.Join(dir, pattern+hex.EncodeToString(rnd[:]))
+		name := filepath.Join(dir, tempName(pattern, hex.EncodeToString(rnd[:])))
 		p, err := windows.UTF16PtrFromString(name)
 		if err != nil {
 			return nil, err

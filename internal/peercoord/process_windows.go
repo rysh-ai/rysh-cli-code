@@ -11,6 +11,7 @@ import (
 func lockFile(*os.File) error {
 	return fmt.Errorf("managed peer agents require a Unix PTY host; use WSL on Windows")
 }
+func lockHeld(error) bool { return false }
 func unlockFile(*os.File) {}
 func checkSocketDirectory(os.FileInfo) error {
 	return fmt.Errorf("managed peer agents require a Unix PTY host")

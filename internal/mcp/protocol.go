@@ -82,7 +82,11 @@ type initializeParams struct {
 
 // clientCapabilities advertises optional client features. rysh consumes tools
 // only, so this is intentionally empty for Phase 0.
-type clientCapabilities struct{}
+type clientCapabilities struct {
+	// Extensions: MCP-APPS advertises the UI extension, so servers offer
+	// their app tools (io.modelcontextprotocol/ui).
+	Extensions map[string]any `json:"extensions,omitempty"`
+}
 
 // initializeResult is the server's reply to "initialize".
 type initializeResult struct {
@@ -108,6 +112,8 @@ type Tool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	// Meta is the tool's _meta; MCP-APPS reads its ui resource from it.
+	Meta json.RawMessage `json:"_meta,omitempty"`
 }
 
 // toolsListParams carries the optional pagination cursor for "tools/list".
