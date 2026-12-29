@@ -9,9 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/creack/pty"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
 )
@@ -106,17 +109,18 @@ func TestSandboxShareByEmail(t *testing.T) {
 	if code != 0 || err != nil {
 		t.Fatalf("share: %d %v", code, err)
 	}
-	if want := "PUT " + shPath + ` {"user_id":"` + shBob + `","access":"watch"}`; s.calls[len(s.calls)-1] != want {
+	if want := "PUT " + shPath + ` {"user_id":"` + shBob + `","access":"watch","client":"cli"}`; s.calls[len(s.calls)-1] != want {
 		t.Fatalf("calls = %q, want last %q", s.calls, want)
 	}
 	if !strings.Contains(out, "Bob@Example.com") || !strings.Contains(out, "can watch") {
 		t.Fatalf("out = %q", out)
 	}
+	ownerAnswers(t, "y\n")
 	code, out, _, err = runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: "BOB@example.com", Control: true})
 	if code != 0 || err != nil {
 		t.Fatalf("share --control: %d %v", code, err)
 	}
-	if want := "PUT " + shPath + ` {"user_id":"` + shBob + `","access":"control"}`; s.calls[len(s.calls)-1] != want {
+	if want := "PUT " + shPath + ` {"user_id":"` + shBob + `","access":"control","client":"cli","confirm_agent_limits":true}`; s.calls[len(s.calls)-1] != want {
 		t.Fatalf("calls = %q, want last %q", s.calls, want)
 	}
 	if !strings.Contains(out, "can steer the agent, which can run commands in this sandbox") {
@@ -132,7 +136,7 @@ func TestSandboxShareByUserIDAndNonMember(t *testing.T) {
 	if code, _, _, err := runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: shCarol}); code != 0 || err != nil {
 		t.Fatalf("share by id: %d %v", code, err)
 	}
-	if want := "PUT " + shPath + ` {"user_id":"` + shCarol + `","access":"watch"}`; s.calls[len(s.calls)-1] != want {
+	if want := "PUT " + shPath + ` {"user_id":"` + shCarol + `","access":"watch","client":"cli"}`; s.calls[len(s.calls)-1] != want {
 		t.Fatalf("calls = %q", s.calls)
 	}
 	for _, who := range []string{"dave@example.com", shGone, "bob"} {
@@ -206,5 +210,166 @@ func TestSandboxShareNotFoundSaysSharingIsOff(t *testing.T) {
 		if code == 0 || err == nil || !strings.Contains(err.Error(), "sharing is not on for this workspace") {
 			t.Errorf("%s: %d %v", a.Sub, code, err)
 		}
+	}
+}
+
+// T2 3504 (web 99ece3d7, rysh-server c51ab932): every share PUT, watch and
+// control, says it came from the CLI ("client":"cli"); the wants above carry it.
+
+// SH-1 CB-4d (T2 3502 WD-1, web 99ece3d7, design r8 section 3d): before every
+// control grant the owner reads three lines, word for word, and answers y;
+// only then is confirm_agent_limits sent. It is never remembered.
+var shareControlLines = []string{
+	"With control, they can ask the agents in this sandbox to do anything an agent may do without asking you first.",
+	"rysh cannot see all of an agent's permission settings, and it spots a permission prompt by reading the screen, so it can miss one: their keys could answer a prompt meant for you.",
+	"If rysh sees that an agent here was started with its permission prompts turned off, it will not give control, and it takes control back if one is started that way later.",
+}
+
+// shareAgentMarkers are the agent env markers a control grant refuses under
+// (CL-2): each is set by an agent in the commands its tools run.
+var shareAgentMarkers = map[string]string{
+	"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "CODEX_SANDBOX": "seatbelt", "GEMINI_CLI": "1",
+}
+
+// ownerAnswers makes answer what the owner types at a terminal: stdin and
+// stderr are pseudo-terminals (CL-1) and no agent marker is set (CL-2). An
+// empty answer is an end of input (^D).
+func ownerAnswers(t *testing.T, answer string) {
+	t.Helper()
+	for k := range shareAgentMarkers {
+		t.Setenv(k, "")
+	}
+	in := shareTTY(t, answer)
+	errTTY := shareTTY(t, "")
+	oldIn, oldErr := os.Stdin, os.Stderr
+	os.Stdin, os.Stderr = in, errTTY
+	t.Cleanup(func() { os.Stdin, os.Stderr = oldIn, oldErr })
+}
+
+// shareTTY opens a pseudo-terminal, types answer into it (an empty answer
+// types ^D) and returns its terminal end.
+func shareTTY(t *testing.T, answer string) *os.File {
+	t.Helper()
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty: %v", err)
+	}
+	t.Cleanup(func() { ptmx.Close(); tty.Close() })
+	if answer == "" {
+		answer = "\x04"
+	}
+	if _, err := ptmx.WriteString(answer); err != nil {
+		t.Fatalf("type: %v", err)
+	}
+	go func() { _, _ = io.Copy(io.Discard, ptmx) }() // the echo
+	return tty
+}
+
+// pipeFile returns the read end of a pipe holding text (not a terminal).
+func pipeFile(t *testing.T, text string) *os.File {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	_, _ = w.WriteString(text)
+	w.Close()
+	t.Cleanup(func() { r.Close() })
+	return r
+}
+
+// wantControlRefused runs a control grant and wants it refused before any
+// share call, with an error that names the web share panel.
+func wantControlRefused(t *testing.T, why string) {
+	t.Helper()
+	s := &shareCLIServer{}
+	c := s.client(t)
+	code, _, _, err := runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: "bob@example.com", Control: true})
+	if code == 0 || err == nil || !strings.Contains(err.Error(), "control not given") || !strings.Contains(err.Error(), "share panel") {
+		t.Errorf("%s: %d %v, want control not given, naming the web share panel", why, code, err)
+	}
+	for _, call := range s.calls {
+		if strings.HasPrefix(call, "PUT ") {
+			t.Errorf("%s: a share call was made: %q", why, call)
+		}
+	}
+}
+
+// SH-1 CB-4d CL-1 (T2 3504): a control grant needs stdin AND stderr to be
+// terminals, so a piped y (an agent in the owner's session) never confirms;
+// no flag skips the question.
+func TestSandboxShareControlNeedsATerminal(t *testing.T) {
+	t.Run("stdin a pipe", func(t *testing.T) {
+		ownerAnswers(t, "y\n")
+		os.Stdin = pipeFile(t, "y\n")
+		wantControlRefused(t, "stdin a pipe")
+	})
+	t.Run("stderr a pipe", func(t *testing.T) {
+		ownerAnswers(t, "y\n")
+		_, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+		t.Cleanup(func() { w.Close() })
+		os.Stderr = w
+		wantControlRefused(t, "stderr a pipe")
+	})
+}
+
+// SH-1 CB-4d CL-2 (T2 3504, recommended): a control grant is refused inside
+// an agent's tool call, even at a terminal and with a y.
+func TestSandboxShareControlRefusedInsideAnAgent(t *testing.T) {
+	for k, v := range shareAgentMarkers {
+		t.Run(k, func(t *testing.T) {
+			ownerAnswers(t, "y\n")
+			t.Setenv(k, v)
+			wantControlRefused(t, k+"="+v)
+		})
+	}
+}
+
+func TestSandboxShareControlAsksTheOwnerEveryTime(t *testing.T) {
+	s := &shareCLIServer{}
+	c := s.client(t)
+	for i := 0; i < 2; i++ {
+		ownerAnswers(t, "y\n")
+		code, _, errOut, err := runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: "bob@example.com", Control: true})
+		if code != 0 || err != nil {
+			t.Fatalf("grant %d: %d %v", i+1, code, err)
+		}
+		for _, line := range shareControlLines {
+			if !strings.Contains(errOut, line) {
+				t.Fatalf("grant %d did not show the owner, word for word: %q\nshown: %q", i+1, line, errOut)
+			}
+		}
+		if !strings.Contains(errOut, "I understand. Give control this time. [y/N]") {
+			t.Fatalf("grant %d did not ask the owner: %q", i+1, errOut)
+		}
+		if want := "PUT " + shPath + ` {"user_id":"` + shBob + `","access":"control","client":"cli","confirm_agent_limits":true}`; s.calls[len(s.calls)-1] != want {
+			t.Fatalf("grant %d calls = %q, want last %q", i+1, s.calls, want)
+		}
+	}
+}
+
+func TestSandboxShareControlNotGivenWithoutAYes(t *testing.T) {
+	s := &shareCLIServer{}
+	c := s.client(t)
+	for _, answer := range []string{"", "\n", "n\n", "no\n", "yes please\n", "Y es\n"} {
+		s.calls = nil
+		ownerAnswers(t, answer)
+		code, _, _, err := runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: "bob@example.com", Control: true})
+		if code == 0 || err == nil || !strings.Contains(err.Error(), "control not given") {
+			t.Errorf("answer %q: %d %v, want control not given", answer, code, err)
+		}
+		for _, call := range s.calls {
+			if strings.HasPrefix(call, "PUT ") {
+				t.Errorf("answer %q: a share call was made: %q", answer, call)
+			}
+		}
+	}
+	// Watch asks nothing and sends no confirm.
+	s.calls = nil
+	if code, _, errOut, err := runShare(t, c, sandboxArgs{Sub: "share", ID: "abc12345", Name: "bob@example.com"}); code != 0 || err != nil || strings.Contains(errOut, "[y/N]") {
+		t.Fatalf("watch: %d %v, asked: %q", code, err, errOut)
 	}
 }

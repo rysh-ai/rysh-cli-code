@@ -122,13 +122,16 @@ func shellQuote(s string) string {
 // claude's conversation file; a turn checkpoint marks where it stood
 // (CHECKPOINT).
 type claudeInput struct {
-	HookEventName  string          `json:"hook_event_name"`
-	SessionID      string          `json:"session_id"`
-	Cwd            string          `json:"cwd"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	Message        string          `json:"message"`
-	TranscriptPath string          `json:"transcript_path"`
+	HookEventName string          `json:"hook_event_name"`
+	SessionID     string          `json:"session_id"`
+	Cwd           string          `json:"cwd"`
+	ToolName      string          `json:"tool_name"`
+	ToolInput     json.RawMessage `json:"tool_input"`
+	Message       string          `json:"message"`
+	// NotificationType is claude's kind of Notification (permission_prompt,
+	// idle_prompt, ...); absent from older claude (C2e).
+	NotificationType string `json:"notification_type"`
+	TranscriptPath   string `json:"transcript_path"`
 }
 
 // EmitOptions are `rysh hook emit`'s flags.
@@ -192,12 +195,18 @@ func Emit(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, o Emit
 	if in.HookEventName == "" {
 		in.HookEventName = o.Event
 	}
+	attnPane := hookAttentionPane(o.PaneID, os.Getenv("RYSH_PANE"))
 	pane := strings.TrimSpace(o.PaneID)
 	if pane == "" {
 		pane = strings.TrimSpace(os.Getenv("RYSH_PANE"))
 	}
 	if pane == "" {
 		pane = strings.TrimSpace(in.SessionID)
+	}
+	// SH-1 C2e: the pane's hook-reported prompt goes out before hooks.yaml
+	// runs (HC-2), so a slow on-needs-you hook never delays it.
+	if send, raised := hookAttentionOf(in); send && attnPane != "" && o.Session != "" {
+		sendHookAttention(o.RyshDir, o.Session, attnPane, raised, stderr)
 	}
 	cfg := Load(o.RyshDir)
 	env := Env{Dir: workspaceDir(o.RyshDir), Vars: []string{"RYSH_PANE=" + pane}}

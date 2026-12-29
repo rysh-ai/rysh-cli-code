@@ -718,7 +718,14 @@ func (s *Server) handleWebSocket(c *gin.Context) {
 		s.logRefused(r, "websocket origin")
 		return false
 	}
-	u.Subprotocols = []string{ControlSubprotocol, TokenSubprotocol}
+	u.Subprotocols = []string{ControlSubprotocol, TokenSubprotocol,
+		ModeSubprotocolPrefix + modeWatch, ModeSubprotocolPrefix + modeControl}
+	mode, modeOK := streamMode(c.Request)
+	if !modeOK {
+		s.logRefused(c.Request, "websocket mode")
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
 	conn, err := u.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
@@ -733,6 +740,7 @@ func (s *Server) handleWebSocket(c *gin.Context) {
 		sizeClientID:  fmt.Sprintf("web:%d", s.nextClientSeq.Add(1)),
 		sizedPanes:    make(map[string]bool),
 		ownerDoor:     s.privateDoorOpen(c.Request),
+		mode:          mode,
 	}
 	client.login = s.connLogin(c, client.ownerDoor)
 	if !client.ownerDoor {

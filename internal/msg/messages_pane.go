@@ -512,6 +512,17 @@ type MsgAttentionAck struct {
 	PaneID string `json:"pane_id"`
 }
 
+// MsgPaneHookAttention is a bridged claude pane's own word that it shows the
+// owner a prompt (Raised) or that its turn moved on (SH-1 C2e). `rysh hook
+// emit` sends it on pane.<id>.hookattention; At is the sender's clock in unix
+// ms, so the pane drops a message older than the last it took (HC-4). It
+// never carries the notification's text (HC-5).
+type MsgPaneHookAttention struct {
+	PaneID string `json:"pane_id"`
+	Raised bool   `json:"raised"`
+	At     int64  `json:"at"`
+}
+
 // MsgAttentionEnable enables attention for a humanoid or approval pane.
 type MsgAttentionEnable struct {
 	PaneID       string `json:"pane_id,omitempty"`
@@ -531,6 +542,17 @@ type MsgAttentionDisable struct {
 type MsgPaneWithdrawApproval struct {
 	PaneID string `json:"pane_id"`
 	Reason string `json:"reason,omitempty"`
+}
+
+// MsgPaneTogetherHeld tells a pane that its together request (SHARED-PANES
+// A3) is held after the local yes (On), or no longer (On false). Display only:
+// the pane shows it as live meta for the app's share header, and the approval
+// gate never reads it. Until is the gate's timeout in unix millis.
+type MsgPaneTogetherHeld struct {
+	PaneID    string `json:"pane_id"`
+	RequestID string `json:"request_id"`
+	Until     int64  `json:"until,omitempty"`
+	On        bool   `json:"on,omitempty"`
 }
 
 // MsgReloadPromptsRequest asks the active WorkspaceActor to re-read the

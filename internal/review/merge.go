@@ -355,12 +355,30 @@ func PlanMerge(ctx context.Context, in PlanInput) (MergePlan, error) {
 	} else {
 		g.TodosOpen, g.TodosErr = in.Todos()
 	}
-	if in.Rules.Err == nil && len(in.Rules.BlockOn) > 0 {
-		if files, err := in.GH.PRFiles(ctx, pr.Number); err != nil {
-			g.SecurityErr = err
-		} else {
-			s := ScanPR(files, in.ShellDeny)
-			g.Security = &s
+	if in.Rules.Err == nil && (len(in.Rules.BlockOn) > 0 || in.Rules.RequirePolicyCheck) {
+		files, err := in.GH.PRFiles(ctx, pr.Number)
+		if len(in.Rules.BlockOn) > 0 {
+			if err != nil {
+				g.SecurityErr = err
+			} else {
+				s := ScanPR(files, in.ShellDeny)
+				g.Security = &s
+			}
+		}
+		if in.Rules.RequirePolicyCheck {
+			switch {
+			case err != nil:
+				g.FilesErr = err
+			case len(files) >= maxPRFilePages*100:
+				// The list may stop short: a policy file past it is not seen.
+				g.FilesErr = errors.New("more files than can be read")
+			default:
+				for _, f := range files {
+					if IsPolicyFile(f.Path) {
+						g.PolicyFiles = append(g.PolicyFiles, f.Path)
+					}
+				}
+			}
 		}
 	}
 	p.Gate = EvaluateGate(g)

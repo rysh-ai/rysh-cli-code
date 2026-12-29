@@ -142,6 +142,8 @@ func TestConnectFileRefusesAnythingButServerAndCode(t *testing.T) {
 		"a key named token":          good(`,"token":"x"`),
 		"a key nested in company":    fmt.Sprintf(`{"rysh_connect":1,"server":%q,"code":%q,"company":{"name":"Modern Bistro","slug":"firat","key":"x"},"expires_at":%q}`, srv.URL, connectFileCode, soon),
 		"a workspace key as a value": fmt.Sprintf(`{"rysh_connect":1,"server":%q,"code":%q,"company":{"name":"rysh_abcdEFGH1234abcdEFGH1234abcdEFGH","slug":"firat"},"expires_at":%q}`, srv.URL, connectFileCode, soon),
+		"an aipod key as a value":    fmt.Sprintf(`{"rysh_connect":1,"server":%q,"code":%q,"company":{"name":" AIP_abcdEFGH1234abcdEFGH1234","slug":"firat"},"expires_at":%q}`, srv.URL, connectFileCode, soon),
+		"a corpex key as a value":    fmt.Sprintf(`{"rysh_connect":1,"server":%q,"code":%q,"company":{"name":"cpx_abcdEFGH1234abcdEFGH1234","slug":"firat"},"expires_at":%q}`, srv.URL, connectFileCode, soon),
 		"a second code before":       fmt.Sprintf(`{"rysh_connect":1,"code":"rysh_abcdEFGH1234abcdEFGH1234abcdEFGH","server":%q,"code":%q,"expires_at":%q}`, srv.URL, connectFileCode, soon),
 		"an unknown field":           good(`,"note":"hi"`),
 		"version 2":                  strings.Replace(good(""), `"rysh_connect":1`, `"rysh_connect":2`, 1),

@@ -155,6 +155,9 @@ func TestRegistryRestoreKeepsID(t *testing.T) {
 }
 
 func TestRegistryIDLessResolution(t *testing.T) {
+	// The fake first: its restore then runs after m.Close stopped the bot
+	// loops that read http.DefaultTransport.
+	fakeRecall(t)
 	m := NewManager()
 	t.Cleanup(m.Close)
 	// 0 meetings: the pre-registry answers.
@@ -179,7 +182,6 @@ func TestRegistryIDLessResolution(t *testing.T) {
 		t.Fatalf("ambiguous %+v", r)
 	}
 	// ... until one of them has a bot: then that one.
-	fakeRecall(t)
 	if r := m.Do(recallJoin("", two.ID), recallKeys, noopExec); r.Error != "" || r.ID != two.ID || r.BotID != botID {
 		t.Fatalf("join into pane meeting %+v", r)
 	}
@@ -227,9 +229,9 @@ func TestRegistryPaneLessCLIMeeting(t *testing.T) {
 // D4 is gone (design 043 D9): a session holds several Recall bots, each
 // on its own listener path; id-less commands then need an id.
 func TestRegistrySeveralRecallBotsPerSession(t *testing.T) {
-	h := newHostRig(t)
 	real := http.DefaultTransport
-	creates, leaves := fakeRecall(t)
+	creates, leaves := fakeRecall(t) // before the rig: restored after its m.Close
+	h := newHostRig(t)
 	a := register(t, h.m, Command{PaneID: "p1", URL: meetA})
 	b := register(t, h.m, Command{PaneID: "p2", URL: meetB})
 	for _, c := range []Command{recallJoin(meetA, a.ID), recallJoin(meetB, b.ID)} {
@@ -270,8 +272,8 @@ func TestRegistrySeveralRecallBotsPerSession(t *testing.T) {
 }
 
 func TestRegistryJoinByIDChecks(t *testing.T) {
+	fakeRecall(t) // before the rig: restored after its m.Close
 	h := newHostRig(t)
-	fakeRecall(t)
 	lk := register(t, h.m, Command{PaneID: "p1", Room: "room1", Server: "https://rysh.example"})
 	web := register(t, h.m, Command{PaneID: "p2", URL: meetA})
 	for name, c := range map[string]Command{

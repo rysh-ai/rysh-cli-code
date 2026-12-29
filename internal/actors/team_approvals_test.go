@@ -39,6 +39,11 @@ func (f *t1bFakeAPI) PostSelf(ctx context.Context, r teamapprove.Request) error 
 	return f.Post(ctx, r)
 }
 
+// PostShare records a share record like a team one (SHARED-PANES TG-8).
+func (f *t1bFakeAPI) PostShare(ctx context.Context, r teamapprove.Request) error {
+	return f.Post(ctx, r)
+}
+
 func (f *t1bFakeAPI) Close(_ context.Context, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -186,5 +191,30 @@ func TestPaneShareIndex(t *testing.T) {
 	var nilIx *paneShareIndex
 	if nilIx.share("p1") != teamapprove.ShareNone {
 		t.Error("no index is no share")
+	}
+}
+
+// SHARED-PANES TG-8: the share id of a pane's own control share, for the share
+// route; none for a view share, a tab share or an unshared pane.
+func TestPaneShareIndexShareID(t *testing.T) {
+	ix := newPaneShareIndex()
+	ix.record("pane", "p1", "control")
+	ix.setShareID("pane", "p1", "share-1")
+	ix.record("pane", "p2", "view")
+	ix.setShareID("pane", "p2", "share-2")
+	ix.record("tab", "t1", "control")
+	ix.setShareID("tab", "t1", "share-3")
+	for id, want := range map[string]string{"p1": "share-1", "p2": "", "t1": "", "p9": ""} {
+		if got := ix.shareID(id); got != want {
+			t.Errorf("shareID(%s) = %q, want %q", id, got, want)
+		}
+	}
+	ix.forget("p1")
+	if ix.shareID("p1") != "" {
+		t.Error("an unshared pane still has a share id")
+	}
+	var nilIx *paneShareIndex
+	if nilIx.shareID("p1") != "" {
+		t.Error("no index is no share id")
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/webauto"
 )
 
@@ -165,6 +166,9 @@ type UpstreamConfig struct {
 	AgentAPI               string   `yaml:"agent_api"`      // SC-C3 (ledger 439 C3-3): "read" or "steer" lets the hosted agent API reach this daemon; "" (default) is off; read never implies steer
 	CommandBlocklist       []string `yaml:"command_blocklist"`
 	MaxSubscribersPerShare int      `yaml:"max_subscribers_per_share"`
+	// ApprovalsTogether (SHARED-PANES): a control-shared pane's file and tool
+	// approvals also need one watcher's yes on rysh.ai (trusted config only).
+	ApprovalsTogether bool `yaml:"approvals_together"`
 	// ForgedAPIAllow / ForgedAPIBlock are glob lists governing which forge-origin
 	// operations a remote subscriber may invoke on a forged-API share (Task 2,
 	// phase 2b). The block list always wins; a non-empty allow list requires a
@@ -859,6 +863,7 @@ type ryshUpstream struct {
 	AllowedCommands        []string `yaml:"allowed_commands"`
 	CommandApproval        bool     `yaml:"command_approval"`
 	TeamApprovals          bool     `yaml:"team_approvals"`
+	ApprovalsTogether      bool     `yaml:"approvals_together"`
 	AgentAPI               string   `yaml:"agent_api"`
 	Governance             bool     `yaml:"governance"`              // GW-FWD: was dropped at the top level
 	GovernanceOnPartition  string   `yaml:"governance_on_partition"` // with it
@@ -1382,12 +1387,19 @@ type ryshRegistry struct {
 // configured org file that is missing OR unparseable fails closed at load.
 type PolicyConfig struct {
 	// OrgFile is the org policy file path ("~" expanded, made absolute at
-	// load). `[policy] org_file` or RYSH_ORG_POLICY (env wins).
+	// load). `[policy] org_file` or RYSH_ORG_POLICY (env wins). With
+	// `[policy] org_repo` it is the pinned source policy.PinnedOrgSource
+	// builds, which policy.LoadOrg reads.
 	OrgFile string
 }
 
 type ryshPolicy struct {
 	OrgFile string `yaml:"org_file"`
+	// org_repo, org_repo_sha and org_repo_path (POLICY-CODE step 3): the org
+	// policy is the file at one pinned commit of a local clone.
+	OrgRepo     string `yaml:"org_repo"`
+	OrgRepoSHA  string `yaml:"org_repo_sha"`
+	OrgRepoPath string `yaml:"org_repo_path"`
 }
 
 type ReplayConfig struct {
@@ -2189,6 +2201,10 @@ func loadFromBytes(path string, data []byte, cfg Config) (Config, error) {
 	if v := strings.TrimSpace(f.Policy.OrgFile); v != "" {
 		cfg.Policy.OrgFile = absOrEmpty(expandHome(v))
 	}
+	if r := f.Policy; strings.TrimSpace(r.OrgRepo+r.OrgRepoSHA+r.OrgRepoPath) != "" {
+		cfg.Policy.OrgFile = policy.PinnedOrgSource(absOrEmpty(expandHome(strings.TrimSpace(r.OrgRepo))),
+			strings.TrimSpace(r.OrgRepoSHA), strings.TrimSpace(r.OrgRepoPath), strings.TrimSpace(r.OrgFile) != "")
+	}
 	if f.Metrics.Prometheus {
 		cfg.MetricsEnabled = true
 	}
@@ -2237,6 +2253,9 @@ func loadFromBytes(path string, data []byte, cfg Config) (Config, error) {
 	}
 	if f.Upstream.TeamApprovals {
 		cfg.Upstream.TeamApprovals = true
+	}
+	if f.Upstream.ApprovalsTogether {
+		cfg.Upstream.ApprovalsTogether = true
 	}
 	if v := AgentAPILevel(f.Upstream.AgentAPI); v != "" {
 		cfg.Upstream.AgentAPI = v

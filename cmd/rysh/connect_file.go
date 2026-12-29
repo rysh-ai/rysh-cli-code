@@ -28,6 +28,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/config"
 )
 
 const (
@@ -123,8 +125,8 @@ func readConnectFile(path string, now time.Time) (server, code string, err error
 // checkConnectFileTokens walks the raw JSON token by token, so a duplicated
 // key or a nested object cannot hide what the typed decode would drop: the top
 // level must be one object, no field may carry a credential's name, and no
-// string but the top-level code may look like a rysh secret (workspace keys
-// are "rysh_" + random characters).
+// string but the top-level code may look like a rysh secret (a workspace key
+// starts with one of config.ProductKeyPrefixes).
 func checkConnectFileTokens(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -192,7 +194,7 @@ func walkConnectFileValue(dec *json.Decoder, depth int, isCode bool) error {
 			}
 		}
 	case string:
-		if !isCode && strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "rysh_") {
+		if !isCode && config.LooksLikeProductKey(v) {
 			return errors.New("it carries a rysh secret besides the code; a connect file never carries a key")
 		}
 	}

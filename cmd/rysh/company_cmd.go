@@ -36,6 +36,13 @@ func runCompanyCLI(cfg config.Config, args []string) error {
 	}
 	if cfgFlag != "" {
 		cfg = config.LoadFrom(cfgFlag)
+	} else {
+		// No binding here: the one `login` saved, when the approver named a
+		// company (corpex binding via login, sprint 0.2.36).
+		var err error
+		if cfg, err = companyConfigFromLogin(cfg, productLoginDir); err != nil {
+			return err
+		}
 	}
 	usage := errors.New(progname.Rewrite("usage: rysh company <status|orders|enquiries|activity|services|mcp> [--json] [--config <file>]"))
 	if len(args) == 0 {
@@ -44,6 +51,7 @@ func runCompanyCLI(cfg config.Config, args []string) error {
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	if !cfg.Company.Enabled() || strings.TrimSpace(cfg.Upstream.APIKey) == "" {
 		return errors.New(progname.Rewrite("rysh company: this directory is not bound to a company\n" +
+			"  sign in and pick the company on the approval page:  rysh login\n" +
 			"  in a running session:  ##config load <file>   (the file comes from the company page)\n" +
 			"  from a shell:          rysh company " + sub + " --config <file>"))
 	}
@@ -57,13 +65,16 @@ func runCompanyCLI(cfg config.Config, args []string) error {
 		return client.Fetch(ctx, companyID)
 	})
 	tools.books = clientBooks{client: client, companyID: companyID}
+	tools.site = companySiteName(server)
 
 	switch sub {
 	case "mcp":
 		if writeServer {
 			// The company-write server (CD5): its own process, registered
 			// with --approve; the read tools are not on it.
-			return serveCompanyWriteMCP(os.Stdin, os.Stdout, newCompanyWriteTools(clientWriter{client: client, companyID: companyID}, companyID))
+			wt := newCompanyWriteTools(clientWriter{client: client, companyID: companyID}, companyID)
+			wt.site = tools.site
+			return serveCompanyWriteMCP(os.Stdin, os.Stdout, wt)
 		}
 		return serveCompanyMCP(os.Stdin, os.Stdout, tools)
 	case "status", "orders", "enquiries", "activity", "services":

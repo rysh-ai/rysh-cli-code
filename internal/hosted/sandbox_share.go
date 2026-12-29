@@ -57,8 +57,16 @@ func (c *Client) SandboxShares(ctx context.Context, id string) ([]SandboxShare, 
 	return out.Shares, err
 }
 
-// SandboxShare shares sandbox id with member userID at access.
+// SandboxShare shares sandbox id with member userID at access, with no
+// confirm of the agent limits (a control grant then gets the server's 400).
 func (c *Client) SandboxShare(ctx context.Context, id, userID, access string) error {
+	return c.SandboxShareConfirmed(ctx, id, userID, access, false)
+}
+
+// SandboxShareConfirmed is SandboxShare with confirmAgentLimits: the owner
+// confirmed, for this grant only, what control allows (SH-1 CB-4d, WD-1).
+// The server requires it on every control grant and never stores it.
+func (c *Client) SandboxShareConfirmed(ctx context.Context, id, userID, access string, confirmAgentLimits bool) error {
 	if access != "watch" && access != "control" {
 		return fmt.Errorf("access must be watch or control, not %q", access)
 	}
@@ -69,10 +77,13 @@ func (c *Client) SandboxShare(ctx context.Context, id, userID, access string) er
 	if err != nil {
 		return err
 	}
+	// Client says where the grant came from (T2 3504: web|cli, for the audit).
 	body := struct {
-		UserID string `json:"user_id"`
-		Access string `json:"access"`
-	}{userID, access}
+		UserID  string `json:"user_id"`
+		Access  string `json:"access"`
+		Client  string `json:"client"`
+		Confirm bool   `json:"confirm_agent_limits,omitempty"`
+	}{userID, access, "cli", confirmAgentLimits}
 	return c.do(ctx, http.MethodPut, p, body, nil, nil)
 }
 

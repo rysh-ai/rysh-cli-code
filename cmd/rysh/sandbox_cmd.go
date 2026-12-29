@@ -450,7 +450,10 @@ func runSandboxCmd(cfg config.Config, args []string) (int, error) {
 	if a.Sub == "ssh" { // local only: the pinned config, no server call
 		return sandboxDo(context.Background(), nil, a, os.Stdin, os.Stdout, os.Stderr)
 	}
-	conn := hosted.Conn{URL: cfg.Upstream.URL, APIKey: cfg.Upstream.APIKey, WorkspaceID: cfg.Upstream.Workspace}
+	conn, err := sandboxConn(cfg, productLoginDir) // the project's, else the per-user sign-in (PD-CLI-LOGIN)
+	if err != nil {
+		return 1, fmt.Errorf("sandbox: %w", err)
+	}
 	if err := conn.Validate(); err != nil {
 		return 1, fmt.Errorf("sandbox: %w", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,33 @@ type GateInput struct {
 	// run. SecurityErr is set when the diff could not be read.
 	Security    *SecScan
 	SecurityErr error
+	// PolicyFiles are the pull request's files that are policy files, read
+	// when merge.require_policy_check is on; FilesErr is set when the file
+	// list could not be read.
+	PolicyFiles []string
+	FilesErr    error
+}
+
+// PolicyCheckName is the check a pull request that changes a policy file
+// must pass under merge.require_policy_check (POLICY-CODE step 2).
+const PolicyCheckName = "rysh/policy"
+
+// IsPolicyFile reports whether path, in a pull request, is a policy file.
+// Any file named policy.yaml counts (the project's .rysh/policy.yaml, an org
+// policy repository's file): wider than rysh loads, never narrower.
+func IsPolicyFile(p string) bool { return p != "" && path.Base(p) == policy.FileName }
+
+// checkPassed reports whether the check named name read as success.
+func checkPassed(in GateInput, name string) bool {
+	if in.ChecksErr != nil {
+		return false
+	}
+	for _, c := range in.Checks.List {
+		if c.Name == name && c.State == "success" {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateGate is the merge decision over in. Pure: no I/O.
@@ -132,6 +160,17 @@ func EvaluateGate(in GateInput) Gate {
 			if len(missing) > 0 {
 				add("checks_unknown", "required check(s) not passed: "+strings.Join(missing, ", "))
 			}
+		}
+	}
+
+	// POLICY-CODE step 2: a policy change merges only after rysh/policy
+	// passed, and a file list that was not read cannot rule one out.
+	if r.Err == nil && r.RequirePolicyCheck {
+		switch {
+		case in.FilesErr != nil:
+			add("policy_unchecked", "the pull request's files could not be read, so a policy change cannot be ruled out (merge.require_policy_check)")
+		case len(in.PolicyFiles) > 0 && !checkPassed(in, PolicyCheckName):
+			add("policy_unchecked", "the pull request changes a policy file ("+safeWord(strings.Join(in.PolicyFiles, ", "))+") and the "+PolicyCheckName+" check has not passed (merge.require_policy_check)")
 		}
 	}
 

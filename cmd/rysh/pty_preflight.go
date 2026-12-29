@@ -28,6 +28,7 @@ var ptylessCommands = map[string]bool{
 	"script":         true,
 	"schedule":       true, // alias of exec -- ##cron (gap06)
 	"trigger":        true, // alias of exec -- ##trigger (gap06)
+	"prompts":        true, // alias of exec -- ##prompts (PROMPT-LIB)
 	"prompt":         true,
 	"install":        true,
 	"list-packages":  true,
@@ -50,6 +51,7 @@ var ptylessCommands = map[string]bool{
 	"connect":   true,
 	"doctor":    true,
 	"import":    true,
+	"policy":    true, // rysh policy check reads two files; no pane
 	"channel":   true,
 	"version":   true,
 	"--version": true,

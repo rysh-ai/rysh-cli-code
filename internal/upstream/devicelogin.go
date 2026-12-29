@@ -83,13 +83,29 @@ func CheckKeyBase(base string) (string, error) {
 // key. The base it polled is the only server the key is meant for: whatever
 // server_url or workspace_id the token answer carries is ignored (DV-4). No
 // code or key is ever logged or put in an error (DV-8).
+// DeviceGrant is what an approved sign-in hands back: the key, and on a
+// product site whose approver named one of their companies, a one-time
+// company connect code (corpex binding via login, sprint 0.2.36). The code is
+// a credential: it is claimed once, never printed.
+type DeviceGrant struct {
+	APIKey             string
+	CompanyConnectCode string
+}
+
+// DeviceLogin is DeviceLoginGrant for a caller that needs only the key.
 func DeviceLogin(ctx context.Context, o DeviceLoginOpts) (string, error) {
+	g, err := DeviceLoginGrant(ctx, o)
+	return g.APIKey, err
+}
+
+// DeviceLoginGrant runs the device flow and returns the whole grant.
+func DeviceLoginGrant(ctx context.Context, o DeviceLoginOpts) (DeviceGrant, error) {
 	base, err := CheckKeyBase(o.Base)
 	if err != nil {
-		return "", err
+		return DeviceGrant{}, err
 	}
 	if err := localonly.Check("upstream"); err != nil {
-		return "", err
+		return DeviceGrant{}, err
 	}
 	sleep := o.Sleep
 	if sleep == nil {
@@ -107,10 +123,10 @@ func DeviceLogin(ctx context.Context, o DeviceLoginOpts) (string, error) {
 	}
 	status, body, err := postJSON(ctx, c, base+"/api/device/code", map[string]string{"label": o.Label})
 	if err != nil {
-		return "", err
+		return DeviceGrant{}, err
 	}
 	if status != http.StatusOK || json.Unmarshal(body, &code) != nil || code.DeviceCode == "" || code.UserCode == "" {
-		return "", fmt.Errorf("%s did not give a sign-in code (HTTP %d) — is that a rysh server?", base, status)
+		return DeviceGrant{}, fmt.Errorf("%s did not give a sign-in code (HTTP %d) — is that a rysh server?", base, status)
 	}
 	interval := time.Duration(code.Interval) * time.Second
 	if interval <= 0 {
@@ -125,26 +141,48 @@ func DeviceLogin(ctx context.Context, o DeviceLoginOpts) (string, error) {
 			VerificationURIComplete: code.VerificationURIComplete, ExpiresIn: int(expiry / time.Second), Interval: int(interval / time.Second)})
 	}
 
+	// last is what the latest failed poll got. A poll that fails in passing
+	// (no answer, HTTP 429 or 5xx) does not end the sign-in: a person may
+	// still be approving it, so the next poll carries on until expires_in.
+	last := ""
+	expired := func() error {
+		if last != "" {
+			return fmt.Errorf("the sign-in code expired before it was approved; sign in again (the last poll got %s)", last)
+		}
+		return errors.New("the sign-in code expired before it was approved; sign in again")
+	}
 	for waited := time.Duration(0); ; {
 		if waited >= expiry {
-			return "", errors.New("the sign-in code expired before it was approved — run ##upstream login again")
+			return DeviceGrant{}, expired()
 		}
 		if err := sleep(ctx, interval); err != nil {
-			return "", err
+			return DeviceGrant{}, err
 		}
 		waited += interval
 		status, body, err := postJSON(ctx, c, base+"/api/device/token", map[string]string{"device_code": code.DeviceCode})
 		if err != nil {
-			return "", err
+			if ctx.Err() != nil {
+				return DeviceGrant{}, ctx.Err()
+			}
+			last = "no answer from the server"
+			continue
+		}
+		if status == http.StatusTooManyRequests || status >= 500 {
+			last = fmt.Sprintf("HTTP %d", status)
+			if status == http.StatusTooManyRequests {
+				interval += deviceSlowDownStep
+			}
+			continue
 		}
 		if status == http.StatusOK {
 			var tok struct {
-				APIKey string `json:"api_key"`
+				APIKey             string `json:"api_key"`
+				CompanyConnectCode string `json:"company_connect_code"`
 			}
 			if json.Unmarshal(body, &tok) != nil || tok.APIKey == "" {
-				return "", fmt.Errorf("%s approved the sign-in but sent no key", base)
+				return DeviceGrant{}, fmt.Errorf("%s approved the sign-in but sent no key", base)
 			}
-			return tok.APIKey, nil
+			return DeviceGrant{APIKey: tok.APIKey, CompanyConnectCode: strings.TrimSpace(tok.CompanyConnectCode)}, nil
 		}
 		var e struct {
 			Error string `json:"error"`
@@ -155,11 +193,11 @@ func DeviceLogin(ctx context.Context, o DeviceLoginOpts) (string, error) {
 		case "slow_down":
 			interval += deviceSlowDownStep
 		case "access_denied":
-			return "", errors.New("the sign-in was denied on the phone")
+			return DeviceGrant{}, errors.New("the sign-in was denied")
 		case "expired_token":
-			return "", errors.New("the sign-in code expired before it was approved — run ##upstream login again")
+			return DeviceGrant{}, expired()
 		default:
-			return "", fmt.Errorf("%s answered the sign-in poll with HTTP %d", base, status)
+			return DeviceGrant{}, fmt.Errorf("%s answered the sign-in poll with HTTP %d", base, status)
 		}
 	}
 }

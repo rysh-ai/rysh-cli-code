@@ -24,6 +24,9 @@ rysh sandbox signup --email <their address> --agent-name <your name> --server <u
   itself. Never confirm it for them.
 - The key comes back once. It is saved owner-only and the reply names the
   file (`key_file`); never paste the key anywhere else.
+- If this computer has no sign-in yet, the new workspace becomes it (the
+  reply names `login_dir`), so the sandbox commands work at once from any
+  directory. A sign-in that is already there is kept as it is.
 - If you cannot wait, add `--no-wait` and later run
   `rysh sandbox signup --poll <signup-id>`.
 

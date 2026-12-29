@@ -33,8 +33,11 @@ type SlackAdapter struct {
 	homeTeamID   string // the bot install's team (auth.test)
 	// cursor is the catch-up position per DM channel (slack_catchup.go),
 	// guarded by curMu.
-	curMu           sync.Mutex
-	cursor          *slackCursor
+	curMu  sync.Mutex
+	cursor *slackCursor
+	// curClosed is set by Stop once it has waited: a catch-up that outlived
+	// the wait saves nothing after Stop returned. loadCursor clears it.
+	curClosed       bool
 	allowedChannels map[string]bool
 	replyMode       string // "messages" (default) or "mentions"
 	// mentionDedup tracks message timestamps already processed as mentions
@@ -53,6 +56,8 @@ type SlackAdapter struct {
 	// loopDone is closed when the CURRENT Start's connection loop has
 	// exited; Stop waits on it so no state is written after Stop returns.
 	loopDone chan struct{}
+	// stopWait overrides slackStopWait when set (tests).
+	stopWait time.Duration
 
 	// received holds recent inbound messages for the human-governed
 	// slack_list/slack_read tools, capped at slackRecvCap. In-memory only:
@@ -366,13 +371,20 @@ func (s *SlackAdapter) Stop() error {
 	s.mu.RLock()
 	done := s.loopDone
 	s.mu.RUnlock()
+	wait := s.stopWait
+	if wait == 0 {
+		wait = slackStopWait
+	}
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(slackStopWait):
-			slog.Warn("slack: connection loop still running after stop", "waited", slackStopWait)
+		case <-time.After(wait):
+			slog.Warn("slack: connection loop still running after stop", "waited", wait)
 		}
 	}
+	s.curMu.Lock()
+	s.curClosed = true
+	s.curMu.Unlock()
 	s.mu.Lock()
 	s.connected = false
 	s.client = nil

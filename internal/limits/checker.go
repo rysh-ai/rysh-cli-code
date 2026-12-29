@@ -44,8 +44,107 @@ type ResourceLimits struct {
 
 // Entitlements is the plan as it applies to the key's workspace.
 type Entitlements struct {
-	Product string `json:"product"`
-	Plan    string `json:"plan"`
+	Product string            `json:"product"`
+	Plan    string            `json:"plan"`
+	Items   []EntitlementItem `json:"items"`
+}
+
+// EntitlementItem is one key of the plan (server entitlements.ViewItem):
+// Value -1 unlimited, 0 not included; Enforced means the server refuses it,
+// not only logs it (the rollout enforces keys one at a time).
+type EntitlementItem struct {
+	Key      string `json:"key"`
+	Value    int64  `json:"value"`
+	Enforced bool   `json:"enforced"`
+}
+
+// PRReview is the plan key for a rysh review posted on a pull request.
+const PRReview = "pr_review"
+
+// ErrPlanRequired is a CheckCap refusal: the plan does not include the key.
+var ErrPlanRequired = errors.New("not on your plan")
+
+// planRequiredError is the refusal the user reads: the feature, the plan and
+// where to upgrade. errors.Is(err, ErrPlanRequired) holds.
+type planRequiredError struct{ msg string }
+
+func (e planRequiredError) Error() string        { return e.msg }
+func (e planRequiredError) Is(target error) bool { return target == ErrPlanRequired }
+
+func (c *Checker) planRequired(what, plan, upgradeURL string) error {
+	on := "your plan"
+	if plan = strings.TrimSpace(plan); plan != "" {
+		on = "your " + plan + " plan"
+	}
+	return planRequiredError{fmt.Sprintf("%s is not on %s%s", what, on, c.upgradeHint(upgradeURL))}
+}
+
+// CheckCap asks whether the plan includes the cap key before a feature the
+// server never sees (a pull request review posts to GitHub with the user's
+// token). It reads the entitlement items the server puts on GET
+// /api/resource/limits: one GET when nothing is cached, then the session's
+// cache (refreshed like the pane limits). It refuses when the plan lacks the
+// key and the server enforces it, or when the server answers 402. A key in
+// shadow is logged and passes, as on the server; so do an included or
+// unknown key and a server whose entitlements layer is off. It fails open
+// only when the server cannot answer (unreachable, 5xx), with a log line.
+// No server configured or local-only mode: nothing to ask, it passes.
+func (c *Checker) CheckCap(key, what string) error {
+	if !c.Enabled() || localonly.Check("limits") != nil {
+		return nil
+	}
+	c.mu.RLock()
+	l := c.cached
+	c.mu.RUnlock()
+	if l != nil {
+		c.refreshIfStale()
+	} else {
+		fetched, err := c.doFetchLimits()
+		var st *fetchStatusError
+		switch {
+		case err == nil:
+			c.mu.Lock()
+			c.cached = fetched
+			c.lastFetch = time.Now()
+			c.mu.Unlock()
+			l = fetched
+		case errors.Is(err, errLimitsUnauthorized):
+			c.dropIfUnauthorized(err)
+			return fmt.Errorf("%s: the server does not accept this sign-in; sign in again", what)
+		case errors.As(err, &st) && st.code == http.StatusPaymentRequired:
+			var body struct {
+				UpgradeURL string `json:"upgrade_url"`
+			}
+			_ = json.Unmarshal(st.body, &body)
+			return c.planRequired(what, "", body.UpgradeURL)
+		case errors.As(err, &st) && st.code < 500:
+			return fmt.Errorf("%s: the plan check was refused: %v", what, err)
+		default:
+			slog.Warn("plan check: the server could not answer; allowed", "key", key, "err", err)
+			return nil
+		}
+	}
+	if l.Entitlements == nil {
+		return nil
+	}
+	for _, it := range l.Entitlements.Items {
+		if it.Key != key {
+			continue
+		}
+		if it.Value != 0 {
+			return nil
+		}
+		if !it.Enforced {
+			slog.Info("plan check (shadow): not on the plan, allowed", "key", key, "plan", l.Entitlements.Plan)
+			return nil
+		}
+		plan := l.PlanName
+		if plan == "" {
+			plan = l.Entitlements.Plan
+		}
+		return c.planRequired(what, plan, l.UpgradeURL)
+	}
+	return nil
 }
 
 // Team reports whether the workspace is a Team workspace (T1b team
@@ -267,7 +366,7 @@ func (c *Checker) doFetchLimits() (*ResourceLimits, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("fetch limits: HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, &fetchStatusError{code: resp.StatusCode, body: body}
 	}
 
 	var limits ResourceLimits
@@ -276,6 +375,17 @@ func (c *Checker) doFetchLimits() (*ResourceLimits, error) {
 	}
 
 	return &limits, nil
+}
+
+// fetchStatusError is a limits fetch answered with a status other than 200
+// and 401; its text is the one the fetch always gave.
+type fetchStatusError struct {
+	code int
+	body []byte
+}
+
+func (e *fetchStatusError) Error() string {
+	return fmt.Sprintf("fetch limits: HTTP %d: %s", e.code, string(e.body))
 }
 
 // errLimitsUnauthorized is a limits fetch the server refused with 401: the

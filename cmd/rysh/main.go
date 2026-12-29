@@ -457,6 +457,15 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		os.Exit(code)
 		return nil
 
+	case "crash-report":
+		// rysh crash-report send <file>: a report the desktop app built (design
+		// 154). See crash_report_cmd.go.
+		if err := runCrashReportCmd(args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(crashReportExitCode(err))
+		}
+		return nil
+
 	case "privacy":
 		// rysh privacy — local-only mode and every path to a rysh server
 		// (SC-E9). Names and states only.
@@ -484,6 +493,14 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// exec_cmd.go (design 021 §3.3).
 		return runExecCmd(cfg, args)
 
+	case "login":
+		// rysh login [--server <url>]: sign this computer in through the
+		// browser and keep the sign-in per user (PD-CLI-LOGIN). See login_cmd.go.
+		if err := runLoginCmd(args); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return nil
 	case "sandbox":
 		// rysh sandbox …: rysh Sandboxes from a shell (rr-order-154 C10). exec
 		// exits with the remote command's code. See sandbox_cmd.go.
@@ -572,6 +589,11 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// rysh schedule <##cron args> — top-level alias of ##cron (gap06).
 		// See schedule_cmd.go.
 		return runScheduleCmd(cfg, args)
+
+	case "prompts":
+		// rysh prompts <##prompts args> — alias of ##prompts (PROMPT-LIB,
+		// root design 150). See prompts_cmd.go.
+		return runPromptsCmd(cfg, args)
 
 	case "trigger":
 		// rysh trigger <##trigger args> — signed loopback webhooks that start
@@ -744,6 +766,11 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 		// --apply writes behind a backup that --undo restores. See
 		// import_cmd.go.
 		return runImportCmd(args[1:])
+
+	case "policy":
+		// rysh policy check — dry-run a PR's policy file against its base
+		// (POLICY-CODE). See policy_check_cmd.go.
+		return runPolicyCmd(args[1:])
 
 	case "doctor":
 		// Diagnostics: provider / channels / daemon / config checks, each
@@ -1991,6 +2018,10 @@ func printUsage() {
 	usageLine("                    by name only) or Claude Code permissions as stricter policy;")
 	usageLine("                    --apply writes under .rysh/ behind a backup,")
 	usageLine("                    and rysh import --undo restores it.")
+	usageLine("       rysh policy check [--org] [--base FILE] FILE")
+	usageLine("                    compare a PR's policy file with its base and list every")
+	usageLine("                    command whose verdict changes; non-zero exit when FILE does")
+	usageLine("                    not parse, or with --org when a change loosens the org policy.")
 	usageLine("       rysh exec [--session <n>] [--tab-id <t>] [--pane-id <p>] [--json] -- '##<cmd>'")
 	usageLine("       rysh remote-serve [--session <n>]   (run over ssh by ##remote add; framed JSON on stdio)")
 	usageLine("       rysh notify test                    (send one needs-you test alert through notify.needs_you sinks)")
@@ -2057,6 +2088,7 @@ func printUsage() {
 	usageLine("       rysh script <file.rysh> [--print|--check] [--session <n>] [args...]")
 	usageLine("       rysh schedule add <name> \"<cron>\" <input...> | list | logs <name>   (= ##cron)")
 	usageLine("       rysh trigger add <name> <@agent prompt> | listen | list | logs <name>   (= ##trigger)")
+	usageLine("       rysh prompts [list] | show <name>[@v] | use <name>[@v] [k=v ...]   (= ##prompts; not rysh prompt)")
 	usageLine("                    run a bash script whose ##-prefixed lines are rysh commands.")
 	usageLine("                    The same file also runs under plain bash, where those lines")
 	usageLine("                    are comments. --print shows the transpiled bash; --check")

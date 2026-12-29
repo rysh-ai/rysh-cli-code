@@ -53,6 +53,7 @@ func statusIs(err error, code int) bool {
 type API interface {
 	Post(ctx context.Context, r Request) error
 	PostSelf(ctx context.Context, r Request) error
+	PostShare(ctx context.Context, r Request) error
 	Close(ctx context.Context, requestID, reason string) error
 }
 
@@ -72,9 +73,19 @@ type Bridge struct {
 	Redact func(string) string
 	// Respond publishes a remote answer to the pane's local gate.
 	Respond func(paneID string, r msg.MsgApprovalResponse)
+	// Deliver hands a together request's server answer to the gate in process
+	// (rysh-shared agentic RemoteApprovals.Deliver; A1 S-2): never a bus subject.
+	Deliver func(paneID, requestID string, approverIDs []string, decision string) bool
+	// Held says a together request is held after the local yes (on), until
+	// the gate's timeout, or no longer (SHARED-PANES A3): for the app's share
+	// header only. Nil is off.
+	Held func(paneID, requestID string, until time.Time, on bool)
 	// Notice writes one line into the pane, so an answer from rysh.ai shows
 	// where the request was asked (C5-3).
 	Notice func(paneID, line string)
+	// Route is where a team request goes first (APPROVE-ROUTE); nil or a nil
+	// result: the team.
+	Route func(paneID string, r msg.MsgApprovalRequest) *msg.ApprovalRoute
 	// Log is one structured log line (slog.Info in use).
 	Log func(m string, kv ...any)
 	// Now is the clock; nil is time.Now.
@@ -83,12 +94,14 @@ type Bridge struct {
 	once     sync.Once
 	tracker  *Tracker
 	mu       sync.Mutex
-	panes    map[string]string // request id -> pane id, for open upstream requests
-	seen     map[string]bool   // request ids already handled (a re-delivery is not a second POST)
-	logged   map[string]bool   // log-once keys
-	self     map[string]bool   // open self requests -> may rysh.ai approve (C5-1)
-	disabled bool              // the server refused this daemon (403) or has no T1b routes (404)
-	selfOff  bool              // the server refused or has no self route; team requests go on
+	panes    map[string]string    // request id -> pane id, for open upstream requests
+	seen     map[string]bool      // request ids already handled (a re-delivery is not a second POST)
+	logged   map[string]bool      // log-once keys
+	self     map[string]bool      // open self requests -> may rysh.ai approve (C5-1)
+	share    map[string]bool      // open together requests (SHARED-PANES): answers go by Deliver
+	until    map[string]time.Time // open together requests -> the gate's timeout (A3 Held)
+	disabled bool                 // the server refused this daemon (403) or has no T1b routes (404)
+	selfOff  bool                 // the server refused or has no self route; team requests go on
 }
 
 func (b *Bridge) init() {
@@ -103,6 +116,8 @@ func (b *Bridge) init() {
 		b.seen = map[string]bool{}
 		b.logged = map[string]bool{}
 		b.self = map[string]bool{}
+		b.share = map[string]bool{}
+		b.until = map[string]time.Time{}
 	})
 }
 
@@ -121,6 +136,10 @@ func (b *Bridge) logOnce(key, m string, kv ...any) {
 // user's own self record), else nothing.
 func (b *Bridge) Request(ctx context.Context, paneID string, r msg.MsgApprovalRequest) {
 	b.init()
+	if r.Together {
+		b.requestTogether(ctx, paneID, r)
+		return
+	}
 	kind := Kind(r.Type)
 	if kind == "" || r.RequestID == "" || !mintedID.MatchString(b.DaemonID) || b.Policy == nil {
 		return
@@ -169,6 +188,9 @@ func (b *Bridge) Request(ctx context.Context, paneID string, r msg.MsgApprovalRe
 		rec.RemoteApprove = &allow
 		err = b.API.PostSelf(ctx, rec)
 	} else {
+		if b.Route != nil {
+			rec.Route = b.Route(paneID, r)
+		}
 		err = b.API.Post(ctx, rec)
 	}
 	if err == nil {
@@ -202,6 +224,80 @@ func (b *Bridge) Request(ctx context.Context, paneID string, r msg.MsgApprovalRe
 	}
 }
 
+// requestTogether files a together request with the share's subscribers. The
+// gate holds it for a second answer, so any failure to ask is a deny at once
+// (TG-2): never a request left to stand on one yes until its timeout.
+func (b *Bridge) requestTogether(ctx context.Context, paneID string, r msg.MsgApprovalRequest) {
+	deny := func(why string) {
+		b.logOnce("together-"+why, "team approvals: a together approval could not reach the second person; it is denied", "why", why)
+		if b.Respond != nil {
+			b.Respond(paneID, msg.MsgApprovalResponse{RequestID: r.RequestID, Decision: msg.DecisionNo,
+				Reason: "approve together: the second person could not be asked (" + why + ")"})
+		}
+	}
+	if r.RequestID == "" {
+		return
+	}
+	b.mu.Lock()
+	seen := b.seen[r.RequestID]
+	b.seen[r.RequestID] = true
+	b.mu.Unlock()
+	if seen {
+		return
+	}
+	kind := Kind(r.Type)
+	var pol Policy
+	if b.Policy != nil {
+		pol = b.Policy(paneID)
+	}
+	switch {
+	case kind == "":
+		deny("kind")
+		return
+	case !mintedID.MatchString(b.DaemonID):
+		deny("daemon id")
+		return
+	case !SendTogether(pol):
+		deny("not a together share")
+		return
+	}
+	exp := b.Now().Add(GateTimeout)
+	if !b.tracker.Open(r.RequestID, exp) {
+		deny("cap")
+		return
+	}
+	b.mu.Lock()
+	b.panes[r.RequestID] = paneID
+	b.share[r.RequestID] = true
+	b.until[r.RequestID] = exp
+	b.mu.Unlock()
+	name := paneID
+	if b.PaneName != nil {
+		name = b.PaneName(paneID)
+	}
+	redact := b.Redact
+	if redact == nil {
+		redact = func(string) string { return "" } // no redaction known: send no summary
+	}
+	err := b.API.PostShare(ctx, Request{
+		ShareID: pol.ShareID, RequestID: r.RequestID, DaemonID: b.DaemonID, PaneID: paneID, PaneName: name,
+		Kind: kind, Summary: Summary(r.Description, redact), ExpiresAt: exp,
+	})
+	if err == nil {
+		return
+	}
+	b.tracker.Close(r.RequestID)
+	b.mu.Lock()
+	b.forgetLocked(r.RequestID)
+	b.mu.Unlock()
+	switch {
+	case statusIs(err, http.StatusBadRequest), statusIs(err, http.StatusForbidden), statusIs(err, http.StatusNotFound):
+		deny("refused")
+	default:
+		deny("unreachable")
+	}
+}
+
 // Remote handles one message on the daemon's own answer subject. An answer
 // counts once, for an open, unexpired request; it goes to the local gate,
 // which still takes the first answer it gets.
@@ -225,9 +321,29 @@ func (b *Bridge) Remote(data []byte) {
 	}
 	b.mu.Lock()
 	pane, known := b.panes[a.RequestID]
+	isShare := b.share[a.RequestID]
 	b.forgetLocked(a.RequestID)
 	b.mu.Unlock()
 	if !known {
+		return
+	}
+	if isShare {
+		// A1 S-2: the second answer of a together request goes to the gate in
+		// process, never on approval.response.
+		if b.Deliver != nil {
+			b.Deliver(pane, a.RequestID, a.ApproverIDs, a.Decision)
+		}
+		b.held(pane, a.RequestID, time.Time{}, false)
+		if b.Log != nil {
+			b.Log("team approvals: answered on the share", "request_id", a.RequestID, "pane_id", pane, "decision", a.Decision, "approver_ids", a.ApproverIDs)
+		}
+		if b.Notice != nil {
+			word := "denied"
+			if a.Decision == "approve" {
+				word = "approved"
+			}
+			b.Notice(pane, "["+word+" on rysh.ai by a watcher]")
+		}
 		return
 	}
 	if b.Log != nil {
@@ -250,6 +366,15 @@ func (b *Bridge) Remote(data []byte) {
 func (b *Bridge) forgetLocked(id string) {
 	delete(b.panes, id)
 	delete(b.self, id)
+	delete(b.share, id)
+	delete(b.until, id)
+}
+
+// held calls the Held hook, if any (A3).
+func (b *Bridge) held(pane, id string, until time.Time, on bool) {
+	if b.Held != nil && pane != "" {
+		b.Held(pane, id, until, on)
+	}
 }
 
 // Local handles a pane.<id>.approval.response: when it answers an open
@@ -257,12 +382,23 @@ func (b *Bridge) forgetLocked(id string) {
 // answer finds nothing open, so it closes nothing.
 func (b *Bridge) Local(ctx context.Context, r msg.MsgApprovalResponse) {
 	b.init()
+	b.mu.Lock()
+	isShare := b.share[r.RequestID]
+	pane, until := b.panes[r.RequestID], b.until[r.RequestID]
+	b.mu.Unlock()
+	if isShare && (r.Decision == msg.DecisionYes || r.Decision == msg.DecisionYesAlways) {
+		b.held(pane, r.RequestID, until, true)
+		return // the watcher still answers the share row
+	}
 	if !b.tracker.Close(r.RequestID) {
 		return
 	}
 	b.mu.Lock()
 	b.forgetLocked(r.RequestID)
 	b.mu.Unlock()
+	if isShare {
+		b.held(pane, r.RequestID, time.Time{}, false)
+	}
 	b.close(ctx, r.RequestID, "answered")
 }
 
@@ -272,8 +408,12 @@ func (b *Bridge) Sweep(ctx context.Context) {
 	b.init()
 	for _, id := range b.tracker.Expired() {
 		b.mu.Lock()
+		pane, isShare := b.panes[id], b.share[id]
 		b.forgetLocked(id)
 		b.mu.Unlock()
+		if isShare {
+			b.held(pane, id, time.Time{}, false)
+		}
 		b.close(ctx, id, "expired")
 	}
 }
@@ -317,6 +457,12 @@ func (b *Bridge) Waiting(pane, requestID string) bool {
 	return ok && p == pane
 }
 
+// Together is the together check of pane at this moment (TG-1/TG-2), for the
+// gate's SetApprovalTogether.
+func (b *Bridge) Together(pane string) bool {
+	return b != nil && b.Policy != nil && SendTogether(b.Policy(pane))
+}
+
 // active is the daemon's running bridge, for OpenApprovalFor (the needs-you
 // notifier runs in the same process, outside the workspace actor).
 var active atomic.Pointer[Bridge]
@@ -326,6 +472,9 @@ func SetActive(b *Bridge) { active.Store(b) }
 
 // OpenApprovalFor is OpenFor on the running bridge ("" without one).
 func OpenApprovalFor(pane string) string { return active.Load().OpenFor(pane) }
+
+// TogetherFor is Together on the running bridge (false without one).
+func TogetherFor(pane string) bool { return active.Load().Together(pane) }
 
 // ApprovalWaiting is Waiting on the running bridge (false without one).
 func ApprovalWaiting(pane, requestID string) bool { return active.Load().Waiting(pane, requestID) }

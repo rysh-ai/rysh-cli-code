@@ -750,6 +750,7 @@ func (w *WorkspaceActor) handleReviewCommand(out *strings.Builder, originPane st
 		"##review approve --pane P [--branch B] [--pr-base BASE | --parent PANE] [--draft] <title…>  show the plan; with --plan-token T: commit exactly it, push and open the PR (--parent: stack it on that pane's open PR)",
 		"##review status [--pane P]                              the pane's last approve and its PR",
 		"##review <sub> --task <id> …                            the same over a multi-repo task's worktrees (one review; <repo>:<file>:<line>)",
+		reviewPRUsage,
 	}
 	if len(args) == 0 {
 		ryshWriter(out).Usage(usage...)
@@ -757,6 +758,11 @@ func (w *WorkspaceActor) handleReviewCommand(out *strings.Builder, originPane st
 		return
 	}
 	sub, rest := args[0], args[1:]
+	if sub == "pr" {
+		// Design 139: its own arguments (claude flags), not the review flags.
+		w.handleReviewPR(out, originPane, rest)
+		return
+	}
 	f, pos, err := parseReviewFlags(rest)
 	if err != nil {
 		fmt.Fprintf(out, "\n[review] %v\n", err)

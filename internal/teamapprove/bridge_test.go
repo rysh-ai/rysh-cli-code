@@ -26,6 +26,15 @@ type fakeAPI struct {
 	postErr   error
 	selfErr   error
 	closeErr  error
+	shares    []Request
+	shareErr  error
+}
+
+func (f *fakeAPI) PostShare(_ context.Context, r Request) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shares = append(f.shares, r)
+	return f.shareErr
 }
 
 func (f *fakeAPI) PostSelf(_ context.Context, r Request) error {

@@ -27,6 +27,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/provider"
 	"github.com/rysh-ai/rysh-cli-code/internal/sandbox"
+	"github.com/rysh-ai/rysh-cli-code/internal/teamapprove"
 	"github.com/rysh-ai/rysh-cli-code/internal/tools"
 )
 
@@ -652,6 +653,9 @@ func (s *Setup) CreateLLMPromptExecutionActor(
 	if s.Metrics != nil {
 		llm.SetMetricsSink(s.Metrics)
 	}
+	// SHARED-PANES TG-1/TG-2: on a control share with approvals_together, a
+	// held call also needs a watcher's yes; read at each request.
+	llm.SetApprovalTogether(func() bool { return teamapprove.TogetherFor(paneID) })
 	// Grounding: panes default to the ENFORCED gate (read the codebase like a
 	// human — read-only tools until grounding_report) unless config overrides.
 	llm.SetGroundingMode(s.paneGroundingMode())

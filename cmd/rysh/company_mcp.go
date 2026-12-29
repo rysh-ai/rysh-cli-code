@@ -20,6 +20,7 @@ import (
 	"github.com/rysh-ai/rysh-cli-code/internal/company"
 	"github.com/rysh-ai/rysh-cli-code/internal/mcpserve"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
+	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
 // A stdio MCP server over the bound company (design 037, second cut). It is
@@ -47,6 +48,7 @@ type companyTools struct {
 	fetch companyFetchFunc
 	books companyBooks // nil: the bookkeeping tools answer "not available"
 	now   func() time.Time
+	site  string // the company's host for owner-facing hints; "" = rysh.ai
 
 	mu     sync.Mutex
 	cached *msg.CompanySnapshot
@@ -116,7 +118,7 @@ var companyToolSpecs = []companyToolSpec{
 	},
 	{
 		Name:        "company_books_start",
-		Description: "What moving the company's books into rysh still needs: moving_in (verified, and the checklist year_end, last_accounts, vat_quarters, opening_balances, bank_csv, each done or not) and opening_balances (as_of, lines per account with debit_pence and credit_pence, the totals, and the chart of accounts). Read-only; the owner enters and changes these on rysh.ai, after verifying the company.",
+		Description: "What moving the company's books in still needs: moving_in (verified, and the checklist year_end, last_accounts, vat_quarters, opening_balances, bank_csv, each done or not) and opening_balances (as_of, lines per account with debit_pence and credit_pence, the totals, and the chart of accounts). Read-only; the owner enters and changes these on the company's page, after verifying the company.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 	},
 }
@@ -325,7 +327,7 @@ func (t *companyTools) callBooks(ctx context.Context, name string, args json.Raw
 	switch {
 	case errors.Is(err, company.ErrBooksNotEnabled):
 		return "the bookkeeping assistant is not enabled for this company: the owner turns on " +
-			"'Bookkeeping assistant' in the company's services on rysh.ai", true
+			"'Bookkeeping assistant' in the company's services on " + siteName(t.site), true
 	case err != nil:
 		return "company books unavailable: " + err.Error(), true
 	}
@@ -462,7 +464,7 @@ type companyRPCResponse struct {
 // error.
 func serveCompanyMCP(in io.Reader, out io.Writer, tools *companyTools) error {
 	return serveStdioMCP(in, out, stdioMCPServer{
-		name:        "rysh-company",
+		name:        companyServerName(progname.Name(), false),
 		tools:       func() any { return companyToolSpecs },
 		call:        tools.call,
 		callTimeout: 30 * time.Second,

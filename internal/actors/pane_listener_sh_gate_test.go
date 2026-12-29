@@ -41,19 +41,31 @@ func TestListenerShellEventsNeedOptInAndPassPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
-	count := func() int {
+	// count waits for want exec messages: up to 5 s when one is due (the
+	// subscriber runs on its own goroutine, slower than a fixed sleep under
+	// -race: v0.2.34 F2 racea8-4 read 0 after 100 ms), and 100 ms when none is,
+	// enough to see one that should not have been sent.
+	count := func(want int) int {
 		_ = nc.Flush()
-		time.Sleep(100 * time.Millisecond)
-		mu.Lock()
-		defer mu.Unlock()
-		return execs
+		wait := 100 * time.Millisecond
+		if want > 0 {
+			wait = 5 * time.Second
+		}
+		for deadline := time.Now().Add(wait); ; time.Sleep(10 * time.Millisecond) {
+			mu.Lock()
+			n := execs
+			mu.Unlock()
+			if (want > 0 && n >= want) || time.Now().After(deadline) {
+				return n
+			}
+		}
 	}
 	line := shSoftdevPrefix + "golang:development\n" // a real softdevCommands key
 	t.Cleanup(func() { setInstalledApprovalPolicy(nil) })
 
 	l := NewPaneSharedOutputListenerActor("owner", "target", "A", pub, nc)
 	l.handleOutput(line)
-	if n := count(); n != 0 {
+	if n := count(0); n != 0 {
 		t.Fatalf("a listen without shell opt-in ran %d command(s)", n)
 	}
 
@@ -65,13 +77,19 @@ func TestListenerShellEventsNeedOptInAndPassPolicy(t *testing.T) {
 		return sharedagentic.PolicyDefault, ""
 	})
 	l.handleOutput(line)
-	if n := count(); n != 0 {
+	if n := count(0); n != 0 {
 		t.Fatalf("a gated shell command ran %d time(s)", n)
 	}
 
 	setInstalledApprovalPolicy(nil)
 	l.handleOutput(line)
-	if n := count(); n != 1 {
+	if n := count(1); n != 1 {
 		t.Fatalf("with the opt-in and no gate the event should run once, ran %d", n)
+	}
+	time.Sleep(200 * time.Millisecond) // a second exec would land here
+	mu.Lock()
+	defer mu.Unlock()
+	if execs != 1 {
+		t.Fatalf("the event ran %d times, want once", execs)
 	}
 }

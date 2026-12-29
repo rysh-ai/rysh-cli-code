@@ -31,6 +31,8 @@ func runPrivacyCmd(cfg config.Config, w io.Writer) {
 			state = onOff(cfg.Upstream.Enabled)
 		case "gateway":
 			state = onOff(cfg.Upstream.Enabled && cfg.Upstream.Governance)
+		case "crash-reports":
+			state = onOff(crashReportsOn())
 		}
 		if on {
 			state = "blocked"

@@ -725,18 +725,30 @@ func (s *Session) CLI(t *testing.T, args ...string) (string, int) {
 // helpers
 // ---------------------------------------------------------------------------
 
-// moduleRoot walks up from this source file to the directory holding go.mod.
-// Using the source path rather than the working directory means the fixture
-// works no matter which package's tests are running.
+// moduleRoot finds the directory holding go.mod. It walks up from the working
+// directory first: go test runs each package's tests in that package's
+// directory, inside the module, whichever package uses the fixture. The source
+// path of this file is the fallback only when it is absolute: under go test
+// -trimpath it is module-relative and would name the package directory.
 func moduleRoot() string {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		return "."
+	if wd, err := os.Getwd(); err == nil {
+		if dir, ok := findGoMod(wd); ok {
+			return dir
+		}
 	}
-	dir := filepath.Dir(file)
+	if _, file, _, ok := runtime.Caller(0); ok && filepath.IsAbs(file) {
+		if dir, ok := findGoMod(filepath.Dir(file)); ok {
+			return dir
+		}
+	}
+	return "."
+}
+
+// findGoMod walks up from dir, at most 10 levels, to a directory holding go.mod.
+func findGoMod(dir string) (string, bool) {
 	for i := 0; i < 10; i++ {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
+			return dir, true
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -744,7 +756,7 @@ func moduleRoot() string {
 		}
 		dir = parent
 	}
-	return "."
+	return "", false
 }
 
 // sanitize reduces a test name to something usable in a session name.

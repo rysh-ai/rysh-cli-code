@@ -70,6 +70,11 @@ func (p *PaneActor) buildSnapshot(includeContent, includeConversations, includeH
 		ApprovalPaneGroups:    p.approvalPaneGroups,
 		AttentionEnabled:      p.approvalAttentionEnabled,
 	}
+	if !includeConversations {
+		// SH-1 C2d: live only, like the attention meta keys.
+		snap.Attention = p.liveAttention()
+		snap.PermissionMode = p.permissionMode()
+	}
 
 	// SecretNAT / ReSet state for the TUI badge. A boolean flag only — the
 	// mapping table itself lives in memory inside the manager and is never

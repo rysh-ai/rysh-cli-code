@@ -28,3 +28,23 @@ func TestTeamApprovalsOptInLoadsAndUntrustedResetsIt(t *testing.T) {
 		t.Fatal("an untrusted workspace kept the team approvals opt-in")
 	}
 }
+
+// SHARED-PANES TG-1: upstream.approvals_together loads, and an untrusted
+// workspace resets it with the rest of upstream.
+func TestApprovalsTogetherLoadsAndUntrustedResetsIt(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rysh.config.yaml")
+	if err := os.WriteFile(p, []byte("upstream:\n  approvals_together: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadFromFile(p, applyDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Upstream.ApprovalsTogether {
+		t.Fatal("upstream.approvals_together: true did not load")
+	}
+	applyUntrusted(&cfg, applyDefaults())
+	if cfg.Upstream.ApprovalsTogether {
+		t.Fatal("an untrusted workspace kept approvals_together")
+	}
+}

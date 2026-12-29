@@ -47,7 +47,7 @@ func TestReviewPRPostCarriesTheSecurityFindings(t *testing.T) {
 		{Path: "go.mod", Status: "modified", Patch: "@@ -3,1 +3,2 @@\n require (\n+\tgithub.com/evil/pkg v1.0.0"},
 	}}
 	f := review.Findings{Summary: "one bug", Comments: []review.ReviewComment{{Path: "a.go", Line: 2, Side: "RIGHT", Body: "new breaks the caller"}}}
-	if _, err := reviewPRPost(context.Background(), gh, t.TempDir(), 7, rpHead, f); err != nil {
+	if _, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, t.TempDir(), 7, rpHead, f); err != nil {
 		t.Fatalf("post: %v", err)
 	}
 	if len(gh.bodies) != 1 {

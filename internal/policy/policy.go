@@ -98,6 +98,9 @@ type Policy struct {
 	// file's, set by Merge. Read them through BrowserRules.
 	Browser    BrowserSpec
 	OrgBrowser BrowserSpec
+
+	// Route is the approval.route block, merged (APPROVE-ROUTE).
+	Route ApprovalRoute
 	// Hash is the sha256 of the policy file's bytes; OrgHash the org file's.
 	Hash    string
 	OrgHash string
@@ -132,8 +135,9 @@ type yamlPolicy struct {
 		Deny  []string `yaml:"deny"`
 	} `yaml:"bash"`
 	Approval struct {
-		AutoApprove []string `yaml:"auto_approve"`
-		AlwaysGate  []string `yaml:"always_gate"`
+		AutoApprove []string  `yaml:"auto_approve"`
+		AlwaysGate  []string  `yaml:"always_gate"`
+		Route       yaml.Node `yaml:"route"` // decoded strictly by parseRoute (APPROVE-ROUTE)
 	} `yaml:"approval"`
 	Budget struct {
 		Ceilings map[string]int64 `yaml:"ceilings"`
@@ -192,11 +196,15 @@ func Load(ryshDir string) *Policy {
 // Stricter than Load: a configured org file that is MISSING is an error, not
 // an empty policy — an absent org policy is a tamper signal (the file the org
 // mandates was deleted or diverted), so it fails closed exactly like an
-// unparseable one.
+// unparseable one. A source PinnedOrgSource built (`policy.org_repo`) is read
+// from that commit of the clone instead, failing closed the same way.
 func LoadOrg(path string) *Policy {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil
+	}
+	if strings.HasPrefix(path, pinnedPrefix) {
+		return loadPinned(path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -251,6 +259,10 @@ func parse(data []byte, path string) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
+	route, err := parseRoute(&yp.Approval.Route)
+	if err != nil {
+		return nil, err
+	}
 	p := &Policy{
 		FS:             fs,
 		Memory:         mem,
@@ -259,6 +271,7 @@ func parse(data []byte, path string) (*Policy, error) {
 		Merge:          merge,
 		Remote:         remote,
 		Browser:        browser,
+		Route:          route,
 		Hash:           fileHash(data),
 		BashAllow:      yp.Bash.Allow,
 		BashDeny:       yp.Bash.Deny,
@@ -335,6 +348,7 @@ func Merge(org, project *Policy) *Policy {
 		OrgRemote:     org.Remote,
 		Browser:       project.Browser,
 		OrgBrowser:    org.Browser,
+		Route:         mergeRoute(org.Route, project.Route),
 		Hash:          project.Hash,
 		OrgHash:       org.Hash,
 		Path:          project.Path,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/productlogin"
 )
 
 // C13 agent self-signup, cli half (rr-order-154).
@@ -89,7 +90,7 @@ func TestSandboxSignupWaitsStoresKeyOnce(t *testing.T) {
 		t.Setenv("RYSH_SANDBOX_DIR", dir)
 		srv := fakeSignupServer(t, key, secret, 2)
 		var out, errb bytes.Buffer
-		code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL, JSON: asJSON}, "", nil, noSleep, &out, &errb)
+		code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL, JSON: asJSON}, "", "", nil, noSleep, &out, &errb)
 		if err != nil || code != 0 {
 			t.Fatalf("json=%v: %d %v (%s)", asJSON, code, err, errb.String())
 		}
@@ -133,7 +134,7 @@ func TestSandboxSignupNoWaitThenPoll(t *testing.T) {
 	t.Setenv("RYSH_SANDBOX_DIR", dir)
 	srv := fakeSignupServer(t, key, secret, 0)
 	var out, errb bytes.Buffer
-	if code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL, NoWait: true}, "", nil, noSleep, &out, &errb); err != nil || code != 0 {
+	if code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL, NoWait: true}, "", "", nil, noSleep, &out, &errb); err != nil || code != 0 {
 		t.Fatalf("no-wait: %d %v", code, err)
 	}
 	st := filepath.Join(dir, "agent-signup", "s1.json")
@@ -151,7 +152,7 @@ func TestSandboxSignupNoWaitThenPoll(t *testing.T) {
 	}
 	out.Reset()
 	// --poll takes the server from the state file; the config URL is ignored.
-	if code, err := sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "https://unused.invalid", nil, noSleep, &out, &errb); err != nil || code != 0 {
+	if code, err := sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "https://unused.invalid", "", nil, noSleep, &out, &errb); err != nil || code != 0 {
 		t.Fatalf("poll: %d %v", code, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "agent-signup", "ws9.key")); err != nil {
@@ -170,7 +171,7 @@ func TestSandboxSignupDeliveredAndUnknown(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("RYSH_SANDBOX_DIR", dir)
 	var out, errb bytes.Buffer
-	if _, err := sandboxSignup(context.Background(), signupArgs{Poll: "nope"}, "", nil, noSleep, &out, &errb); err == nil {
+	if _, err := sandboxSignup(context.Background(), signupArgs{Poll: "nope"}, "", "", nil, noSleep, &out, &errb); err == nil {
 		t.Fatal("poll without state: no error")
 	}
 	srv := fakeSignupServer(t, key, secret, 0)
@@ -178,10 +179,10 @@ func TestSandboxSignupDeliveredAndUnknown(t *testing.T) {
 	state := `{"server":"` + srv.URL + `","signup_id":"s1","poll_secret":"` + secret + `","interval":5}`
 	_ = os.WriteFile(filepath.Join(dir, "agent-signup", "s1.json"), []byte(state), 0o600)
 	// someone else already collected the key: the second collect says delivered.
-	_, _ = sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "", nil, noSleep, io.Discard, io.Discard)
+	_, _ = sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "", "", nil, noSleep, io.Discard, io.Discard)
 	_ = os.WriteFile(filepath.Join(dir, "agent-signup", "s1.json"), []byte(state), 0o600)
 	_ = os.Remove(filepath.Join(dir, "agent-signup", "ws9.key"))
-	_, err := sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "", nil, noSleep, &out, &errb)
+	_, err := sandboxSignup(context.Background(), signupArgs{Poll: "s1"}, "", "", nil, noSleep, &out, &errb)
 	if err == nil || !strings.Contains(err.Error(), "already delivered") {
 		t.Fatalf("delivered: %v", err)
 	}
@@ -189,7 +190,62 @@ func TestSandboxSignupDeliveredAndUnknown(t *testing.T) {
 
 func TestSandboxSignupNeedsServer(t *testing.T) {
 	t.Setenv("RYSH_SANDBOX_DIR", t.TempDir())
-	if _, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot"}, "", nil, noSleep, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "server") {
+	if _, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot"}, "", "", nil, noSleep, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "server") {
 		t.Fatalf("no server: %v", err)
+	}
+}
+
+// PD-CLI-LOGIN row 2: a product build's sign-up names its own login command
+// and never the project file rysh.config.yaml.
+func TestSandboxSignupNoServerSaysLogin(t *testing.T) {
+	t.Setenv("RYSH_SANDBOX_DIR", t.TempDir())
+	_, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot"}, "", filepath.Join(t.TempDir(), "aipod"), nil, noSleep, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "rysh login") || strings.Contains(err.Error(), "rysh.config.yaml") {
+		t.Fatalf("no server: err = %v, want one naming rysh login and no config file", err)
+	}
+}
+
+// With no sign-in saved yet, a finished sign-up becomes this computer's
+// sign-in (owner-only, like rysh login), so rysh sandbox works at once; the
+// output names no config file to edit.
+func TestSandboxSignupSavesTheSignIn(t *testing.T) {
+	const key, secret = "rysh_test_only_not_a_credential", "ps-test-only-not-a-credential"
+	t.Setenv("RYSH_SANDBOX_DIR", t.TempDir())
+	login := filepath.Join(t.TempDir(), "aipod")
+	srv := fakeSignupServer(t, key, secret, 0)
+	var out bytes.Buffer
+	if code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL}, "", login, nil, noSleep, &out, io.Discard); err != nil || code != 0 {
+		t.Fatalf("%d %v", code, err)
+	}
+	l, err := productlogin.Load(login)
+	if err != nil || l.URL != srv.URL || l.WorkspaceID != "ws9" || l.APIKey != key {
+		t.Fatalf("saved sign-in %+v, %v", l, err)
+	}
+	if s := out.String(); strings.Contains(s, "rysh.config.yaml") || strings.Contains(s, key) || !strings.Contains(s, login) {
+		t.Fatalf("output names the config file, shows the key or does not name the sign-in dir:\n%s", s)
+	}
+}
+
+// An existing sign-in is kept as it is; the output says where the new key is
+// and names no config file to edit.
+func TestSandboxSignupKeepsAnExistingSignIn(t *testing.T) {
+	const key, secret = "rysh_test_only_not_a_credential", "ps-test-only-not-a-credential"
+	dir := t.TempDir()
+	t.Setenv("RYSH_SANDBOX_DIR", dir)
+	login := filepath.Join(t.TempDir(), "aipod")
+	old := productlogin.Login{URL: "https://aipod.run", WorkspaceID: "ws1", APIKey: "old-key"}
+	if err := productlogin.Save(login, old); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeSignupServer(t, key, secret, 0)
+	var out bytes.Buffer
+	if code, err := sandboxSignup(context.Background(), signupArgs{Email: "a@example.com", AgentName: "bot", Server: srv.URL}, "", login, nil, noSleep, &out, io.Discard); err != nil || code != 0 {
+		t.Fatalf("%d %v", code, err)
+	}
+	if l, err := productlogin.Load(login); err != nil || l != old {
+		t.Fatalf("sign-in changed to %+v, %v", l, err)
+	}
+	if s := out.String(); strings.Contains(s, "rysh.config.yaml") || !strings.Contains(s, filepath.Join(dir, "agent-signup", "ws9.key")) {
+		t.Fatalf("output names the config file or not the new key file:\n%s", s)
 	}
 }

@@ -53,6 +53,10 @@ type Policy struct {
 	// RemoteApprove: notify.needs_you.approve: phone. Without it a self
 	// record can only be denied from rysh.ai (C5-1, ledger 437).
 	RemoteApprove bool
+	// Together (SHARED-PANES TG-1) is the trusted config's approvals.together.
+	Together bool
+	// ShareID is the pane's active control share ("" without one).
+	ShareID string
 }
 
 const (
@@ -71,6 +75,12 @@ func ShouldSend(p Policy) bool {
 
 // SendSelf: trusted and phone push on (C5-1). Used only when ShouldSend
 // does not hold; the team record wins.
+// SendTogether is SHARED-PANES TG-2: a trusted approvals.together on a pane in
+// an active control share.
+func SendTogether(p Policy) bool {
+	return p.Trusted && p.Together && p.Share == ShareControl && p.ShareID != ""
+}
+
 func SendSelf(p Policy) bool {
 	return p.Trusted && p.Push
 }
@@ -110,6 +120,8 @@ func Summary(desc string, redact func(string) string) string {
 
 // Request is the record POSTed upstream: exactly these fields (contract).
 type Request struct {
+	// ShareID (SHARED-PANES TG-8) names the control share of a together request.
+	ShareID   string    `json:"share_id,omitempty"`
 	RequestID string    `json:"request_id"`
 	DaemonID  string    `json:"daemon_id"`
 	PaneID    string    `json:"pane_id"`
@@ -120,6 +132,9 @@ type Request struct {
 	// RemoteApprove is set on a self record only: whether rysh.ai may
 	// approve it (deny always may). A team record never carries it.
 	RemoteApprove *bool `json:"remote_approve,omitempty"`
+	// Route is set on a team record only (APPROVE-ROUTE): the owners asked
+	// first, the risk, the backup group and when it is asked too.
+	Route *msg.ApprovalRoute `json:"route,omitempty"`
 }
 
 // MarshalJSON writes expires_at as RFC3339 UTC.
@@ -211,6 +226,12 @@ func (c Client) Post(ctx context.Context, r Request) error {
 // PostSelf sends one approval only the daemon's own member sees and answers
 // (SC-C5b A2: its own route, so an older server answers 404 and never turns
 // it into a team record).
+// PostShare files a together request with the share's subscribers (SHARED-PANES
+// TG-8): POST /api/workspaces/:ws/approvals/share.
+func (c Client) PostShare(ctx context.Context, r Request) error {
+	return c.do(ctx, "/approvals/share", r)
+}
+
 func (c Client) PostSelf(ctx context.Context, r Request) error {
 	return c.do(ctx, "/approvals/self", r)
 }
@@ -226,6 +247,8 @@ type Answer struct {
 	RequestID  string `json:"request_id"`
 	Decision   string `json:"decision"`
 	ApproverID string `json:"approver_id"`
+	// ApproverIDs (SHARED-PANES TG-10) are the users who approved a share row.
+	ApproverIDs []string `json:"approver_ids,omitempty"`
 }
 
 // Tracker holds this daemon's open upstream requests.

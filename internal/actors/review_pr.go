@@ -80,7 +80,8 @@ func reviewPRAgentArgs(kind, args, sandbox string) (string, string) {
 // reviewPRLaunchCommand is the reviewer pane's shell line: claude in the PR
 // worktree, gated, reads held to cwd, user settings only, no MCP servers,
 // through exec-clean. args is reviewPRAgentArgs' answer and is checked again.
-func reviewPRLaunchCommand(kind, sessionID, args, cwd string) string {
+// promptFile, when set, is the staged first prompt (nativeAgentWithPrompt).
+func reviewPRLaunchCommand(kind, sessionID, args, cwd, promptFile string) string {
 	rest, ok := strings.CutPrefix(args, "--permission-mode plan")
 	if !ok || (rest != "" && rest[0] != ' ') {
 		return claudeRefusalLine("review pr: the reviewer's launch lost its plan-first gate — not started")
@@ -88,13 +89,19 @@ func reviewPRLaunchCommand(kind, sessionID, args, cwd string) string {
 	if again, why := reviewPRAgentArgs(kind, strings.TrimSpace(rest), ""); why != "" || again != args {
 		return claudeRefusalLine("review pr: the reviewer's launch flags did not check out — not started")
 	}
-	return reviewPRClaudeLine(kind, "--session-id", sessionID, args, cwd)
+	return reviewPRClaudeLinePrompt(kind, "--session-id", sessionID, args, cwd, promptFile)
 }
 
 // reviewPRClaudeLine is the reviewer's claude line in cwd under how
 // (--session-id to launch, --resume to bring it back, N-5): the inline
 // settings hold its reads to cwd.
 func reviewPRClaudeLine(kind, how, sessionID, args, cwd string) string {
+	return reviewPRClaudeLinePrompt(kind, how, sessionID, args, cwd, "")
+}
+
+// reviewPRClaudeLinePrompt is reviewPRClaudeLine with the staged first prompt
+// promptFile ("" for none) read into the line the way ##claude does.
+func reviewPRClaudeLinePrompt(kind, how, sessionID, args, cwd, promptFile string) string {
 	if !validAgentSessionID(sessionID) {
 		return claudeRefusalLine("review pr: the reviewer's session id is not a valid id — not started")
 	}
@@ -107,8 +114,15 @@ func reviewPRClaudeLine(kind, how, sessionID, args, cwd string) string {
 	}
 	cmd := "claude " + how + " " + sessionID + " " + args +
 		" --setting-sources user --strict-mcp-config --settings " + shellQuoteAnyShell(settings)
+	if promptFile != "" {
+		cmd += ` "$` + nativeAgentPromptVar + `"`
+	}
 	line := agentenv.TypedLineUnless(agentenv.Claude, nativeAgentDirStop(cwd), cmd)
-	return nativeAgentInDir(cwd, nativeAgentClaude, line)
+	line = nativeAgentInDir(cwd, nativeAgentClaude, line)
+	if promptFile != "" {
+		line = nativeAgentWithPrompt(line, promptFile)
+	}
+	return line
 }
 
 // reviewPRClaudeSettings is the plan-first inline settings with the gate line
@@ -347,7 +361,17 @@ func reviewPRMark(stateDir string, n int, head, suffix string) (string, error) {
 
 // reviewPRPost posts the review of PR n made at reviewedHead, once per
 // (n, head), and never when the PR head moved. stateDir keeps the marks.
-func reviewPRPost(ctx context.Context, gh reviewPRGitHub, stateDir string, n int, reviewedHead string, f review.Findings) (string, error) {
+//
+// planCheck is the plan check (pr_review, WorkspaceActor.reviewPRPlanCheck):
+// it runs first, so a plan without pull request review asks GitHub nothing
+// and posts nothing; a missing check refuses.
+func reviewPRPost(ctx context.Context, planCheck func() error, gh reviewPRGitHub, stateDir string, n int, reviewedHead string, f review.Findings) (string, error) {
+	if planCheck == nil {
+		return "", errors.New("review pr: no plan check: nothing was posted")
+	}
+	if err := planCheck(); err != nil {
+		return "", fmt.Errorf("review pr: %w: nothing was posted", err)
+	}
 	mark, err := reviewPRMark(stateDir, n, reviewedHead, "posted")
 	if err != nil {
 		return "", err

@@ -259,6 +259,10 @@ type PaneActor struct {
 	// programIdent caches the last identification, so the 500ms poll does not
 	// re-read a process's argv while nothing changed. Guarded by programMu.
 	programIdent programIdent
+	// programPerm is the permission mode read from the foreground agent's own
+	// argv (argvPermissionMode), "" when none was read. Written under
+	// programMu with programAtomic; read by buildSnapshot.
+	programPerm atomic.Value
 
 	// nativeMode: ##native pass-through — the pane is permanently
 	// interactive (VT-rendered, raw keys to the PTY); bash owns the line.
@@ -368,6 +372,8 @@ type PaneActor struct {
 	// attn is the pane's "needs you" state (attention.go). Owned by the
 	// actor goroutine; the watcher reaches it only through attentionSend.
 	attn paneAttention
+	// together is the held together request (SHARED-PANES A3), live only.
+	together paneTogether
 	// wait is what the pane's claude waits on, from its transcript (WAIT-SH,
 	// wait_sign.go). Owned by the actor goroutine; the watcher reaches it only
 	// through waitSend.
@@ -383,6 +389,9 @@ type PaneActor struct {
 	healthSend atomic.Value // func(map[string]string)
 	// attentionSend posts the watcher's verdict onto the mailbox (set in Started).
 	attentionSend atomic.Value // func(active bool)
+	// hookClearSend posts a clear of the hook-reported prompt when claude
+	// leaves the foreground (SH-1 C2e; set in Started).
+	hookClearSend atomic.Value // func()
 	// limitSend posts the watcher's usage-limit verdict (usage_limit.go);
 	// limitResumeSend posts a due resume. Both set in Started.
 	limitSend       atomic.Value // func(limitState)
@@ -469,6 +478,7 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 		if self, system := ctx.Self(), ctx.ActorSystem(); self != nil && system != nil {
 			p.sizeSettleSend = func() { system.Root.Send(self, &paneSizeSettleMsg{}) }
 			p.attentionSend.Store(func(active bool) { system.Root.Send(self, &paneAttentionMsg{active: active}) })
+			p.hookClearSend.Store(func() { system.Root.Send(self, &paneHookClearMsg{}) })
 			p.limitSend.Store(func(st limitState) { system.Root.Send(self, &paneLimitMsg{st: st}) })
 			p.windowSend.Store(func(w usageWindow) { system.Root.Send(self, &paneWindowMsg{w: w}) })
 			p.limitResumeSend = func(since time.Time) { system.Root.Send(self, &paneLimitResumeMsg{since: since}) }
@@ -489,6 +499,8 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 		_ = p.br.AddSubject(msg.T("pane", p.id, "snapshot"))
 		_ = p.br.AddSubject(msg.T("pane", p.id, "rysh"))
 		_ = p.br.AddSubject(msg.T("pane", p.id, "chat"))
+		// SH-1 C2e: a bridged claude's own permission prompt (rysh hook emit).
+		_ = p.br.AddSubject(msg.T("pane", p.id, "hookattention"))
 		_ = p.br.AddSubject(msg.T("pane", p.id, "output", "shell"))
 		_ = p.br.AddSubject(msg.T("pane", p.id, "output", "ai"))
 		_ = p.br.AddSubject(msg.T("pane", p.id, "output", "chat"))
@@ -1196,8 +1208,17 @@ func (p *PaneActor) Receive(ctx actor.Context) {
 			p.withdrawNativeApproval(m.Reason)
 		}
 
+	case *msg.MsgPaneTogetherHeld:
+		p.applyTogetherHeld(m)
+
 	case *paneAttentionMsg:
 		p.applyPromptAttention(m.active)
+
+	case *msg.MsgPaneHookAttention:
+		p.applyHookAttention(m)
+
+	case *paneHookClearMsg:
+		p.clearHookAttention()
 
 	case *paneWaitMsg:
 		p.applyWait(m.st)

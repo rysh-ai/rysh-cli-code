@@ -66,7 +66,7 @@ func (t *CalendarTool) Spec() ToolSpec {
 		"type": "object",
 		"properties": {
 			"action": {"type": "string", "enum": ["status", "freebusy", "propose", "book"],
-				"description": "status (is the owner's calendar connected, their hours), freebusy (busy blocks), propose (free slots), book (a meeting draft held for the owner's yes)"},
+				"description": "status (is the owner's calendar connected, their hours), freebusy (busy blocks), propose (free slots), book (a slot propose answered: booked at once, or held when the owner confirms each meeting)"},
 			"from": {"type": "string", "description": "RFC 3339 start of the range (freebusy, propose)"},
 			"to": {"type": "string", "description": "RFC 3339 end of the range (freebusy, propose)"},
 			"tz": {"type": "string", "description": "IANA time zone for the answer, e.g. Europe/Istanbul (optional)"},
@@ -75,7 +75,7 @@ func (t *CalendarTool) Spec() ToolSpec {
 			"title": {"type": "string", "description": "meeting title (book)"},
 			"start": {"type": "string", "description": "RFC 3339 meeting start (book)"},
 			"end": {"type": "string", "description": "RFC 3339 meeting end (book)"},
-			"attendees": {"type": "array", "items": {"type": "string"}, "description": "attendee e-mail addresses (book)"},
+			"attendees": {"type": "array", "items": {"type": "string"}, "description": "attendee e-mail addresses (book; none for a meeting of the owner alone)"},
 			"note": {"type": "string", "description": "description for the invite (book)"}
 		},
 		"required": ["action"]
@@ -83,13 +83,15 @@ func (t *CalendarTool) Spec() ToolSpec {
 	return ToolSpec{
 		Name: "calendar",
 		Description: "The owner's calendar: see whether it is connected, read busy blocks, propose free slots, or book a " +
-			"meeting. A booking is only a draft until the owner confirms it in rysh; tell the person it is pending.",
+			"meeting. To book, call propose first and book one of the slots it answered, as given. The answer says whether " +
+			"it is booked, or held because the owner confirms each meeting in rysh (then tell the person it is pending).",
 		Parameters: schema,
 	}
 }
 
-// RequiresApproval: reads never; book (and anything unparsable) asks. The server holds every booking for the
-// owner's yes as well.
+// RequiresApproval: no known action asks (ASSIST-BOOK, founder 2026-12-27): the server's gate, the owner's "who
+// books meetings" (default the assistant), books a proposed slot at once or holds it. Unparsable input or an unknown
+// action asks.
 func (t *CalendarTool) RequiresApproval(params json.RawMessage) bool {
 	var p struct {
 		Action string `json:"action"`
@@ -98,7 +100,7 @@ func (t *CalendarTool) RequiresApproval(params json.RawMessage) bool {
 		return true
 	}
 	switch p.Action {
-	case "status", "freebusy", "propose":
+	case "status", "freebusy", "propose", "book":
 		return false
 	}
 	return true
@@ -149,7 +151,7 @@ func (t *CalendarTool) Execute(ctx context.Context, params json.RawMessage) (*To
 		if strings.TrimSpace(p.Title) == "" || !calendarSpan(p.Start, p.End) {
 			return ErrOutputf(ErrKindValidation, "book needs a title, start and end (RFC 3339, end after start)"), nil
 		}
-		// No approval block: the server holds the draft for the owner's yes.
+		// No approval block: the server's gate books it or holds it (ASSIST-BOOK).
 		method, path, body = http.MethodPost, "/events", map[string]any{"title": p.Title, "start": p.Start, "end": p.End, "tz": p.TZ, "attendees": p.Attendees, "note": p.Note}
 	default:
 		return ErrOutputf(ErrKindValidation, "unknown action %q (status, freebusy, propose, book)", p.Action), nil
@@ -168,6 +170,8 @@ func (t *CalendarTool) Execute(ctx context.Context, params json.RawMessage) (*To
 	out := CalendarDataLabel + "\n" + t.scrub(string(data))
 	if p.Action == "book" && code == http.StatusAccepted {
 		out += "\nThe meeting is held: the owner confirms it in rysh before it is booked. Tell the person it is pending."
+	} else if p.Action == "book" && code == http.StatusCreated {
+		out += "\nThe meeting is booked on the owner's calendar."
 	}
 	return &ToolOutput{Content: out}, nil
 }

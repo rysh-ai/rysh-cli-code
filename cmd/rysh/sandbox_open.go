@@ -46,7 +46,7 @@ func sandboxOpenURL(c *hosted.Client, id string) string {
 // asleepLine is the one line for a suspended sandbox (C-5). The server gives
 // no sleep times, so the line names none.
 func asleepLine(id string) string {
-	return fmt.Sprintf("sandbox %s is asleep; wake it with %s sandbox open %s --wake, or Wake in the phone app", id, progname.Name(), id)
+	return fmt.Sprintf("sandbox %s is asleep; wake it with %s sandbox open %s --wake", id, progname.Name(), id)
 }
 
 // waitWorkSession waits, only when the server serves the sandbox's web view
@@ -104,7 +104,7 @@ func sandboxOpen(ctx context.Context, c *hosted.Client, a sandboxArgs, stdout, s
 		return 1, fmt.Errorf("sandbox %s is %s", sb.ID, sb.State)
 	}
 	if !sb.WebRelay {
-		return 1, fmt.Errorf("sandbox %s: the server does not offer its web view to you, so it cannot be opened from the phone", sb.ID)
+		return 1, fmt.Errorf("sandbox %s: the server does not offer its web view to you", sb.ID)
 	}
 	sb, ok := waitWorkSession(ctx, c, sb, stderr)
 	if !ok {

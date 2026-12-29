@@ -112,6 +112,14 @@ type HumanoidActor struct {
 	// hand-off to the registry. Both are replaced in tests.
 	roleSelf    func(any)
 	handoffSend func(*msg.MsgHumanoidPrompt) error
+	// approvalRouteOf reads a held approval's route (APPROVE-ROUTE); nil =
+	// requestApprovalRoute. selfAfter delivers m to the mailbox after d; nil =
+	// a timer through the actor system. Both are replaced in tests.
+	approvalRouteOf func(*msg.MsgApprovalRequest) (channels.ApprovalRoute, bool)
+	selfAfter       func(d time.Duration, m any)
+	// routeFor fills the route of a request that arrives without one, from
+	// the workspace (CODEOWNERS + approval.route); nil: no route.
+	routeFor func(msg.MsgApprovalRequest) *msg.ApprovalRoute
 	// companyFetch reads the session's company snapshot for a role on a
 	// company workspace (G15b); nil = ask the CompanyActor over NATS.
 	companyFetch func(context.Context) (msg.CompanySnapshot, error)
@@ -321,6 +329,10 @@ type pendingApproval struct {
 	// cardToken is the token on the Approve / Reject buttons of a Teams
 	// approval card (MS-TEAMS T4); empty when the notice was not a card.
 	cardToken string
+	// route is who the request is routed to (APPROVE-ROUTE); nil = no route.
+	// escalated: the escalation line was sent.
+	route     *channels.ApprovalRoute
+	escalated bool
 }
 
 // genericDraft is a reply captured in human-governed mode for a channel that
@@ -374,6 +386,7 @@ func NewHumanoidActor(
 		conversations:      make(map[string]*ConversationContext),
 		pendingApprovals:   make(map[string]*pendingApproval),
 	}
+	h.routeFor = humanoidRouteFor(cfg)
 
 	// Read email governance mode from contact config. Both spellings are
 	// honoured: `rysh skill scaffold` (and every other channel) writes the
@@ -645,6 +658,9 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 		}
 		if toolsOK { // S4-D2 m3d: after the adapter-less reset above, so the hosted assistant keeps it
 			ct.Calendar = assistantCalendarTool(h.isAssistantProfile(), calendarEnv)
+			if h.isAssistantProfile() { // S4-D3: say why, by variable name only
+				slog.Info("humanoid: assistant calendar tool", "name", h.name, "state", calendarEnvState(calendarEnv))
+			}
 		}
 		h.applyRoleTools(&ct) // G15a: own memory + hand-off; nothing for other humanoids
 		agActor := agSetup.CreateHumanoidLLMWithChannelTools(
@@ -967,6 +983,8 @@ func (h *HumanoidActor) Receive(ctx actor.Context) {
 
 	case *roleDraftMsg:
 		h.handleRoleMsg(m)
+	case *approvalEscalateMsg:
+		h.handleApprovalEscalate(m)
 	case *msg.MsgCompanySnapshot:
 		h.handleRoleCompanySnapshot(m.Snapshot) // G15b: company events to a role
 
@@ -2513,6 +2531,11 @@ func (h *HumanoidActor) holdApproval(m *msg.MsgApprovalRequest, notifyChannel bo
 		notice = fmt.Sprintf(
 			"[approval required] %s\nType \"yes\" here to approve, \"no\" to reject (anything else rejects with your text as the reason).",
 			m.Description)
+	}
+	if route, ok := h.routeOf(m); ok {
+		pa.route = &route
+		notice += "\n" + channels.ApprovalRouteNote(route)
+		h.scheduleEscalation(pa)
 	}
 	slog.Info("humanoid: approval pending (fail closed)", "name", h.name,
 		"request_id", m.RequestID, "description", m.Description)

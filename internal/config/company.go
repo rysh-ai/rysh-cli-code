@@ -147,7 +147,7 @@ func ReadCompanyBinding(path string, allowRef bool) (*CompanyBinding, error) {
 	switch {
 	case !strings.HasPrefix(b.URL, "http://") && !strings.HasPrefix(b.URL, "https://"):
 		return nil, fmt.Errorf("%s: upstream.url must be an http(s) URL", path)
-	case b.APIKey == "" || !strings.HasPrefix(b.APIKey, "rysh_"):
+	case !IsProductKey(b.APIKey):
 		return nil, fmt.Errorf("%s: upstream.api_key is missing or not a rysh key", path)
 	case !looksLikeUUID(b.WorkspaceID):
 		return nil, fmt.Errorf("%s: upstream.workspace must be the workspace id (a UUID), not its name", path)

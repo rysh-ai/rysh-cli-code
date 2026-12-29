@@ -143,6 +143,7 @@ type ApprovalDecision = sharedmsg.ApprovalDecision
 type Choice = sharedmsg.Choice
 type DiffPayload = sharedmsg.DiffPayload
 type MsgApprovalRequest = sharedmsg.MsgApprovalRequest
+type ApprovalRoute = sharedmsg.ApprovalRoute
 type MsgApprovalResponse = sharedmsg.MsgApprovalResponse
 type MsgSpawnSubOrchestrator = sharedmsg.MsgSpawnSubOrchestrator
 
@@ -242,6 +243,8 @@ const (
 	ApprovalTypeDestructive = sharedmsg.ApprovalTypeDestructive
 	ApprovalTypeChoice      = sharedmsg.ApprovalTypeChoice
 	ApprovalTypeQuestion    = sharedmsg.ApprovalTypeQuestion
+	ApprovalRiskHigh        = sharedmsg.ApprovalRiskHigh
+	ApprovalRiskNormal      = sharedmsg.ApprovalRiskNormal
 
 	DecisionYes               = sharedmsg.DecisionYes
 	DecisionYesAlways         = sharedmsg.DecisionYesAlways

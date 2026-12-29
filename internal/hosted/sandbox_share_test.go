@@ -79,7 +79,8 @@ func TestSandboxSharePutsUserAndAccess(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(calls[0], "PUT "+shareCall+" ")), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body) != 2 || body["user_id"] != shareBob || body["access"] != "watch" {
+	// T2 3504: every share PUT says it came from the CLI.
+	if len(body) != 3 || body["user_id"] != shareBob || body["access"] != "watch" || body["client"] != "cli" {
 		t.Fatalf("body = %v", body)
 	}
 }

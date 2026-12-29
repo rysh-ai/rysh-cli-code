@@ -808,6 +808,8 @@ func init() {
 				"  ##review send --pane P [<id>…]          send the open comments to the pane's agent (inbox, never typed)\n",
 				"  ##review approve --pane P <title>       show the approve plan; with --plan-token T commit exactly it, push, open the PR\n",
 				"  ##review status [--pane P]              the pane's last approve and its PR\n",
+				"  ##review pr <n> [claude flags]          review pull request n here: a read-only claude in its own worktree\n",
+				"  ##review pr <n> post [<head sha>]       post that reviewer's findings as one COMMENT review\n",
 			},
 			statusAware: true,
 			run: func(w *WorkspaceActor, c *ryshCmd) {
@@ -919,6 +921,12 @@ func init() {
 			helpRewrite: []bool{false, false, false, false, false, false, false, false, false, false, true},
 			statusAware: true,
 			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleAnsaCommand(c.out, c.paneID, c.args) },
+		},
+		{
+			name:        "skills",
+			help:        skillsHelp,
+			statusAware: true,
+			run:         func(w *WorkspaceActor, c *ryshCmd) { c.err = w.handleSkillsCommand(c.out, c.paneID, c.args) },
 		},
 		{
 			name: "claude",
@@ -1115,6 +1123,18 @@ func init() {
 			statusAware: true,
 			run: func(w *WorkspaceActor, c *ryshCmd) {
 				c.err = w.handleActionCommand(c.out, c.paneID, c.args)
+			},
+		},
+		{
+			name: "prompts",
+			help: []string{
+				"  ##prompts list [--json]      the prompt library: repo .rysh/prompts, ~/.rysh/prompts, built-ins\n",
+				"  ##prompts show <name>[@v]    one prompt, header and body\n",
+				"  ##prompts use <name>[@v] [k=v ...] [--pane <ref>]  type it into this pane (or <ref>)\n",
+			},
+			statusAware: true,
+			run: func(w *WorkspaceActor, c *ryshCmd) {
+				c.err = w.handlePromptsCommand(c.out, c.paneID, c.args)
 			},
 		},
 		{

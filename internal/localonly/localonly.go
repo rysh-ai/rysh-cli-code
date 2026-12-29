@@ -118,4 +118,5 @@ var Paths = []Path{
 	{"meeting", "meeting rooms on rysh's LiveKit server (rysh meeting host --server)"},
 	{"chatbot", "chatbot sessions on the rysh server (the chatbot channel)"},
 	{"model provider", "a model endpoint on rysh.ai or letchat.ai (a vendor endpoint is not affected)"},
+	{"crash-reports", "crash reports you choose to send from the desktop app (function names only; off unless you turn it on)"},
 }

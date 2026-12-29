@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -161,6 +162,13 @@ func validateProvider(ctx context.Context, name, model, key, baseURL string) (st
 	if base == "" {
 		base = strings.TrimRight(p.DefaultBaseURL, "/")
 	}
+	bu, err := url.Parse(base)
+	if err != nil || bu.Host == "" || (bu.Scheme != "https" && bu.Scheme != "http") {
+		return "", fmt.Errorf("base URL %q is not an http(s) URL", base)
+	}
+	if key != "" && bu.Scheme != "https" && !loopbackHost(bu.Hostname()) {
+		return "", fmt.Errorf("base URL %q: the %s key is only sent over https (plain http only to this computer)", base, p.Name)
+	}
 
 	var reqURL string
 	req, err := (func() (*http.Request, error) {
@@ -189,8 +197,11 @@ func validateProvider(ctx context.Context, name, model, key, baseURL string) (st
 	if err != nil {
 		return "", fmt.Errorf("build validation request: %w", err)
 	}
+	if req.URL.Scheme != bu.Scheme || req.URL.Host != bu.Host {
+		return "", fmt.Errorf("build validation request: %q is not on the base host %q", reqURL, bu.Host)
+	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := providerValidationClient().Do(req)
 	if err != nil {
 		return "", decodeProviderNetErr(p.Name, reqURL, err)
 	}
@@ -198,6 +209,9 @@ func validateProvider(ctx context.Context, name, model, key, baseURL string) (st
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 
 	switch {
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return "", fmt.Errorf("%s answered with a redirect (HTTP %d to %q); the key is not sent on — set the base URL to the final address",
+			p.Name, resp.StatusCode, resp.Header.Get("Location"))
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		detail := fmt.Sprintf("%s reachable", p.Name)
 		if id := firstModelID(body); id != "" {
@@ -214,6 +228,29 @@ func validateProvider(ctx context.Context, name, model, key, baseURL string) (st
 	default:
 		return "", fmt.Errorf("%s returned HTTP %d: %s", p.Name, resp.StatusCode, apiErrorMessage(body))
 	}
+}
+
+// providerValidationClient carries the provider key: it never follows a
+// redirect (a 3xx is the answer, so the key reaches the base host only) and
+// never uses a proxy named in the environment.
+func providerValidationClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       validateProviderTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// loopbackHost: this computer (localhost or a loopback IP), where a key may go
+// over plain http (a local model server).
+func loopbackHost(h string) bool {
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // decodeProviderNetErr converts transport-level failures into friendly text.

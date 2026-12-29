@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/company"
+	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
 // The company-write MCP server (CD5, sprint 0.2.16). Named writes a connect
@@ -59,6 +62,35 @@ type companyWriteTools struct {
 	w         companyWriter
 	companyID string
 	now       func() time.Time
+	site      string // the company's host for owner-facing hints; "" = rysh.ai
+}
+
+// companySiteName is the host the owner manages the company on: the bound
+// server's host (dev.corpex.cloud for a company bound by `corpex login`),
+// rysh.ai when there is none.
+func companySiteName(server string) string {
+	u, err := url.Parse(strings.TrimSpace(server))
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return "rysh.ai"
+	}
+	return u.Hostname()
+}
+
+// siteName is t.site, rysh.ai when unset.
+func siteName(site string) string {
+	if site == "" {
+		return "rysh.ai"
+	}
+	return site
+}
+
+// companyServerName is the MCP serverInfo name: the invoked program's, so a
+// corpex client shows corpex-company, never rysh.
+func companyServerName(prog string, write bool) string {
+	if write {
+		return prog + "-company-write"
+	}
+	return prog + "-company"
 }
 
 func newCompanyWriteTools(w companyWriter, companyID string) *companyWriteTools {
@@ -70,8 +102,8 @@ func newCompanyWriteTools(w companyWriter, companyID string) *companyWriteTools 
 // host: the app builds the link from its own server_url (ledger 157).
 func (t *companyWriteTools) missingTick(tool string) string {
 	a := companyWriteAction[tool]
-	return fmt.Sprintf("This device may not %s: the owner turns on '%s' for this device under Connected devices on the company's Overview on rysh.ai. "+
-		"missing permission %s (allow it at /ai-native-company/%s/overview#connected-devices)", a.verb, a.label, a.permission, t.companyID)
+	return fmt.Sprintf("This device may not %s: the owner turns on '%s' for this device under Connected devices on the company's Overview on %s. "+
+		"missing permission %s (allow it at /ai-native-company/%s/overview#connected-devices)", a.verb, a.label, siteName(t.site), a.permission, t.companyID)
 }
 
 func strictDecode(args json.RawMessage, v any) error {
@@ -161,7 +193,7 @@ func (t *companyWriteTools) call(ctx context.Context, name string, args json.Raw
 
 func serveCompanyWriteMCP(in io.Reader, out io.Writer, tools *companyWriteTools) error {
 	return serveStdioMCP(in, out, stdioMCPServer{
-		name:        "rysh-company-write",
+		name:        companyServerName(progname.Name(), true),
 		tools:       func() any { return companyWriteToolSpecs },
 		call:        tools.call,
 		callTimeout: companyWriteCallTimeout,

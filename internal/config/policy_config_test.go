@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rysh-ai/rysh-cli-code/internal/policy"
 	"github.com/rysh-ai/rysh-cli-code/internal/wintest"
 )
 
@@ -63,5 +64,32 @@ func TestPolicyOrgFileEnvOverride(t *testing.T) {
 	}
 	if cfg.Policy.OrgFile != other {
 		t.Errorf("Policy.OrgFile = %q, want env override %q", cfg.Policy.OrgFile, other)
+	}
+}
+
+// TestPolicyOrgRepoFromConfig (POLICY-CODE step 3): `policy.org_repo` with
+// org_repo_sha (and optional org_repo_path) becomes the pinned org policy
+// source; with org_file also set the source carries the conflict, so the
+// org policy fails closed instead of picking one.
+func TestPolicyOrgRepoFromConfig(t *testing.T) {
+	repo := t.TempDir()
+	sha := strings.Repeat("a", 40)
+	writeConfig(t, "policy:\n  org_repo: "+repo+"\n  org_repo_sha: "+sha+"\n  org_repo_path: org/policy.yaml\n")
+	cfg, err := loadFrom("", new(strings.Builder))
+	if err != nil {
+		t.Fatalf("loadFrom: %v", err)
+	}
+	abs, _ := filepath.Abs(repo)
+	if want := policy.PinnedOrgSource(abs, sha, "org/policy.yaml", false); want == "" || cfg.Policy.OrgFile != want {
+		t.Errorf("Policy.OrgFile = %q, want %q", cfg.Policy.OrgFile, want)
+	}
+
+	writeConfig(t, "policy:\n  org_file: /etc/rysh/org-policy.yaml\n  org_repo: "+repo+"\n  org_repo_sha: "+sha+"\n")
+	cfg, err = loadFrom("", new(strings.Builder))
+	if err != nil {
+		t.Fatalf("loadFrom: %v", err)
+	}
+	if want := policy.PinnedOrgSource(abs, sha, "", true); want == "" || cfg.Policy.OrgFile != want {
+		t.Errorf("both set: Policy.OrgFile = %q, want the conflict source %q", cfg.Policy.OrgFile, want)
 	}
 }

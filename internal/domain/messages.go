@@ -285,6 +285,16 @@ type PaneSnapshot struct {
 	// is its pid — which is how the board courier (design 050) finds a claude's
 	// inbox socket, /tmp/cc-socks/<pid>.sock, when no hook has stamped it.
 	ProgramPGID int `json:"program_pgid,omitempty"`
+	// Attention is the pane's live "needs you" state, for the share relay
+	// (SH-1 C2d): AttentionNone, or the reason (pane_attention.go). Set on
+	// every live snapshot, never on a persisted one, so a reader that finds
+	// it empty knows nothing (an older daemon) and fails closed.
+	Attention string `json:"attention,omitempty"`
+	// PermissionMode is, on a pane whose program is an agent CLI, whether
+	// that agent runs without permission prompts: PermissionModeBypass,
+	// PermissionModeDefault or PermissionModeUnknown. Empty on any other pane
+	// and on a persisted snapshot.
+	PermissionMode string `json:"permission_mode,omitempty"`
 	// Meta is free-form per-pane metadata owned by whoever is driving the pane
 	// (`##pane meta`). rysh never interprets it; it persists it, so a
 	// supervisor's notes about a pane outlive the supervisor.

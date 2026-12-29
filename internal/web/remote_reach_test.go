@@ -9,13 +9,18 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +34,16 @@ type reachFixture struct {
 	dir     string
 	private int
 	shared  int
+	dials   *atomic.Int64 // device sockets reachDial opened on the shared door
 }
+
+// reachDials maps a live fixture's shared door port to its dial count, so
+// reachDial (which gets only the port) counts the sockets the server will
+// write connect and disconnect lines for. The owner door writes none.
+var reachDials sync.Map // int -> *atomic.Int64
+
+// reachBindTries bounds how often the fixture picks a door's port again.
+const reachBindTries = 5
 
 func startReachServer(t *testing.T) *reachFixture {
 	t.Helper()
@@ -40,33 +54,66 @@ func startReachServer(t *testing.T) *reachFixture {
 // before Start, for fields the handlers read without a lock.
 func startReachServerWith(t *testing.T, setup func(*Server)) *reachFixture {
 	t.Helper()
+	return startReachServerPorts(t, setup, freePort)
+}
+
+// startReachServerPorts is startReachServerWith with the port picker named,
+// so a test can hand the fixture a port that is already taken.
+func startReachServerPorts(t *testing.T, setup func(*Server), pick func(*testing.T) int) *reachFixture {
+	t.Helper()
 	nc := startInProcessNATS(t)
 	pub := msg.NewNATSPublisher(nc, msg.DefaultCodecRegistry())
 	dir := t.TempDir()
 	if _, err := SaveCredentials(dir, "halil", "s3cret"); err != nil {
 		t.Fatal(err)
 	}
-	x := &reachFixture{dir: dir, private: freePort(t), shared: freePort(t)}
-	x.s = NewServer(x.private, "reach", pub, nc, pub.Codecs())
-	x.s.SetHost("127.0.0.1")
-	x.s.SetControl(true)
-	x.s.TrackCredentialsRef(ProjectCredentials(dir))
-	if setup != nil {
-		setup(x.s)
-	}
-	if err := x.s.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
+	x := &reachFixture{dir: dir}
+	// pick releases its port before the bind, so another test or process can
+	// take it in between: a door that finds its port in use picks again.
+	for try := 1; ; try++ {
+		x.private = pick(t)
+		x.s = NewServer(x.private, "reach", pub, nc, pub.Codecs())
+		x.s.SetHost("127.0.0.1")
+		x.s.SetControl(true)
+		x.s.TrackCredentialsRef(ProjectCredentials(dir))
+		if setup != nil {
+			setup(x.s)
+		}
+		err := x.s.Start()
+		if err == nil {
+			break
+		}
+		if try == reachBindTries || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("Start: %v", err)
+		}
 	}
 	t.Cleanup(func() { _ = x.s.Stop() })
 	// Runs before Stop and after every reachDial socket is closed (cleanups run
 	// last-registered first): the server writes a device's disconnect line when
 	// its read loop sees the close, so wait for it before t.TempDir is removed.
-	t.Cleanup(func() { waitAuditBalanced(t, dir) })
+	t.Cleanup(func() {
+		waitAuditBalanced(t, dir, func() int {
+			if x.dials == nil {
+				return 0
+			}
+			return int(x.dials.Load())
+		})
+		reachDials.Delete(x.shared)
+	})
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", x.private))
-	if err := x.s.StartShared("127.0.0.1", x.shared); err != nil {
-		t.Fatalf("StartShared: %v", err)
+	for try := 1; ; try++ {
+		x.shared = pick(t)
+		err := x.s.StartShared("127.0.0.1", x.shared)
+		if err == nil {
+			break
+		}
+		if try == reachBindTries || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("StartShared: %v", err)
+		}
 	}
 	waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/health", x.shared))
+	x.dials = new(atomic.Int64)
+	reachDials.Store(x.shared, x.dials)
 	return x
 }
 
@@ -153,6 +200,9 @@ func reachDial(t *testing.T, port int, token string, hdr http.Header) (*websocke
 		code = resp.StatusCode
 	}
 	if conn != nil {
+		if n, ok := reachDials.Load(port); ok {
+			n.(*atomic.Int64).Add(1)
+		}
 		t.Cleanup(func() { conn.Close() })
 	}
 	return conn, code, err
@@ -464,19 +514,21 @@ func waitAudit(t *testing.T, dir, action, device string) {
 	}
 }
 
-// waitAuditBalanced waits until the audit file has as many disconnect lines
-// as connect lines: every device socket the server opened has been closed and
-// written down. It fails after 5 s.
-func waitAuditBalanced(t *testing.T, dir string) {
+// waitAuditBalanced waits until the audit file has a connect line for each of
+// the dials and as many disconnect lines as connect lines: every device socket
+// the server opened has been closed and written down. The server writes the
+// connect line after the upgrade, so 0 = 0 is not enough while a dial is still
+// to be written (REACH-CLEANUP-RACE). It fails after 5 s.
+func waitAuditBalanced(t *testing.T, dir string, dials func() int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		connects, disconnects := auditCount(dir, "connect"), auditCount(dir, "disconnect")
-		if connects == disconnects {
+		if connects >= dials() && connects == disconnects {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Errorf("audit after 5s: %d connect lines, %d disconnect lines", connects, disconnects)
+			t.Errorf("audit after 5s: %d connect lines for %d dials, %d disconnect lines", connects, dials(), disconnects)
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -571,14 +623,44 @@ func TestDeviceSocketFollowsTheKeyNotTheCredentialsObject(t *testing.T) {
 	}
 }
 
+// freePort closes its port before the server binds it, so another test (or
+// process) can take it in between; with t.Parallel that is a flake. The
+// fixture picks again when a door cannot bind. Both doors here are first
+// handed a port that is held open for the whole test.
+func TestReachFixturePicksAgainWhenAPortIsTaken(t *testing.T) {
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot reserve a port: %v", err)
+	}
+	defer held.Close()
+	taken := held.Addr().(*net.TCPAddr).Port
+	calls := 0
+	pick := func(t *testing.T) int {
+		calls++
+		if calls <= 2 {
+			return taken
+		}
+		return freePort(t)
+	}
+	x := startReachServerPorts(t, nil, pick)
+	if x.private == taken || x.shared == taken {
+		t.Fatalf("fixture kept the taken port %d: private %d shared %d", taken, x.private, x.shared)
+	}
+	if code, _ := reachDo(t, "GET", x.url("/health"), "", "", nil); code != 200 {
+		t.Fatalf("shared /health = %d", code)
+	}
+}
+
 // The reach fixture's cleanup waits for the server's own late audit writes:
 // a device socket's disconnect line is written when the server's read loop
 // sees the close, which can be after the test has returned. Without the wait
 // that write lands while t.TempDir is being removed ("directory not empty",
-// CLI BATCH 8 and 8b). Each run dials, closes and returns at once.
+// CLI BATCH 8 and 8b). Each run dials, closes and returns at once. The runs
+// are parallel: each has its own server, login file and ports.
 func TestReachFixtureCleanupWaitsForLateAuditWrites(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		t.Run(fmt.Sprintf("run-%02d", i), func(t *testing.T) {
+			t.Parallel()
 			x := startReachServer(t)
 			r := x.approved(t)
 			conn, code, err := reachDial(t, x.shared, r.Token, nil)
@@ -587,5 +669,34 @@ func TestReachFixtureCleanupWaitsForLateAuditWrites(t *testing.T) {
 			}
 			conn.Close()
 		})
+	}
+}
+
+// REACH-CLEANUP-RACE (AFFECTED 2026-12-22, run-30 "directory not empty"): the
+// server writes a device's connect line only after the upgrade, so a test that
+// dials and closes at once can reach its cleanup before either line is
+// written. 0 connect lines = 0 disconnect lines is not balanced while a dial
+// is still to be written down: the wait holds until every dial has its lines.
+func TestWaitAuditBalancedWaitsForEveryDialsLines(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "audit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(200 * time.Millisecond)
+		var b bytes.Buffer
+		for _, a := range []string{"connect", "disconnect"} {
+			line, _ := json.Marshal(AuditEntry{Device: "d-00000001", Action: a, Result: "ok"})
+			b.Write(append(line, '\n'))
+		}
+		_ = os.WriteFile(filepath.Join(dir, "audit", "remote.jsonl"), b.Bytes(), 0o600)
+	}()
+	waitAuditBalanced(t, dir, func() int { return 1 })
+	got := auditCount(dir, "connect")
+	<-done
+	if got != 1 {
+		t.Fatalf("waitAuditBalanced returned with %d connect lines, want it to wait for the 1 dial", got)
 	}
 }

@@ -27,13 +27,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/hosted"
 	"github.com/rysh-ai/rysh-cli-code/internal/privfile"
+	"github.com/rysh-ai/rysh-cli-code/internal/productlogin"
 	"github.com/rysh-ai/rysh-cli-code/internal/progname"
 )
 
@@ -109,12 +109,17 @@ func runSandboxSignup(cfg config.Config, args []string) (int, error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return sandboxSignup(ctx, a, cfg.Upstream.URL, nil, sleepCtx, os.Stdout, os.Stderr)
+	loginDir, err := productLoginDir()
+	if err != nil {
+		loginDir = ""
+	}
+	return sandboxSignup(ctx, a, cfg.Upstream.URL, loginDir, nil, sleepCtx, os.Stdout, os.Stderr)
 }
 
 // sandboxSignup runs one sign-up (or resumes one with --poll). defaultServer
-// is upstream.url; sleep waits between polls (tests replace it).
-func sandboxSignup(ctx context.Context, a signupArgs, defaultServer string, hc *http.Client, sleep func(context.Context, time.Duration) error, stdout, stderr io.Writer) (int, error) {
+// is upstream.url; loginDir is this binary's per-user sign-in ("" leaves it
+// alone); sleep waits between polls (tests replace it).
+func sandboxSignup(ctx context.Context, a signupArgs, defaultServer, loginDir string, hc *http.Client, sleep func(context.Context, time.Duration) error, stdout, stderr io.Writer) (int, error) {
 	var st signupState
 	statePath := ""
 	if a.Poll != "" {
@@ -131,8 +136,13 @@ func sandboxSignup(ctx context.Context, a signupArgs, defaultServer string, hc *
 		if server == "" {
 			server = defaultServer
 		}
+		if server == "" && loginDir != "" {
+			if l, err := productlogin.Load(loginDir); err == nil {
+				server = l.URL
+			}
+		}
 		if server == "" {
-			return 1, errors.New("sandbox signup: no server (pass --server <url> or set upstream.url in rysh.config.yaml)")
+			return 1, errors.New(progname.Rewrite("sandbox signup: no server (pass --server <url>, or run rysh login first)"))
 		}
 		p, err := hosted.AgentSignup(ctx, hc, server, a.Email, a.AgentName)
 		if err != nil {
@@ -194,14 +204,17 @@ func sandboxSignup(ctx context.Context, a signupArgs, defaultServer string, hc *
 			_ = os.Remove(statePath)
 			return 1, errors.New("sandbox signup: the key was already delivered (it is shown once); the workspace owner can make a new one")
 		case "complete":
-			return signupComplete(s, st, statePath, a.JSON, stdout)
+			return signupComplete(s, st, statePath, loginDir, a.JSON, stdout)
 		default:
 			return 1, fmt.Errorf("sandbox signup: unexpected status %q", s.Status)
 		}
 	}
 }
 
-func signupComplete(s hosted.AgentSignupStatus, st signupState, statePath string, asJSON bool, stdout io.Writer) (int, error) {
+// signupComplete saves the key and, when this computer has no sign-in yet
+// under loginDir, makes the new workspace its sign-in (as rysh login would),
+// so rysh sandbox works at once. An existing sign-in is never replaced.
+func signupComplete(s hosted.AgentSignupStatus, st signupState, statePath, loginDir string, asJSON bool, stdout io.Writer) (int, error) {
 	if s.APIKey == "" || !signupIDRe.MatchString(s.WorkspaceID) {
 		return 1, errors.New("sandbox signup: the server marked the sign-up complete without a usable key")
 	}
@@ -212,11 +225,26 @@ func signupComplete(s hosted.AgentSignupStatus, st signupState, statePath string
 		return 1, errors.New("sandbox signup: save the key")
 	}
 	_ = os.Remove(statePath)
+	signedIn, kept := false, false
+	var saveErr error
+	if loginDir != "" {
+		switch _, err := productlogin.Load(loginDir); {
+		case errors.Is(err, productlogin.ErrNone):
+			saveErr = productlogin.Save(loginDir, productlogin.Login{URL: st.Server, WorkspaceID: s.WorkspaceID, APIKey: s.APIKey})
+			signedIn = saveErr == nil
+		default:
+			kept = true
+		}
+	}
 	if asJSON {
-		b, _ := json.Marshal(map[string]any{
+		m := map[string]any{
 			"status": "complete", "server": st.Server, "workspace_id": s.WorkspaceID, "key_preset": s.KeyPreset,
 			"api_key": s.APIKey, "key_file": keyPath, "trial_unit_seconds": s.TrialUnitSeconds,
-		})
+		}
+		if signedIn {
+			m["login_dir"] = loginDir
+		}
+		b, _ := json.Marshal(m)
 		fmt.Fprintln(stdout, string(b))
 		return 0, nil
 	}
@@ -225,8 +253,14 @@ func signupComplete(s hosted.AgentSignupStatus, st signupState, statePath string
 	if s.TrialUnitSeconds > 0 {
 		fmt.Fprintf(stdout, "trial credit: %d unit-seconds\n", s.TrialUnitSeconds)
 	}
-	// CD2 / ledger 167: the key lives in the secrets tier; the YAML holds only the reference.
-	fmt.Fprintf(stdout, "next: copy that file to %s (owner-only), then set upstream.url %s, upstream.workspace_id %s and upstream.api_key: ${%s} in rysh.config.yaml (the reference, never the key itself)\n",
-		filepath.Join(".rysh", "secrets", "default", config.UpstreamKeySecretName), strings.TrimRight(st.Server, "/"), s.WorkspaceID, config.UpstreamKeySecretName)
+	// The paths are filled in after the rewrite, so a "rysh" in a path stays.
+	switch {
+	case signedIn:
+		fmt.Fprintf(stdout, progname.Rewrite("signed in: saved as this computer's sign-in in %s (owner-only), so rysh sandbox works from any directory\n"), loginDir)
+	case kept:
+		fmt.Fprintf(stdout, "this computer already has a sign-in (%s); it is kept as it is\n", loginDir)
+	case saveErr != nil:
+		fmt.Fprintf(stdout, "could not save it as this computer's sign-in (%v)\n", saveErr)
+	}
 	return 0, nil
 }

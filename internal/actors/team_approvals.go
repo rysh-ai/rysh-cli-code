@@ -28,12 +28,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
+	sharedagentic "github.com/rysh-ai/rysh-cli-shared/agentic"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
 	"github.com/rysh-ai/rysh-cli-code/internal/gateway"
 	"github.com/rysh-ai/rysh-cli-code/internal/msg"
 	"github.com/rysh-ai/rysh-cli-code/internal/teamapprove"
 	"github.com/rysh-ai/rysh-cli-code/internal/tools"
+	"github.com/rysh-ai/rysh-cli-code/internal/worktree"
 )
 
 // teamApprovalsSweep is how often expired upstream requests are closed.
@@ -48,9 +50,12 @@ const teamApprovalsCallTimeout = 10 * time.Second
 type paneShareIndex struct {
 	mu    sync.Mutex
 	modes map[string]string
+	ids   map[string]string // pane id -> share id (SHARED-PANES share route)
 }
 
-func newPaneShareIndex() *paneShareIndex { return &paneShareIndex{modes: map[string]string{}} }
+func newPaneShareIndex() *paneShareIndex {
+	return &paneShareIndex{modes: map[string]string{}, ids: map[string]string{}}
+}
 
 func (ix *paneShareIndex) record(entityType, entityID, mode string) {
 	if ix == nil || entityType != "pane" {
@@ -67,7 +72,31 @@ func (ix *paneShareIndex) forget(entityID string) {
 	}
 	ix.mu.Lock()
 	delete(ix.modes, entityID)
+	delete(ix.ids, entityID)
 	ix.mu.Unlock()
+}
+
+// setShareID records the share id of a pane's own share.
+func (ix *paneShareIndex) setShareID(entityType, entityID, shareID string) {
+	if ix == nil || entityType != "pane" {
+		return
+	}
+	ix.mu.Lock()
+	ix.ids[entityID] = shareID
+	ix.mu.Unlock()
+}
+
+// shareID is the id of paneID's own control share, "" otherwise.
+func (ix *paneShareIndex) shareID(paneID string) string {
+	if ix == nil {
+		return ""
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.modes[paneID] != "control" {
+		return ""
+	}
+	return ix.ids[paneID]
 }
 
 func (ix *paneShareIndex) share(paneID string) teamapprove.Share {
@@ -207,9 +236,12 @@ func (w *WorkspaceActor) startTeamApprovals() {
 	untrustedAtStart := w.cfg.WorkspaceUntrusted
 	enforced := w.cfg.WorkspaceTrustEnforced
 	ryshDir, configFile := w.cfg.RyshDir, w.cfg.ConfigFile
+	onDisk := policyOnDiskFor(w.cfg.RyshDir, w.cfg.Policy.OrgFile, &w.centralPolicySeen)
+	base := w.baseDir()
 	checker := w.limitChecker
 	shares := w.paneShares
 	optIn := up.TeamApprovals
+	together := up.ApprovalsTogether
 	push := w.cfg.NotifyNeedsYou.Push == "rysh"
 	remoteApprove := w.cfg.NotifyNeedsYou.ApprovePhone
 	session := w.currentSessionName()
@@ -230,6 +262,12 @@ func (w *WorkspaceActor) startTeamApprovals() {
 			slog.Info("team approvals: no server-minted daemon id; approvals stay local at the pane")
 			return
 		}
+		root := ""
+		if worktree.IsGitRepo(base) {
+			if r, err := worktree.RepoRoot(base); err == nil {
+				root = r
+			}
+		}
 		conn, err := dialUpstream(up, "rysh-team-approvals-"+session)
 		if err != nil {
 			slog.Info("team approvals: no upstream connection; approvals stay local at the pane", "err", err)
@@ -247,8 +285,15 @@ func (w *WorkspaceActor) startTeamApprovals() {
 					// SC-C5b A1: the user's own held calls to their phone.
 					Push:          push,
 					RemoteApprove: remoteApprove,
+					// SHARED-PANES TG-1/TG-2: the second person on a control share.
+					Together: together,
+					ShareID:  shares.shareID(paneID),
 				}
 			},
+			// A1 S-2: the bridge is the only caller of Deliver.
+			Deliver: sharedagentic.RemoteApprovals.Deliver,
+			// A3: the app's share header line, display only.
+			Held: teamApprovalsHeld(pub),
 			PaneName: func(paneID string) string {
 				res, err := system.Root.RequestFuture(self, &teamApprovalsPaneNameReq{paneID: paneID}, 2*time.Second).Result()
 				if name, ok := res.(string); ok && err == nil {
@@ -263,6 +308,7 @@ func (w *WorkspaceActor) startTeamApprovals() {
 				}
 				return tools.RedactSecrets(s, k)
 			},
+			Route: teamApprovalsRouteFor(root, onDisk),
 		}
 		r, err := startTeamApprovalsRunner(local, pub, conn, up.WorkspaceName(), b)
 		if err != nil {

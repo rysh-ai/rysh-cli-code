@@ -18,6 +18,9 @@ const (
 
 	// AttentionNeedsYou is the only value of PaneMetaAttention.
 	AttentionNeedsYou = "needs_you"
+	// AttentionNone is PaneSnapshot.Attention when nothing in the pane waits
+	// on a human (SH-1 C2d); otherwise it holds one of the reasons below.
+	AttentionNone = "none"
 
 	AttentionReasonApproval = "approval" // a tool call held at the approval gate
 	AttentionReasonQuestion = "question" // ask_user is waiting for an answer
@@ -26,6 +29,23 @@ const (
 	// limit (0.2.19 W3). Only when rysh will not resume the pane itself.
 	AttentionReasonUsageLimit = "usage-limit"
 )
+
+// Approve together (SHARED-PANES A3, TG-11): a together request held after the
+// local yes, waiting for a watcher on the share. Live-only like the attention
+// keys, and read by the app's share header only; the gate never reads it.
+const (
+	PaneMetaApprovalTogether      = "approval.together"
+	PaneMetaApprovalTogetherUntil = "approval.together.until" // unix millis: the gate's own timeout
+
+	// ApprovalTogetherWaiting is the only value of PaneMetaApprovalTogether.
+	ApprovalTogetherWaiting = "waiting"
+)
+
+// IsApprovalTogetherMetaKey reports whether k is one of the live-only approve
+// together keys.
+func IsApprovalTogetherMetaKey(k string) bool {
+	return k == PaneMetaApprovalTogether || k == PaneMetaApprovalTogetherUntil
+}
 
 // Usage limit (0.2.19 W3, W-G4). The first three keys are live-only, like the
 // attention keys: a limit seen before a restart is a stale one. The resume keys
@@ -89,3 +109,17 @@ func IsAttentionMetaKey(k string) bool {
 	}
 	return false
 }
+
+// PaneSnapshot.PermissionMode values (SH-1 C2d).
+const (
+	// PermissionModeBypass: the agent was started with a flag that turns its
+	// permission prompts off (--dangerously-skip-permissions and the like).
+	PermissionModeBypass = "bypass"
+	// PermissionModeDefault: rysh saw the agent's start line and it holds no
+	// such flag and no settings override. The agent's own settings files are
+	// not read, so default is no promise (PM-1): treat it like unknown when
+	// warning the owner.
+	PermissionModeDefault = "default"
+	// PermissionModeUnknown: rysh cannot see how the agent was started.
+	PermissionModeUnknown = "unknown"
+)

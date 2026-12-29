@@ -145,7 +145,7 @@ func TestReviewerAgentNeverGetsToken(t *testing.T) {
 		t.Fatal(why)
 	}
 	wt := filepath.Join(t.TempDir(), "review-prs", "pr-7")
-	cmd := reviewPRLaunchCommand("claude", goodSID, args, wt)
+	cmd := reviewPRLaunchCommand("claude", goodSID, args, wt, "")
 	if !strings.Contains(cmd, " exec-clean --agent claude -- claude --session-id "+goodSID) || !strings.Contains(cmd, "--permission-mode plan") {
 		t.Fatalf("reviewer launch = %q", cmd)
 	}
@@ -216,9 +216,11 @@ func TestReviewPRReadsOnlyAssistantTurns(t *testing.T) {
 type fakeReviewGH struct {
 	head    string
 	creates []string
+	prCalls int
 }
 
 func (g *fakeReviewGH) PR(ctx context.Context, n int) (review.PRInfo, error) {
+	g.prCalls++
 	return review.PRInfo{Number: n, State: "open", Base: "main", BaseSHA: rpBase, HeadSHA: g.head}, nil
 }
 
@@ -240,13 +242,13 @@ var rpFindings = review.Findings{Summary: "one bug", Comments: []review.ReviewCo
 func TestReviewPRPostsOncePerHead(t *testing.T) {
 	gh := &fakeReviewGH{head: rpHead}
 	state := t.TempDir()
-	if _, err := reviewPRPost(context.Background(), gh, state, 7, rpHead, rpFindings); err != nil {
+	if _, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, state, 7, rpHead, rpFindings); err != nil {
 		t.Fatalf("first post: %v", err)
 	}
 	if len(gh.creates) != 1 || !strings.HasPrefix(gh.creates[0], rpHead+" ") || !strings.Contains(gh.creates[0], "a.go") || strings.Contains(gh.creates[0], "z.go") {
 		t.Fatalf("creates = %v, want one review at the head with only the diff line", gh.creates)
 	}
-	if _, err := reviewPRPost(context.Background(), gh, state, 7, rpHead, rpFindings); err == nil {
+	if _, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, state, 7, rpHead, rpFindings); err == nil {
 		t.Error("a second post for the same PR head was accepted")
 	}
 	if len(gh.creates) != 1 {
@@ -257,7 +259,7 @@ func TestReviewPRPostsOncePerHead(t *testing.T) {
 func TestReviewPRHeadMovedPostsNothing(t *testing.T) {
 	gh := &fakeReviewGH{head: rpMoved}
 	state := t.TempDir()
-	msg, err := reviewPRPost(context.Background(), gh, state, 7, rpHead, rpFindings)
+	msg, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, state, 7, rpHead, rpFindings)
 	if err == nil || len(gh.creates) != 0 {
 		t.Fatalf("head moved: posted %v (%q, %v)", gh.creates, msg, err)
 	}
@@ -266,7 +268,7 @@ func TestReviewPRHeadMovedPostsNothing(t *testing.T) {
 	}
 	// The refused post left no mark: the review at the new head can post.
 	gh.head = rpHead
-	if _, err := reviewPRPost(context.Background(), gh, state, 7, rpHead, rpFindings); err != nil || len(gh.creates) != 1 {
+	if _, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, state, 7, rpHead, rpFindings); err != nil || len(gh.creates) != 1 {
 		t.Fatalf("post after the refusal: %v, creates %d", err, len(gh.creates))
 	}
 }
@@ -310,7 +312,7 @@ func TestReviewPRRefusesCredentialShapes(t *testing.T) {
 	} {
 		gh := &fakeReviewGH{head: rpHead}
 		f := review.Findings{Summary: "s", Comments: []review.ReviewComment{{Path: "a.go", Line: 2, Side: "RIGHT", Body: body}}}
-		_, err := reviewPRPost(context.Background(), gh, t.TempDir(), 7, rpHead, f)
+		_, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, t.TempDir(), 7, rpHead, f)
 		if err == nil || len(gh.creates) != 0 {
 			t.Errorf("%s: posted %d (%v)", name, len(gh.creates), err)
 		}
@@ -320,7 +322,7 @@ func TestReviewPRRefusesCredentialShapes(t *testing.T) {
 	}
 	gh := &fakeReviewGH{head: rpHead}
 	f := review.Findings{Summary: "see " + rpBase, Comments: []review.ReviewComment{{Path: "a.go", Line: 2, Side: "RIGHT", Body: "since " + rpBase}}}
-	if _, err := reviewPRPost(context.Background(), gh, t.TempDir(), 7, rpHead, f); err != nil || len(gh.creates) != 1 {
+	if _, err := reviewPRPost(context.Background(), reviewPRPlanOK, gh, t.TempDir(), 7, rpHead, f); err != nil || len(gh.creates) != 1 {
 		t.Fatalf("a sha in the review was refused: %v", err)
 	}
 }

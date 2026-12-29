@@ -234,6 +234,7 @@ func (s *ShareRegistryActor) startShare(ctx actor.Context, entityType, entityID,
 	}
 	s.shares[entityID] = entry
 	s.paneShares.record(entityType, entityID, mode)
+	s.paneShares.setShareID(entityType, entityID, shareID)
 
 	slog.Info("share-registry: share started",
 		"shareID", shareID, "entityType", entityType,

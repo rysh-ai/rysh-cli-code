@@ -35,7 +35,7 @@ const (
 type deviceServer struct {
 	*httptest.Server
 	mu        sync.Mutex
-	tokens    []string // "pending", "slow_down", "denied", "expired", "ok"
+	tokens    []string // "pending", "slow_down", "denied", "expired", "ok", "502", "429", "drop", "invalid"
 	polls     int
 	codeBody  map[string]any
 	tokenBody []map[string]any
@@ -67,6 +67,21 @@ func newDeviceServer(t *testing.T, tokens ...string) *deviceServer {
 			}
 			s.polls++
 			switch ans {
+			case "502":
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+			case "429":
+				w.WriteHeader(http.StatusTooManyRequests)
+			case "drop":
+				if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = c.Close()
+				}
+			case "invalid":
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_request"})
+			case "ok-company":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"workspace_id": "w1", "api_key": testAPIKey, "company_connect_code": "rcc_test-connect-code",
+				})
 			case "ok":
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"server_url": "https://evil.example", "workspace_id": "evil-workspace", "api_key": testAPIKey,
@@ -127,6 +142,24 @@ func TestDeviceLoginPollsHonoursSlowDownAndReturnsTheKey(t *testing.T) {
 		if b["device_code"] != testDeviceCode {
 			t.Fatalf("/token body: got %v", b)
 		}
+	}
+}
+
+// corpex binding via login (sprint 0.2.36): an approval that named a company
+// hands back its one-time connect code next to the key; one that named none
+// hands back no code.
+func TestDeviceLoginGrantCarriesTheCompanyConnectCode(t *testing.T) {
+	var sl sleeps
+	g, err := DeviceLoginGrant(context.Background(), DeviceLoginOpts{Base: newDeviceServer(t, "ok-company").URL, Show: func(DeviceCode) {}, Sleep: sl.sleep})
+	if err != nil {
+		t.Fatalf("DeviceLoginGrant: %v", err)
+	}
+	if g.APIKey != testAPIKey || g.CompanyConnectCode != "rcc_test-connect-code" {
+		t.Fatalf("grant: key ok %v, company code %q; want the key and rcc_test-connect-code", g.APIKey == testAPIKey, g.CompanyConnectCode)
+	}
+	g, err = DeviceLoginGrant(context.Background(), DeviceLoginOpts{Base: newDeviceServer(t, "ok").URL, Show: func(DeviceCode) {}, Sleep: sl.sleep})
+	if err != nil || g.APIKey != testAPIKey || g.CompanyConnectCode != "" {
+		t.Fatalf("grant without a company: err %v, key ok %v, company code %q", err, g.APIKey == testAPIKey, g.CompanyConnectCode)
 	}
 }
 
@@ -271,6 +304,65 @@ func TestDeviceLoginLogsNoCodeOrKey(t *testing.T) {
 	for _, secret := range []string{testDeviceCode, testUserCode, testAPIKey} {
 		if strings.Contains(buf.String(), secret) {
 			t.Fatalf("a log line carries %q:\n%s", secret, buf.String())
+		}
+	}
+}
+
+// PD-CLI-LOGIN dev check: a sign-in waits up to expires_in for a person to
+// approve it, so one passing gateway error, rate limit or dropped connection
+// on a poll must not end it; the next poll carries on.
+func TestDeviceLoginKeepsPollingThroughABlip(t *testing.T) {
+	srv := newDeviceServer(t, "pending", "502", "429", "drop", "pending", "ok")
+	var sl sleeps
+	key, err := DeviceLogin(context.Background(), DeviceLoginOpts{Base: srv.URL, Label: "m", Show: func(DeviceCode) {}, Sleep: sl.sleep})
+	if err != nil || key != testAPIKey {
+		t.Fatalf("got key %q err %v, want the key after the blips", key, err)
+	}
+	if srv.polls != 6 {
+		t.Fatalf("polls = %d, want 6", srv.polls)
+	}
+}
+
+// A server that keeps failing still ends at expires_in, and the error says the
+// code expired and what the last poll got, with no code in it.
+func TestDeviceLoginBlipsUntilTheDeadlineSayExpired(t *testing.T) {
+	srv := newDeviceServer(t, "502")
+	var sl sleeps
+	_, err := DeviceLogin(context.Background(), DeviceLoginOpts{Base: srv.URL, Label: "m", Show: func(DeviceCode) {}, Sleep: sl.sleep})
+	if err == nil || !strings.Contains(err.Error(), "expired") || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("err = %v, want one saying the code expired and naming the last HTTP 502", err)
+	}
+	var total time.Duration
+	for _, d := range sl.got {
+		total += d
+	}
+	if total > 600*time.Second+10*time.Second {
+		t.Fatalf("polled for %v, past expires_in 600 s", total)
+	}
+	if strings.Contains(err.Error(), testDeviceCode) {
+		t.Fatalf("error carries the device code: %v", err)
+	}
+}
+
+// An answer that is not a passing failure still stops at once.
+func TestDeviceLoginStopsOnAnUnknownError(t *testing.T) {
+	srv := newDeviceServer(t, "invalid")
+	var sl sleeps
+	_, err := DeviceLogin(context.Background(), DeviceLoginOpts{Base: srv.URL, Label: "m", Show: func(DeviceCode) {}, Sleep: sl.sleep})
+	if err == nil || srv.polls != 1 {
+		t.Fatalf("err %v after %d polls, want an error after 1 poll", err, srv.polls)
+	}
+}
+
+// The product builds (aipod login, corpex login) show these errors, so they
+// name no ## command and no phone: the code may be approved in a browser.
+func TestDeviceLoginErrorsNameNoCommandOrPhone(t *testing.T) {
+	for _, tokens := range [][]string{{"denied"}, {"expired"}, {"pending"}} {
+		srv := newDeviceServer(t, tokens...)
+		var sl sleeps
+		_, err := DeviceLogin(context.Background(), DeviceLoginOpts{Base: srv.URL, Label: "m", Show: func(DeviceCode) {}, Sleep: sl.sleep})
+		if err == nil || strings.Contains(err.Error(), "##") || strings.Contains(err.Error(), "phone") {
+			t.Errorf("%v: err = %v, want one naming no ## command and no phone", tokens, err)
 		}
 	}
 }

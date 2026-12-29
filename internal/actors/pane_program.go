@@ -71,6 +71,12 @@ func (p *PaneActor) syncForegroundProgram(pgid int) {
 
 	p.programMu.Lock()
 	program := p.programNameLocked(pgid, comm)
+	perm := ""
+	if program != "" {
+		perm = p.programIdent.perm
+	}
+	prevPerm, _ := p.programPerm.Load().(string)
+	p.programPerm.Store(perm)
 	// The pgid is refreshed even when the NAME is unchanged: a claude that
 	// restarts in place keeps its name and gets a new pid, and a stale pgid
 	// points the courier at a dead inbox socket.
@@ -82,6 +88,10 @@ func (p *PaneActor) syncForegroundProgram(pgid int) {
 	prev, _ := p.programAtomic.Load().(string)
 	if program == prev {
 		p.programMu.Unlock()
+		if perm != prevPerm {
+			// The same agent restarted in place with other flags.
+			p.noteProgramLayoutDirty()
+		}
 		return
 	}
 	p.programAtomic.Store(program)
@@ -90,6 +100,12 @@ func (p *PaneActor) syncForegroundProgram(pgid int) {
 
 	if isClaudeProgram(program) {
 		p.scheduleClaudeSessionChecks()
+	}
+	if isClaudeProgram(prev) && !isClaudeProgram(program) {
+		// SH-1 C2e: the claude whose hook raised the prompt is gone.
+		if send, ok := p.hookClearSend.Load().(func()); ok && send != nil {
+			send()
+		}
 	}
 
 	for _, ev := range events {
@@ -125,6 +141,8 @@ func (p *PaneActor) noteProgramLayoutDirty() {
 type programIdent struct {
 	pgid       int
 	comm, name string
+	// perm is argvPermissionMode of an agent CLI's argv (SH-1 C2d), else "".
+	perm string
 }
 
 // programNameLocked names the foreground program the way strict mode does
@@ -143,7 +161,12 @@ func (p *PaneActor) programNameLocked(pgid int, comm string) string {
 		return c.name
 	}
 	name := identifyCLI(pgid, comm)
-	p.programIdent = programIdent{pgid: pgid, comm: comm, name: name}
+	perm := ""
+	if shareAgentPrograms[name] {
+		_, argv := processExecArgs(pgid)
+		perm = argvPermissionMode(name, argv)
+	}
+	p.programIdent = programIdent{pgid: pgid, comm: comm, name: name, perm: perm}
 	return name
 }
 

@@ -52,6 +52,7 @@ func (s *SlackAdapter) loadCursor(team, botUser string) {
 	s.curMu.Lock()
 	defer s.curMu.Unlock()
 	s.cursor = c
+	s.curClosed = false
 	if !found {
 		s.saveCursorLocked()
 	}
@@ -75,6 +76,9 @@ func (s *SlackAdapter) admitTS(channel, ts string) bool {
 }
 
 func (s *SlackAdapter) saveCursorLocked() {
+	if s.curClosed {
+		return
+	}
 	c := s.cursor
 	if err := saveChannelState("slack-cursor", c.account, c); err != nil {
 		slog.Warn("slack: saving the catch-up cursor failed", "err", err)

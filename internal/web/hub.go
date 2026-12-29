@@ -199,6 +199,9 @@ type wsClient struct {
 	// such a client may run the pane-acting task verbs (SC-E2) or merge a PR
 	// (SC-C2 G3-2). Set at connect; immutable thereafter.
 	ownerDoor bool
+	// mode is the stream mode the relay offered (ws_mode.go, SH-1 C2): modeNone,
+	// modeWatch or modeControl. Set at connect; immutable thereafter.
+	mode string
 	// login is the verified login JWT the client connected with (zero when it
 	// came through the owner door or presented none). C5-REMOTE task verbs from
 	// the logged-in door check who it was issued to and when. Set at connect;
@@ -322,6 +325,11 @@ func (c *wsClient) readPump(server *Server) {
 				// Design 119 S1: the device's scope decides first.
 				if need := wsCommandScope(cmd.Action); !c.may(need) {
 					server.refuseCommand(c, cmd.Action, need)
+					continue
+				}
+				// SH-1 C2: then the mode the relay asked for (none = as before).
+				if ok, why := modeAllows(c.mode, cmd.Action, cmd.Params, server.controlPaneGate); !ok {
+					server.refuseByMode(c, cmd.Action, why)
 					continue
 				}
 				// Routed through the client-aware dispatcher so request/reply

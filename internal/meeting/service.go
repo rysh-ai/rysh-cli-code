@@ -424,8 +424,13 @@ func (m *Manager) start(slot *botSlot, s *Service) Reply {
 	}
 	s.botID = id
 	s.state = "joining"
+	done := make(chan struct{})
+	s.runDone = done
 	s.mu.Unlock()
-	go s.run()
+	go func() {
+		defer close(done)
+		s.run()
+	}()
 	return s.status(false)
 }
 func validBotID(id string) bool {
@@ -453,6 +458,7 @@ type Service struct {
 	mu                   sync.Mutex
 	ctx                  context.Context
 	cancel               context.CancelFunc
+	runDone              chan struct{} // closed when run returns; nil until it starts
 	cfg                  Command
 	transport            Transport // nil = Recall (tr)
 	recall               recallClient
@@ -546,6 +552,7 @@ func (s *Service) setAgents(bound []meetingAgent) {
 func (s *Service) close() {
 	s.finishReport("the reporter left the meeting")
 	s.cancel()
+	s.waitRun()
 	s.pause()
 	s.mu.Lock()
 	if s.conn != nil {
@@ -557,6 +564,30 @@ func (s *Service) close() {
 		s.unmount()
 	}
 }
+
+// botRunStopWait bounds how long close waits for the bot's loop: the loop
+// stops at once on the cancel unless it is inside expire's leave (20 s).
+var botRunStopWait = 25 * time.Second
+
+// waitRun waits, bounded, for the bot's loop to return, so whatever the loop
+// read or wrote happens before close returns (the loop reads
+// http.DefaultTransport, which a caller may change once Manager.Close is
+// done). It is never called from the loop itself.
+func (s *Service) waitRun() {
+	s.mu.Lock()
+	done := s.runDone
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	t := time.NewTimer(botRunStopWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
 func (s *Service) status(contents bool) Reply {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -871,10 +902,14 @@ func (c cancelOnClose) Close() error {
 	return err
 }
 
+// botPollEvery is how often a bot's loop asks its transport for the bot's
+// status. A var so a test can make the loop poll all the time.
+var botPollEvery = 5 * time.Second
+
 func (s *Service) run() {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
-	poll := time.NewTicker(5 * time.Second)
+	poll := time.NewTicker(botPollEvery)
 	defer poll.Stop()
 	deadline := time.NewTimer(time.Duration(s.cfg.Minutes) * time.Minute)
 	defer deadline.Stop()

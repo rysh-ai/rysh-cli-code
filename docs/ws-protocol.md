@@ -565,7 +565,8 @@ pane nobody read.
 **`command_refused`** — sent to the requesting client **only**, in place of running a
 `command` its device's scope does not cover. A browser or phone that signs in is a device
 the owner approves with scopes (`##rysh web devices approve <id> <code> [scopes]`); the
-desktop app on its private door holds every scope and never gets this frame.
+desktop app on its private door holds every scope and gets this frame only on a stream
+the relay narrowed (2.15).
 
 ```json
 {"type":"command_refused","data":{"action":"submit_input","need":"control","error":"this device may not submit input: it needs the control scope (the owner widens it in ##rysh web devices)"}}
@@ -577,6 +578,52 @@ desktop app on its private door holds every scope and never gets this frame.
 command) or `control` (every other command). Each refusal is one `scope_denied` line in the
 session's remote audit (`.rysh/audit/remote.jsonl`). A revoked, expired or idle device has
 its socket closed within a second; it gets no frame first.
+
+### 2.15 Stream mode (SH-1 C2)
+
+The fleet relay that carries a sandbox sharee's stream offers `rysh-mode.watch` or
+`rysh-mode.control` in `Sec-WebSocket-Protocol` beside the token, and the stream is held to
+that mode on top of the device scope, on the private door too. `watch` may send only
+`visible_panes`, `agent_list` and `humanoid_list`; `control` may also send `submit_input`,
+`raw_key_input` and `agentic_cancel`, each with a `pane_id`. `submit_input` takes only `mode`
+`shell`, and is refused when any line's first non-space character is `#`, `!`, `@` or `/`
+(an agent's own command, such as `/permissions`: a sharee never changes the owner's agent
+permissions) or the text holds a control byte other than tab, LF and CR (ESC and DEL included)
+or a Unicode format character (category Cf: zero-width space and joiner, BOM, soft hyphen,
+bidi controls, tags). `submit_input` and `raw_key_input` reach only an agent pane: one whose
+foreground program in a fresh snapshot is `claude`, `codex`, `gemini`, `opencode`, `aider` or
+`cursor-agent` (a shell pane, another program, an unknown pane or no snapshot is refused),
+whose snapshot `attention` is exactly `none` (C2d: a reason, or `needs_you` in its meta, is
+refused with "the owner must answer this pane's prompt first"; no `attention`, as from an older
+daemon, or any other value is refused too), and whose `permission_mode` is not `bypass`.
+
+Every live pane snapshot (layout-only and full) carries `attention`: `none`, or why the pane
+waits on a human: `prompt` (an agent CLI's permission or question prompt, read from the screen:
+a miss leaves it `none`; in a claude pane rysh started with its hook bridge, also claude's own
+Notification of a prompt, every kind but `idle_prompt` and `auth_success`, until its turn ends
+(Stop or the owner's next prompt) or claude leaves the foreground; a claude typed by hand, codex,
+cursor and gemini have only the screen read, and a prompt can show for a moment before the
+pane says so), `approval`, `question` or `usage-limit`. A change fires
+`ws.layoutDirty`, so a `?stream=1` client gets a fresh layout-only snapshot at once. A pane whose
+foreground program is one of the agent CLIs above also carries `permission_mode`: `bypass` when
+its start line holds a flag that turns its permission prompts off (rysh adds one by default to
+`##claude`, `##codex` and `##cursor`) or pre-approves the shell tool broadly (`--allowedTools`
+naming `Bash` with no narrow pattern, a `Bash` pattern whose command is a shell or interpreter
+such as `sh`, `env` or `python`, or a wildcard tool name), `default` when rysh saw its start
+line and it holds none of these and nothing below, `unknown` when the start line points the agent
+at other settings (claude `--settings`, `--setting-sources`; codex `-c`, `--config`, `--profile`,
+`-p`), pre-approves any other tool, or sets a `--permission-mode` other than `default` or `plan`
+(`acceptEdits` and the like can rewrite the agent's own settings or hooks), or when rysh cannot
+see it. rysh reads both the line it launched the agent with and the running agent's own argv
+(less rysh's own hook-bridge `--settings` file, at its exact path; an inline settings document,
+as fast and plan-first modes pass, reads `unknown`), and the stricter wins: `bypass`, then
+`unknown`, then `default`. `default` is no promise: the agent's own settings files (claude `defaultMode`,
+codex `approval_policy`) are not read, so a relay warns the owner on `default` as on `unknown`. Neither key is
+in a persisted snapshot.
+`raw_key_input` carries one key per frame from Enter, Tab, Backspace, a lone Esc and the four
+arrows; printable text and every other byte or escape is refused. Anything else is answered with `command_refused` (`need` is `watch mode` or
+`control mode`) and one `mode_denied` audit line. An unknown mode, or more than one mode
+entry, is refused with 400 before the upgrade. A stream with no mode entry is as before.
 
 ## 3. Client → server commands
 

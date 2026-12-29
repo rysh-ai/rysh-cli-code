@@ -396,9 +396,11 @@ const (
 	// Attention mechanism
 	TagAttentionEvent       = "MsgAttentionEvent"
 	TagAttentionAck         = "MsgAttentionAck"
+	TagPaneHookAttention    = "MsgPaneHookAttention"
 	TagAttentionEnable      = "MsgAttentionEnable"
 	TagAttentionDisable     = "MsgAttentionDisable"
 	TagPaneWithdrawApproval = "MsgPaneWithdrawApproval"
+	TagPaneTogetherHeld     = "MsgPaneTogetherHeld"
 
 	// Peer feed (design 044 N1/N2)
 	TagPeerFeed = "MsgPeerFeed"
@@ -817,9 +819,11 @@ func DefaultCodecRegistry() *CodecRegistry {
 	// Attention mechanism
 	r.Register(TagAttentionEvent, "*msg.MsgAttentionEvent", jsonDecoder[MsgAttentionEvent]())
 	r.Register(TagAttentionAck, "*msg.MsgAttentionAck", jsonDecoder[MsgAttentionAck]())
+	r.Register(TagPaneHookAttention, "*msg.MsgPaneHookAttention", jsonDecoder[MsgPaneHookAttention]())
 	r.Register(TagAttentionEnable, "*msg.MsgAttentionEnable", jsonDecoder[MsgAttentionEnable]())
 	r.Register(TagAttentionDisable, "*msg.MsgAttentionDisable", jsonDecoder[MsgAttentionDisable]())
 	r.Register(TagPaneWithdrawApproval, "*msg.MsgPaneWithdrawApproval", jsonDecoder[MsgPaneWithdrawApproval]())
+	r.Register(TagPaneTogetherHeld, "*msg.MsgPaneTogetherHeld", jsonDecoder[MsgPaneTogetherHeld]())
 
 	// Peer feed (design 044 N1/N2)
 	r.Register(TagPeerFeed, "*msg.MsgPeerFeed", jsonDecoder[MsgPeerFeed]())

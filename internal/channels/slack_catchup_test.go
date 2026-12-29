@@ -249,3 +249,54 @@ func TestSlackStopWaitsForTheCatchUpStateWrite(t *testing.T) {
 		t.Fatalf("state written after Stop returned (outside the test's dir): %v", late)
 	}
 }
+
+// security-lead-rysh-code 17148 CS-1: Stop's wait is bounded, so a catch-up
+// still held past it must not write the cursor once Stop has returned.
+func TestSlackCatchUpWritesNothingAfterStopGaveUpWaiting(t *testing.T) {
+	fake := fakeplatform.NewSlack(catchUpBot, catchUpApp)
+	defer fake.Close()
+	t.Chdir(t.TempDir())
+
+	a := startCatchUpSlack(t, fake)
+	fake.PushDM("UOWNER0001", "while-running")
+	if got := slackTexts(a, 2*time.Second); strings.Join(got, ",") != "while-running" {
+		t.Fatalf("first run got %v, want the live message", got)
+	}
+	_ = a.Stop()
+
+	fake.StoreDM("UOWNER0001", "while-stopped")
+	held, release := fake.HoldUsersInfo()
+	defer release()
+	b := startCatchUpSlack(t, fake)
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		_ = b.Stop()
+		t.Fatal("the catch-up never looked up the sender")
+	}
+	b.mu.RLock()
+	loop := b.loopDone
+	b.mu.RUnlock()
+
+	b.stopWait = 200 * time.Millisecond
+	_ = b.Stop() // gives up waiting: the lookup is still held
+	after := t.TempDir()
+	t.Chdir(after)
+	release()
+	select {
+	case <-loop:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the catch-up did not end after the held lookup was released")
+	}
+	time.Sleep(300 * time.Millisecond)
+	var late []string
+	_ = filepath.WalkDir(after, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			late = append(late, strings.TrimPrefix(p, after+string(filepath.Separator)))
+		}
+		return nil
+	})
+	if len(late) > 0 {
+		t.Fatalf("cursor written after Stop gave up waiting (outside the test's dir): %v", late)
+	}
+}

@@ -23,3 +23,21 @@ func assistantCalendarTool(assistant bool, lookup func(string) (string, bool)) t
 	}
 	return nil // never a typed nil in the interface
 }
+
+// calendarEnvState says, by variable NAME only, why the assistant has or lacks the calendar tool (S4-D3): "on",
+// or which of the two variables is missing or not a usable URL. Never a value: the daemon log carries it.
+func calendarEnvState(lookup func(string) (string, bool)) string {
+	tok, _ := lookup(tools.CalendarTokenEnv)
+	base, _ := lookup(tools.CalendarBaseEnv)
+	switch {
+	case tok == "" && base == "":
+		return "off: " + tools.CalendarTokenEnv + " and " + tools.CalendarBaseEnv + " missing"
+	case tok == "":
+		return "off: " + tools.CalendarTokenEnv + " missing"
+	case base == "":
+		return "off: " + tools.CalendarBaseEnv + " missing"
+	case tools.CalendarToolFromEnv(lookup) == nil:
+		return "off: " + tools.CalendarBaseEnv + " is not a usable URL"
+	}
+	return "on"
+}

@@ -4,15 +4,19 @@ package actors
 
 // attention.go — "needs you" detection (root-order-044 #3).
 //
-// Three sources, from most to least exact:
+// Four sources, from most to least exact:
 //
 //   - approval: a tool call is held at the approval gate
 //     (pane.<id>.approval.request until the matching response);
 //   - question: ask_user is waiting (the same subject, Type question);
+//   - prompt:   a bridged claude says it shows the owner a prompt (its
+//     Notification hook, sent by `rysh hook emit` on pane.<id>.hookattention,
+//     SH-1 C2e), until its turn moves on (Stop, UserPromptSubmit) or claude
+//     leaves the foreground;
 //   - prompt:   an agent CLI in a raw pane (claude, codex, gemini) shows a
 //     permission or question prompt in the bottom rows of its screen.
 //
-// The first two are events. The third is screen matching, which this codebase
+// The first three are events. The last is screen matching, which this codebase
 // is right to distrust (see ansaScreenIsWorking), so it is narrow on purpose:
 // it needs a foreground program, a quiet screen, a question line AND an answer
 // line near the bottom, and no "esc to interrupt" footer. A miss leaves the
@@ -187,6 +191,13 @@ type paneAttentionMsg struct{ active bool }
 type paneAttention struct {
 	prompt      bool
 	promptSince int64
+	// The bridged claude's own prompt (C2e). hookAt is the latest sender time
+	// of a raise taken: a clear stamped at or before it is dropped (HC-4), so a
+	// clear never undoes a later raise. Every raise is taken (C2E-2). A hook
+	// clear drops only hookPrompt.
+	hookPrompt bool
+	hookSince  int64
+	hookAt     int64
 	// The held native request, if any: it outranks a prompt.
 	nativeID     string
 	nativeReason string
@@ -206,6 +217,9 @@ func (a *paneAttention) effective() (reason string, since int64) {
 	if a.prompt {
 		return domain.AttentionReasonPrompt, a.promptSince
 	}
+	if a.hookPrompt {
+		return domain.AttentionReasonPrompt, a.hookSince
+	}
 	if a.limitSince != 0 && !a.limitQuiet {
 		return domain.AttentionReasonUsageLimit, a.limitSince
 	}
@@ -222,6 +236,54 @@ func (p *PaneActor) applyPromptAttention(active bool) {
 	if active {
 		p.attn.promptSince = time.Now().UnixMilli()
 	}
+	p.attentionChanged(before)
+}
+
+// paneHookClearMsg clears the hook-reported prompt (claude left the foreground).
+type paneHookClearMsg struct{}
+
+// hookAttentionSkew is how far ahead of the pane's clock a hook message may
+// be stamped. The hook runs on this machine; one stamped further ahead is
+// dropped, since taking it would make every later message look old (C2E-1).
+const hookAttentionSkew = 5 * time.Second
+
+// applyHookAttention takes a bridged claude's word on its own prompt (SH-1
+// C2e). A message for another pane, or stamped too far ahead, is dropped.
+// Every raise is taken whatever its time; a clear stamped at or before the
+// latest raise is dropped (C2E-2, T2 3513).
+func (p *PaneActor) applyHookAttention(m *msg.MsgPaneHookAttention) {
+	if m == nil || m.PaneID != p.id {
+		return
+	}
+	if m.At > time.Now().Add(hookAttentionSkew).UnixMilli() {
+		return
+	}
+	if m.Raised {
+		p.attn.hookAt = max(p.attn.hookAt, m.At)
+	} else if m.At <= p.attn.hookAt {
+		return
+	}
+	if p.attn.hookPrompt == m.Raised {
+		return
+	}
+	before, _ := p.attn.effective()
+	p.attn.hookPrompt = m.Raised
+	if m.Raised {
+		p.attn.hookSince = time.Now().UnixMilli()
+	}
+	p.attentionChanged(before)
+}
+
+// clearHookAttention drops the hook-reported prompt: the claude that raised
+// it is no longer in the foreground, so no later hook would clear it. The next
+// claude's hooks start a fresh clock (C2E-1).
+func (p *PaneActor) clearHookAttention() {
+	p.attn.hookAt = 0
+	if !p.attn.hookPrompt {
+		return
+	}
+	before, _ := p.attn.effective()
+	p.attn.hookPrompt = false
 	p.attentionChanged(before)
 }
 
@@ -313,7 +375,7 @@ func (p *PaneActor) withAttentionMeta(meta map[string]string) map[string]string 
 	p.syncLimitQuiet()
 	reason, since := p.attn.effective()
 	wait := waitSignMeta(p.waitShown())
-	if reason == "" && !p.limit.active && len(wait) == 0 && len(p.health) == 0 && p.window.ResetAt.IsZero() {
+	if reason == "" && !p.limit.active && len(wait) == 0 && len(p.health) == 0 && p.window.ResetAt.IsZero() && !p.togetherShown() {
 		return meta
 	}
 	out := make(map[string]string, len(meta)+10+len(wait)+len(p.health))
@@ -333,13 +395,15 @@ func (p *PaneActor) withAttentionMeta(meta map[string]string) map[string]string 
 	}
 	p.addLimitMeta(out)
 	p.addWindowMeta(out)
+	p.addTogetherMeta(out)
 	return out
 }
 
 // withoutAttentionMeta drops attention keys from restored meta.
 func withoutAttentionMeta(meta map[string]string) map[string]string {
 	for k := range meta {
-		if domain.IsAttentionMetaKey(k) || domain.IsUsageLimitLiveKey(k) || domain.IsWaitSignMetaKey(k) || domain.IsHealthMetaKey(k) {
+		if domain.IsAttentionMetaKey(k) || domain.IsUsageLimitLiveKey(k) || domain.IsWaitSignMetaKey(k) || domain.IsHealthMetaKey(k) ||
+			domain.IsApprovalTogetherMetaKey(k) {
 			delete(meta, k)
 		}
 	}

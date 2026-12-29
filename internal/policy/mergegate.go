@@ -34,6 +34,9 @@ type MergeSpec struct {
 	// per pane (1..10, lowest wins).
 	CIAutofix  *bool `yaml:"ci_autofix"`
 	CIMaxTries *int  `yaml:"ci_max_tries"`
+	// POLICY-CODE: require_policy_check true means a pull request that
+	// changes a policy file merges only when the rysh/policy check passed.
+	RequirePolicyCheck *bool `yaml:"require_policy_check"`
 }
 
 // SecurityClasses are the classes merge.block_on may name.
@@ -48,7 +51,7 @@ func parseMerge(node *yaml.Node) (MergeSpec, error) {
 		return spec, nil
 	}
 	if node.Kind != yaml.MappingNode {
-		return spec, errors.New("merge: must be a mapping with deny, methods, require_checks, allow_no_checks, require_up_to_date, ci_autofix, ci_max_tries and block_on")
+		return spec, errors.New("merge: must be a mapping with deny, methods, require_checks, allow_no_checks, require_up_to_date, require_policy_check, ci_autofix, ci_max_tries and block_on")
 	}
 	raw, err := yaml.Marshal(node)
 	if err != nil {
@@ -95,6 +98,8 @@ type MergeRules struct {
 	// CIAutofix and CIMaxTries are CI-LOOP's (0: the default cap).
 	CIAutofix  bool `json:"ci_autofix"`
 	CIMaxTries int  `json:"ci_max_tries"`
+	// RequirePolicyCheck is POLICY-CODE's: a policy change needs rysh/policy.
+	RequirePolicyCheck bool `json:"require_policy_check"`
 	// Source is which files were read: none | project | org | org+project;
 	// Hash the sha256 of their bytes (org+project joined by "+").
 	Source string `json:"source"`
@@ -106,7 +111,7 @@ type MergeRules struct {
 // MergeRules resolves the merge: section, strictest wins: deny from either
 // file; methods intersect; require_checks union; allow_no_checks only when
 // the org file says true and no file says false; require_up_to_date from
-// either; ci_autofix like allow_no_checks (org true, no file false);
+// either; require_policy_check from either; ci_autofix like allow_no_checks (org true, no file false);
 // ci_max_tries the lowest set.
 func (p *Policy) MergeRules() MergeRules {
 	r := MergeRules{Methods: append([]string(nil), MergeMethods...), Source: "none"}
@@ -159,6 +164,9 @@ func (p *Policy) MergeRules() MergeRules {
 		}
 		if s.RequireUpToDate != nil && *s.RequireUpToDate {
 			r.RequireUpToDate = true
+		}
+		if s.RequirePolicyCheck != nil && *s.RequirePolicyCheck {
+			r.RequirePolicyCheck = true
 		}
 		if s.CIAutofix != nil {
 			if *s.CIAutofix {

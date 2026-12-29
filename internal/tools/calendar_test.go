@@ -159,15 +159,34 @@ func TestCalendarToolRefusesBadInputAndSurfacesErrors(t *testing.T) {
 	}
 }
 
+// ASSIST-BOOK (founder 2026-12-27 13:24:03Z): the assistant books without asking; the server's gate (the owner's
+// "who books meetings", default the assistant) decides whether a booking goes in at once or is held. Unparsable
+// input or an unknown action still asks.
 func TestCalendarToolApproval(t *testing.T) {
 	tool := CalendarToolFromEnv(calEnv("http://10.0.0.1:7777/c/x"))
-	for _, a := range []string{"status", "freebusy", "propose"} {
+	for _, a := range []string{"status", "freebusy", "propose", "book"} {
 		if tool.RequiresApproval(json.RawMessage(`{"action":"` + a + `"}`)) {
 			t.Errorf("%s asks for approval", a)
 		}
 	}
-	if !tool.RequiresApproval(json.RawMessage(`{"action":"book"}`)) || !tool.RequiresApproval(json.RawMessage(`not json`)) {
-		t.Fatal("book (or unparsable input) does not ask")
+	for _, in := range []string{`not json`, `{"action":"delete"}`, `{}`} {
+		if !tool.RequiresApproval(json.RawMessage(in)) {
+			t.Errorf("%s does not ask", in)
+		}
+	}
+}
+
+// A booked meeting (201) says so; the tool tells the model to book a slot propose answered.
+func TestCalendarToolSaysBookedAndProposeFirst(t *testing.T) {
+	s := newCalSrv(t)
+	tool := CalendarToolFromEnv(calEnv(s.srv.URL + "/c/assistant_calendar_token"))
+	if d := tool.Spec().Description; !strings.Contains(d, "propose") || strings.Contains(d, "only a draft") {
+		t.Fatalf("description %q", d)
+	}
+	s.status, s.answer = http.StatusCreated, `{"event_ref":"evr_1","notice":true}`
+	out := calRun(t, tool, map[string]any{"action": "book", "title": "Focus", "start": "2026-12-21T10:00:00Z", "end": "2026-12-21T10:30:00Z"})
+	if out.Error != "" || !strings.Contains(out.Content, "evr_1") || !strings.Contains(out.Content, "booked") {
+		t.Fatalf("book 201: %+v, want the ref and that it is booked", out)
 	}
 }
 

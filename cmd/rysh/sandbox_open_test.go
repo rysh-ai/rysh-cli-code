@@ -257,6 +257,10 @@ func TestSandboxOpen(t *testing.T) {
 	if code == 0 || len(*opened) != 0 || strings.Contains(out.String(), "/fleet/") {
 		t.Errorf("open without web_relay: code=%d err=%v opened=%v stdout=%q; want a refusal and no link", code, err, *opened, out.String())
 	}
+	// V034-PHONE (claims 024): there is no rysh phone app, so the refusal names none.
+	if err == nil || !strings.HasSuffix(err.Error(), "the server does not offer its web view to you") || strings.Contains(strings.ToLower(err.Error()), "phone") {
+		t.Errorf("open without web_relay: error %v, want it to end at \"does not offer its web view to you\" and name no phone", err)
+	}
 }
 
 // C-5 on get: an asleep sandbox gets the wake line on stderr; stdout stays the row.
@@ -273,6 +277,10 @@ func TestSandboxGetAsleepLine(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "asleep") {
 		t.Errorf("get asleep: the line went to stdout: %q", out.String())
+	}
+	// V034-PHONE (claims 024): the wake line names the command only, no phone app.
+	if !strings.Contains(errb.String(), " sandbox open abc12345 --wake\n") || strings.Contains(strings.ToLower(errb.String()), "phone") {
+		t.Errorf("get asleep: stderr %q, want the wake line to end at \"sandbox open abc12345 --wake\" and name no phone app", errb.String())
 	}
 }
 
