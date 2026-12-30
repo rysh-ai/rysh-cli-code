@@ -400,6 +400,9 @@ type runOutcome struct {
 	Status   string `json:"status"`
 	ExitCode int    `json:"exit_code"`
 	Detail   string `json:"-"`
+	// Sent says whether a prompt's text went out: false is safe to send again,
+	// true is not. nil: the status already says it.
+	Sent *bool `json:"-"`
 }
 
 // decideRunOutcome consumes bus events until one decides the run. This is the

@@ -3,7 +3,6 @@
 package actors
 
 import (
-	"bytes"
 	"encoding/json"
 	"log/slog"
 	"regexp"
@@ -123,7 +122,7 @@ func TestW3OtherBoardsAreUnchanged(t *testing.T) {
 
 // One warn line per refusal: board, claimed pane, rule; never the body.
 func TestW3ARefusalLogsOneLineWithoutTheBody(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logBuf
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	defer slog.SetDefault(old)
@@ -224,7 +223,7 @@ func TestW3ABLARecordsTaggedPostsAndNeverTheKey(t *testing.T) {
 	codecs := msg.DefaultCodecRegistry()
 	pub := msg.NewNATSPublisher(nc, codecs)
 	bus := recordSubject(t, nc, msg.T("board", ">"))
-	var logs bytes.Buffer
+	var logs logBuf
 	oldLog := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(oldLog)

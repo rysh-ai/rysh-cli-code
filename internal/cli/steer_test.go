@@ -65,3 +65,22 @@ func TestSteerSendsNothingOnAnError(t *testing.T) {
 		t.Fatal("a failed typed delivery was not an error")
 	}
 }
+
+// A4-3e: the refusal reaches the exit code through steerPane's own wrapping.
+func TestSteerRefusalsKeepTheirKind(t *testing.T) {
+	for code, want := range map[string]error{msg.AnsaErrHeld: ErrSteerHeld, msg.AnsaErrBadText: ErrSteerText} {
+		_, err := steerPane(&fakePaneBus{program: "claude"}, func(string, string) error {
+			return routeError(&msg.MsgCLIResponse{Error: "[" + code + "] why", Code: code}, nil)
+		}, "x", "hi")
+		if !errors.Is(err, want) || !strings.Contains(err.Error(), "why") {
+			t.Errorf("%s: err = %v", code, err)
+		}
+	}
+	err := routeError(&msg.MsgCLIResponse{Error: "[unreachable] gone", Code: msg.AnsaErrUnreachable}, nil)
+	if err == nil || errors.Is(err, ErrSteerHeld) || errors.Is(err, ErrSteerText) {
+		t.Errorf("unreachable: err = %v", err)
+	}
+	if err := routeError(&msg.MsgCLIResponse{OK: true}, nil); err != nil {
+		t.Errorf("ok: err = %v", err)
+	}
+}

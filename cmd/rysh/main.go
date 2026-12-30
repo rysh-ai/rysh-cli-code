@@ -522,7 +522,11 @@ func run(cfg config.Config, logger *slog.Logger, args []string, configPath strin
 	case "steer":
 		// rysh steer --pane-id <id> -- <text>: a message into a running turn
 		// without stopping it (rr-order-154 C6). See steer_cmd.go.
-		return runSteerCmd(cfg, args)
+		if err := runSteerCmd(cfg, args); err != nil {
+			fmt.Fprintf(os.Stderr, progname.Rewrite("rysh: %v\n"), err)
+			os.Exit(steerExitCode(err))
+		}
+		return nil
 
 	case "ansa":
 		// rysh ansa send <@name|pane-id> -- <text> — route through the session

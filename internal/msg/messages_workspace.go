@@ -319,6 +319,7 @@ type MsgCLIResponse struct {
 	Error  string `json:"error,omitempty"`
 	ID     string `json:"id,omitempty"`     // newly created entity ID, if applicable
 	Output string `json:"output,omitempty"` // captured textual output (e.g. ## command result)
+	Code   string `json:"code,omitempty"`   // why OK is false, to branch on (AnsaErr*); empty when not coded
 }
 
 // MsgCLIRyshCommand asks the WorkspaceActor to run a "##" system command on

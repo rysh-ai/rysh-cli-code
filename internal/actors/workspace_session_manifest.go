@@ -373,6 +373,12 @@ func manifestCounts(m *sessionManifest) (tabs, panes, named, claudes int) {
 // workspace restores from: the same tab, lane, stack and pane ids, titles and
 // weights. Each pane then restores its own state from KV by id as usual, and
 // healFromManifest fills what KV no longer has.
+//
+// The manifest names only the workspace's active pane, so the tab, lane and
+// stack holding it are pointed at it here. Left at their zero indexes, the
+// rebuilt tab restores its first lane's first pane, reports that as its active
+// pane (tabReadyMsg), and the workspace adopts it over the manifest's (SCALE-50
+// b). An active pane the layout does not hold changes no index.
 func workspaceKVFromManifest(m *sessionManifest) workspaceKV {
 	st := workspaceKV{ActivePaneID: m.ActivePaneID}
 	for _, t := range m.Tabs {
@@ -384,7 +390,12 @@ func workspaceKVFromManifest(m *sessionManifest) workspaceKV {
 					continue
 				}
 				gk := paneGroupKV{ID: s.ID}
-				for _, p := range s.Panes {
+				for i, p := range s.Panes {
+					if m.ActivePaneID != "" && p.ID == m.ActivePaneID {
+						gk.ActivePane = i
+						lk.ActiveGroup = len(lk.PaneGroups)
+						tk.ActiveLane = len(tk.Lanes)
+					}
 					gk.PaneRefs = append(gk.PaneRefs, paneKV{ID: p.ID, Title: p.Title, PaneType: p.PaneType})
 				}
 				lk.PaneGroups = append(lk.PaneGroups, gk)

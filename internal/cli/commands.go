@@ -1010,18 +1010,17 @@ func FleetUpdate(store *session.Store, sessionName string, u fleet.Update) (*fle
 // an ambiguous name comes back as a refusal listing the candidate ids rather
 // than as a guess.
 func AnsaSend(store *session.Store, sessionName, asPaneID, to, mode, text string) (*msg.MsgCLIResponse, error) {
+	return ansaSend(store, sessionName, &msg.MsgCLIAnsaSend{AsPaneID: asPaneID, To: to, Mode: mode, Text: text})
+}
+
+func ansaSend(store *session.Store, sessionName string, m *msg.MsgCLIAnsaSend) (*msg.MsgCLIResponse, error) {
 	c, err := connect(store, sessionName)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
 
-	return cliRequest(c, &msg.MsgCLIAnsaSend{
-		AsPaneID: asPaneID,
-		To:       to,
-		Mode:     mode,
-		Text:     text,
-	})
+	return cliRequest(c, m)
 }
 
 // AnsaHung asks the daemon whether the claude in a pane is hung

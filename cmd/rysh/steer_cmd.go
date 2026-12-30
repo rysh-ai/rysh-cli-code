@@ -10,7 +10,9 @@ package main
 //
 //	rysh steer [--session <name>] --pane-id <id> -- <text>
 //
-// Exit codes: 0 delivered, 1 refused or unreachable.
+// Exit codes: 0 delivered, 3 the agent shows a prompt of its own or its state
+// could not be read, 4 the text cannot be sent as a message, 1 anything else.
+// On 3 and 4 nothing was submitted, and stderr holds no pane text.
 
 import (
 	"errors"
@@ -84,4 +86,21 @@ func runSteerCmd(cfg config.Config, args []string) error {
 	}
 	fmt.Printf("steered pane %s: %s\n", o.PaneID, how)
 	return nil
+}
+
+// Exit codes of a refused steer, a contract with the server's hosted steer
+// (A4-3e). Everything else stays 1, so an older rysh is never misread.
+const (
+	steerExitHeld = 3 // an open prompt or an unreadable state; nothing was submitted
+	steerExitText = 4 // the text cannot be sent as a message
+)
+
+func steerExitCode(err error) int {
+	switch {
+	case errors.Is(err, cli.ErrSteerHeld):
+		return steerExitHeld
+	case errors.Is(err, cli.ErrSteerText):
+		return steerExitText
+	}
+	return 1
 }

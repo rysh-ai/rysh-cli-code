@@ -58,6 +58,10 @@ type PairingRecord struct {
 	Pending    map[string]PendingReq `json:"pending"`     // code -> request
 	DeviceLink json.RawMessage       `json:"device_link"` // opaque adapter session creds (secret — never log)
 	UpdatedAt  time.Time             `json:"updated_at"`
+
+	// SeededOwner is the owner SyncOwner last reset the record to; empty in a
+	// record no SyncOwner wrote.
+	SeededOwner string `json:"seeded_owner,omitempty"`
 }
 
 // PendingReq is one not-yet-approved contact request, keyed by its code.

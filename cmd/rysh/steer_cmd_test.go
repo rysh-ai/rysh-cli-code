@@ -3,8 +3,12 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rysh-ai/rysh-cli-code/internal/cli"
 )
 
 func TestParseSteerArgs(t *testing.T) {
@@ -28,6 +32,19 @@ func TestParseSteerArgs(t *testing.T) {
 	} {
 		if _, err := parseSteerArgs(args, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "usage: ") {
 			t.Errorf("%v: err = %v", args, err)
+		}
+	}
+}
+
+// The server reads these (A4-3e); 1 is what every older rysh answers.
+func TestSteerExitCodes(t *testing.T) {
+	for want, err := range map[int]error{
+		3: fmt.Errorf("steer: typing into claude failed: %w", cli.ErrSteerHeld),
+		4: fmt.Errorf("steer: typing into claude failed: %w", cli.ErrSteerText),
+		1: errors.New("pane x did not answer"),
+	} {
+		if got := steerExitCode(err); got != want {
+			t.Errorf("%v: exit %d, want %d", err, got, want)
 		}
 	}
 }

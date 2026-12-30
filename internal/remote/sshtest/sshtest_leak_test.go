@@ -67,3 +67,21 @@ func TestSSHDStopsWhenTheWrapperIgnoresItsOwner(t *testing.T) {
 		t.Errorf("sshd pid %d (group %d; wrapper group %d) survived the cleanup fallback", pid, g, wrapper)
 	}
 }
+
+// sshd listens before it writes its pid file, and on a busy machine the gap is
+// long enough to see. Start must wait for the pid, not read the file once.
+func TestStartWaitsForALatePidFile(t *testing.T) {
+	orig := sshdWrapper
+	sshdWrapper = `f="${2%/*}/sshd.pid"
+: > "$f"
+"$1" -D -e -o PidFile=none -f "$2" &
+p=$!
+(sleep 1; echo "$p" > "$f") &
+cat >/dev/null
+kill "$p" 2>/dev/null
+wait "$p"`
+	t.Cleanup(func() { sshdWrapper = orig })
+	if pid := Start(t).PID(); pid <= 0 || syscall.Kill(pid, 0) != nil {
+		t.Fatalf("pid %d after Start, want the running sshd", pid)
+	}
+}

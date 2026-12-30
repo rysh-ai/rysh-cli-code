@@ -3,7 +3,6 @@
 package upstream
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -289,7 +288,7 @@ func TestFetchWorkspaceInfoReadsTheAccount(t *testing.T) {
 
 // DV-8: neither code nor the key reaches a log line, at any level.
 func TestDeviceLoginLogsNoCodeOrKey(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logBuf
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(old) })

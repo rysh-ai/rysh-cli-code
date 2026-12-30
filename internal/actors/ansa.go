@@ -143,6 +143,9 @@ type ansaTransport interface {
 	// Deliver publishes the message the target can actually receive. program is
 	// what Probe saw; see ansaDeliverToInbox for why it decides everything.
 	Deliver(paneID, mode, text, program string) error
+	// DeliverGuarded types text into a pane running program like Deliver, but
+	// only while the agent shows no open prompt (ansa_guarded.go).
+	DeliverGuarded(paneID, text, program string) error
 	// Interrupt sends the target's interrupt gesture. It is NOT Deliver with a
 	// special payload — see ansaInterruptPane.
 	Interrupt(paneID string) error
@@ -230,6 +233,8 @@ type ansaRouter struct {
 	// reviewState is where `##review pr` records its reviewers' launch
 	// sessions (reviewPRStateDir); "" checks none.
 	reviewState string
+	// guarded: this router serves a `rysh steer` (MsgCLIAnsaSend.Guard).
+	guarded bool
 }
 
 // lockLane takes paneID's lane when the router has a dispatcher; otherwise it
@@ -328,7 +333,11 @@ func (r *ansaRouter) Route(req *msg.MsgAnsaRoute) *msg.MsgAnsaRouteResult {
 		_ = r.tr.ArmAutoApprove(target.ID)
 	}
 
-	if err := r.tr.Deliver(target.ID, mode, text, program); err != nil {
+	if r.guarded {
+		if refusal := r.deliverGuarded(target, req.Text, program); refusal != nil {
+			return refusal
+		}
+	} else if err := r.tr.Deliver(target.ID, mode, text, program); err != nil {
 		return msg.AnsaRefusal(msg.AnsaErrPublishFailed,
 			"delivery to pane %s failed, nothing was sent: %v", target.ID, err)
 	}
@@ -674,6 +683,12 @@ func ansaDeliverToInbox(pub *msg.NATSPublisher, paneID, mode, text, program stri
 // with the text submits nothing and the message sits on screen unsent — visible,
 // which is what makes it look delivered.
 func ansaTypeIntoPane(pub *msg.NATSPublisher, paneID, text string) error {
+	return ansaTypeLooked(pub, paneID, text, nil)
+}
+
+// ansaTypeLooked is ansaTypeIntoPane with an optional look before the clear,
+// the text and the Enter; a look that errors stops the typing there.
+func ansaTypeLooked(pub *msg.NATSPublisher, paneID, text string, look ansaLook) error {
 	subject := msg.T("pane", paneID, "rawinput")
 	// CLEAR THE COMPOSER FIRST. Typing appends to whatever is already on that
 	// line, and F-31 is what that costs: a drained stop (F-30) leaves the
@@ -708,6 +723,9 @@ func ansaTypeIntoPane(pub *msg.NATSPublisher, paneID, text string) error {
 	// reading the screen back per delivery would put a round trip on the hot
 	// path of every message the fleet sends. The limit is honest — a composer
 	// holding more than ansaClearRepeats lines keeps its tail.
+	if err := look.check(false); err != nil {
+		return err
+	}
 	for i := 0; i < ansaClearRepeats; i++ {
 		if err := pub.Send(subject, &msg.MsgRawKeyInput{PaneID: paneID, Data: ansaClearComposerKey}); err != nil {
 			return err
@@ -715,10 +733,16 @@ func ansaTypeIntoPane(pub *msg.NATSPublisher, paneID, text string) error {
 		time.Sleep(ansaClearKeyGap)
 	}
 	time.Sleep(ansaClearPause)
+	if err := look.check(false); err != nil {
+		return err
+	}
 	if err := pub.Send(subject, &msg.MsgRawKeyInput{PaneID: paneID, Data: []byte(text)}); err != nil {
 		return err
 	}
 	time.Sleep(ansaSubmitPause)
+	if err := look.check(true); err != nil {
+		return err
+	}
 	return pub.Send(subject, &msg.MsgRawKeyInput{PaneID: paneID, Data: []byte("\r")})
 }
 
@@ -803,6 +827,14 @@ func ansaInterruptPane(pub *msg.NATSPublisher, paneID string) error {
 // duplicating it.
 func ansaConfirmSubmitted(pub *msg.NATSPublisher, screen func(string) ([]string, error),
 	paneID, text, program string) error {
+	return ansaConfirmLooked(pub, screen, paneID, text, program, nil)
+}
+
+// ansaConfirmLooked is ansaConfirmSubmitted with an optional look before every
+// repeated Enter. A look that errors ends the repeats: the text was already
+// submitted once.
+func ansaConfirmLooked(pub *msg.NATSPublisher, screen func(string) ([]string, error),
+	paneID, text, program string, look ansaLook) error {
 	if program == "" || screen == nil {
 		return nil // inbox path: nothing was typed, nothing to submit
 	}
@@ -819,6 +851,9 @@ func ansaConfirmSubmitted(pub *msg.NATSPublisher, screen func(string) ([]string,
 			continue
 		}
 		if !ansaComposerHolds(rows, text) {
+			return nil
+		}
+		if look.check(true) != nil {
 			return nil
 		}
 		if err := pub.Send(msg.T("pane", paneID, "rawinput"),

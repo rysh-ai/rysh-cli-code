@@ -85,6 +85,9 @@ func TestForgeShareEndToEndTwoSessions(t *testing.T) {
 		t.Fatalf("enable weather: %v", err)
 	}
 	source := NewForgeShareActor("source", cfg, nil, srcForge, agentic.NewScopeRegistries(tools.NewToolRegistry()))
+	// Runs before the broker shuts down: a heartbeat left behind would go on
+	// logging into the tests that follow.
+	defer source.teardown()
 	source.dial = dial
 	source.uid = "src"
 	if !source.ensureConn("") {
@@ -102,6 +105,7 @@ func TestForgeShareEndToEndTwoSessions(t *testing.T) {
 	// --- SUBSCRIBER session: discover + subscribe at TAB scope ---
 	subScopes := agentic.NewScopeRegistries(tools.NewToolRegistry())
 	subscriber := NewForgeShareActor("subscriber", cfg, nil, forge.NewManager(tools.NewToolRegistry(), t.TempDir(), nil), subScopes)
+	defer subscriber.teardown()
 	subscriber.dial = dial
 	subscriber.uid = "sub"
 	if !subscriber.ensureConn("") {

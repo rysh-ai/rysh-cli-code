@@ -231,6 +231,7 @@ type skillSpec struct {
 	Governance    string   // "human" default (design 003 §4.6 — start careful)
 	ReplyMode     string   // channel reply_mode (e.g. "messages")
 	PairingPolicy string   // channel pairing_policy (design 003 §4.5)
+	OwnerSync     bool     // channel owner_sync (design 155 section 3a)
 	Allowlist     []string // WS3 pairing seed; may be empty (key omitted)
 	Body          string   // system prompt body
 	// Role is the frontmatter role: block (G15 role agents; a crew's task).
@@ -308,6 +309,9 @@ func buildSkillMarkdown(spec skillSpec) (string, error) {
 	}
 	if len(spec.Allowlist) > 0 {
 		addKey(channelBlock, "allowlist", seq(spec.Allowlist))
+	}
+	if spec.OwnerSync {
+		addKey(channelBlock, "owner_sync", boolNode(true))
 	}
 
 	contacts := mapping()

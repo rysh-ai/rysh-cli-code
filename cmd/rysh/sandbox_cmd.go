@@ -60,7 +60,7 @@ const sandboxUsage = `usage: rysh sandbox create [--name n] [--size default] [--
        rysh sandbox ai <id> block|unblock
        rysh sandbox share <id> <email|user-id> [--control] | unshare <id> <email|user-id> | shares <id> [--json]
        rysh sandbox screenshot <id> <file.png>
-       rysh sandbox fork <id> [--count n]   |   rysh sandbox create --from-snapshot <snap>
+       rysh sandbox create --from-snapshot <snap>
        rysh sandbox snapshot create <id> <name> | ls | rm <snap>
        rysh sandbox desktop <id> [--control]
        rysh sandbox env ls | get <name> [--version n] | put <name> <file.json> | rm <name>

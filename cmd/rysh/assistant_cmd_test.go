@@ -191,14 +191,16 @@ func TestAssistantIdempotentRerun(t *testing.T) {
 	}
 
 	// The owner hand-edits the profile.
-	edited := "# my edit — must survive re-runs\n"
+	edited := "---\n# my edit — must survive re-runs\n"
 	raw, _ := os.ReadFile(assistantSkillPath())
+	raw = bytes.TrimPrefix(raw, []byte("---\n"))
 	if err := os.WriteFile(assistantSkillPath(), append([]byte(edited), raw...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Re-run (even asking for a different channel) reuses the profile.
-	args := []string{"--channel", "whatsapp", "--owner", "999"}
+	// Re-run (even with another owner) reuses the profile. A channel it does
+	// not have yet is added instead (assistant_multi_channel_test.go).
+	args := []string{"--channel", "telegram", "--owner", "999"}
 	if err := runAssistant(config.Load(), "", args); err != nil {
 		t.Fatalf("re-run: %v", err)
 	}

@@ -308,6 +308,12 @@ func (c *Client) refused(status int, raw []byte, secrets []string) *APIError {
 	case status == http.StatusBadGateway && e.Code == "agent_exited":
 		// boat-api AX-1: the agent exited at once or did not come up in 30 s.
 		return &APIError{status, "the agent exited in the sandbox right after it started (it could not reach its service, or failed at start); nothing was handed over"}
+	case status == http.StatusConflict && e.Code == "agent_not_ready":
+		// A4-3d, A4-3e: a prompt or steer refused before Enter; safe to send again.
+		return &APIError{status, "the agent cannot take a prompt or message now (it is waiting for a person's answer or its screen could not be read; for a prompt also when it is starting or busy, or the sandbox's image is too old); nothing was submitted, so you can send it again later; if it keeps coming, check the pane id or try a new sandbox"}
+	case status == http.StatusBadGateway && e.Code == "prompt_unanswered":
+		// A4-3d: typed, but no turn was seen. Never sent again by itself.
+		return &APIError{status, "the agent was not seen to start on the prompt; it may still run, so check the pane before you send it again"}
 	}
 	return friendly(status, scrub(e.Error, append(secrets, c.APIKey)))
 }

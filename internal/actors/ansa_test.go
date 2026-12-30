@@ -136,6 +136,10 @@ func (f *fakeAnsaTransport) Deliver(paneID, mode, text, program string) error {
 	return nil
 }
 
+func (f *fakeAnsaTransport) DeliverGuarded(paneID, text, program string) error {
+	return f.Deliver(paneID, msg.AnsaModeShell, text, program)
+}
+
 func (f *fakeAnsaTransport) Interrupt(paneID string) error {
 	if f.interruptErr != nil {
 		return f.interruptErr

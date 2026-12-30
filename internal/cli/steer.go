@@ -51,6 +51,35 @@ func steerPane(c paneBus, deliver func(paneID, text string) error, paneID, text 
 	return "queued behind the running turn (it is not stopped)", nil
 }
 
+// Refusals of a steer into an agent; nothing was submitted.
+var (
+	// ErrSteerHeld: the agent shows a prompt of its own, or its state could
+	// not be read.
+	ErrSteerHeld = errors.New("steer held")
+	// ErrSteerText: the agent would not take the text as a message.
+	ErrSteerText = errors.New("steer text refused")
+)
+
+// routeError is the error of an ANSA answer, or nil.
+func routeError(resp *msg.MsgCLIResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp.OK {
+		return nil
+	}
+	switch resp.Code {
+	case msg.AnsaErrHeld:
+		return fmt.Errorf("%w: %s", ErrSteerHeld, resp.Error)
+	case msg.AnsaErrBadText:
+		return fmt.Errorf("%w: %s", ErrSteerText, resp.Error)
+	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	return errors.New("ansa route failed")
+}
+
 // PaneSteer steers paneID of sessionName.
 func PaneSteer(store *session.Store, sessionName, paneID, text string) (string, error) {
 	c, err := connect(store, sessionName)
@@ -59,17 +88,7 @@ func PaneSteer(store *session.Store, sessionName, paneID, text string) (string, 
 	}
 	defer c.Close()
 	deliver := func(p, t string) error {
-		resp, err := AnsaSend(store, sessionName, "", p, msg.AnsaModeShell, t)
-		if err != nil {
-			return err
-		}
-		if !resp.OK {
-			if resp.Error != "" {
-				return errors.New(resp.Error)
-			}
-			return errors.New("ansa route failed")
-		}
-		return nil
+		return routeError(ansaSend(store, sessionName, &msg.MsgCLIAnsaSend{To: p, Mode: msg.AnsaModeShell, Text: t, Guard: true}))
 	}
 	return steerPane(c, deliver, paneID, text)
 }

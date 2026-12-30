@@ -491,6 +491,7 @@ func (r *HumanoidRegistryActor) restoreFromKV(ctx actor.Context) {
 		return
 	}
 	for _, hkv := range entries {
+		hkv.Contacts = r.restoredContacts(hkv.Name, hkv.Contacts)
 		r.createHumanoid(ctx, hkv.Name, hkv.SystemPrompt, hkv.Contacts, hkv.opts())
 		if ent, ok := r.humanoids[hkv.Name]; ok {
 			ent.active = hkv.Active

@@ -224,6 +224,7 @@ func (w *WorkspaceActor) dispatchCLIAnsaSend(req *msg.RequestEnvelope, m *msg.Ms
 		return
 	}
 	r := w.ansaRouterDetached()
+	r.guarded = m.Guard
 	d := w.ansaDispatch()
 	accepted := d.now()
 	d.spawn(func() {
@@ -251,13 +252,15 @@ func (w *WorkspaceActor) handleCLIAnsaSend(m *msg.MsgCLIAnsaSend) *msg.MsgCLIRes
 	// pane (cron, a script, a test) is legitimate.
 	from := strings.TrimSpace(m.AsPaneID)
 
-	return ansaSendResponse(w.routeThroughAnsa(from, m.To, m.Mode, m.Text))
+	r := w.ansaRouterFor()
+	r.guarded = m.Guard
+	return ansaSendResponse(w.ansaDispatch().route(r, time.Time{}, from, m.To, m.Mode, m.Text))
 }
 
 // ansaSendResponse is the agent door's answer for a route result.
 func ansaSendResponse(res *msg.MsgAnsaRouteResult) *msg.MsgCLIResponse {
 	if !res.OK {
-		return &msg.MsgCLIResponse{OK: false, Error: ansaRefusalLine(res)}
+		return &msg.MsgCLIResponse{OK: false, Error: ansaRefusalLine(res), Code: res.Code}
 	}
 	return &msg.MsgCLIResponse{
 		OK:     true,

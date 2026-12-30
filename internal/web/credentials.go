@@ -221,6 +221,12 @@ func SaveCredentials(ryshDir, username, password string) (*Credentials, error) {
 	return saveCredentialsFile(CredentialsPath(ryshDir), username, password)
 }
 
+// passwordCost is the bcrypt cost of a saved web password. The product keeps
+// bcrypt.DefaultCost; only this package's TestMain lowers it to bcrypt.MinCost,
+// so a login under -race load stays well inside a test client's timeout
+// (FLK-WEB-LOGIN-RACE, v0.2.25 cli-ci on 0e31eaa5).
+var passwordCost = bcrypt.DefaultCost
+
 // saveCredentialsFile is the path-based core of SaveCredentials.
 func saveCredentialsFile(path, username, password string) (*Credentials, error) {
 	if path == "" {
@@ -233,7 +239,7 @@ func saveCredentialsFile(path, username, password string) (*Credentials, error) 
 	if password == "" {
 		return nil, errors.New("password must not be empty")
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), passwordCost)
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}

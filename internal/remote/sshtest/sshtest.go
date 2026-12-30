@@ -199,10 +199,19 @@ LogLevel VERBOSE
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "sshd.pid")); err == nil {
-		s.pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+	// sshd listens before it writes its pid file: wait for a valid pid too,
+	// within the same 10 s.
+	for {
+		data, _ := os.ReadFile(filepath.Join(dir, "sshd.pid"))
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+			s.pid = pid
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sshd listens but wrote no valid sshd.pid within 10s of its start")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	return s
 }
 
 // stop ends sshd and its wrapper; once, from cleanup or a test.

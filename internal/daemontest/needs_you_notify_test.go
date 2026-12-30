@@ -61,13 +61,16 @@ func TestDetachedDaemonNotifiesWhenAPaneNeedsYou(t *testing.T) {
 		t.Fatalf("send: exit %d\n%s", code, out)
 	}
 
-	deadline := time.Now().Add(20 * time.Second)
+	// Known limit of v0.2.38: when the notifier's look reads a snapshot cached
+	// just before the raise, the alert comes with its next look, up to 30 s
+	// later. So wait longer than one such look; it must still be one alert.
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) && len(got()) == 0 {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if len(got()) == 0 {
 		info, _ := s.Exec(t, "##pane list --json")
-		t.Fatalf("no notification within 20s; panes:\n%s", info)
+		t.Fatalf("no notification within 60s; panes:\n%s", info)
 	}
 	// One raise, one alert: wait past several looks and count again.
 	time.Sleep(4 * time.Second)

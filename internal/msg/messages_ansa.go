@@ -86,6 +86,12 @@ const (
 	AnsaErrAudit = "audit_unavailable"
 	// AnsaErrBadMinutes — `ansa hung --minutes` is outside 1..1440.
 	AnsaErrBadMinutes = "bad_minutes"
+	// AnsaErrHeld: a guarded send met an open prompt, or a pane whose state
+	// could not be read.
+	AnsaErrHeld = "held"
+	// AnsaErrBadText: a guarded send whose text an agent would not take as a
+	// plain message.
+	AnsaErrBadText = "bad_text"
 	// AnsaErrExpired — the message waited behind earlier deliveries to the
 	// same pane for longer than its sender waits for an answer
 	// (ansaRouteDeadline), so it was dropped undelivered. Delivering it anyway
@@ -171,6 +177,10 @@ type MsgCLIAnsaSend struct {
 	To   string `json:"to"`
 	Mode string `json:"mode,omitempty"`
 	Text string `json:"text"`
+
+	// Guard is set by `rysh steer`: type only while the agent shows no open
+	// prompt, and refuse text its composer would not take as a message.
+	Guard bool `json:"guard,omitempty"`
 }
 
 // MsgCLIAnsaKeys is `rysh ansa keys`: press named keys in ONE pane.

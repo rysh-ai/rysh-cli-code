@@ -25,6 +25,12 @@ var shareAgentPrograms = map[string]bool{
 	"claude": true, "codex": true, "gemini": true, "opencode": true, "aider": true, "cursor-agent": true,
 }
 
+// IsAgentProgram reports whether a pane's foreground program
+// (PaneSnapshot.Program) is an agent CLI, an "unverified:" one included.
+func IsAgentProgram(program string) bool {
+	return shareAgentPrograms[strings.TrimPrefix(strings.TrimSpace(program), unverifiedPrefix)]
+}
+
 // liveAttention is PaneSnapshot.Attention: the effective reason, or none.
 func (p *PaneActor) liveAttention() string {
 	if reason, _ := p.attn.effective(); reason != "" {

@@ -262,6 +262,13 @@ func TestScreenPushedOnDirty(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextFrame(t, c, FrameLayout)
+	// A new pane always gets its first screen (empty here): take it before
+	// the change, so a late test goroutine (-race under load, v0.2.25 cli-ci
+	// run 2, FLK-REMOTE-SCREEN) cannot mistake it for the dirty push.
+	if f := nextFrame(t, c, FrameScreen); f.Pane != "p1" || len(f.Screen) != 0 {
+		t.Fatalf("first screen frame = %+v", f)
+	}
+	time.Sleep(50 * time.Millisecond)
 	b.setScreen("p1", Screen{Interactive: true, Rows: []string{"$ echo hi", "hi"}, CursorRow: 1, CursorCol: 2})
 	f := nextFrame(t, c, FrameScreen)
 	if f.Pane != "p1" || !f.Interactive || len(f.Screen) != 2 || f.Screen[1] != "hi" || f.CursorRow != 1 || f.CursorCol != 2 {

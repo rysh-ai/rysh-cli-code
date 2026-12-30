@@ -399,7 +399,6 @@ func init() {
 				"  ##sandbox list                your hosted runs\n",
 				"  ##sandbox attach [run-id]     show a running hosted run's tabs here\n",
 				"  ##sandbox stop [run-id]       end a run and delete its key from this machine\n",
-				"  ##sandbox fork [run-id] [-n N] [--llm …]  start N runs from a running run's current state (only where the server enables it)\n",
 				"  ##sandbox snapshot [run-id] --name N  keep a run's files under a name; ##sandbox snapshots lists, ##sandbox up --from <id> starts from one\n",
 				"  ##sandbox status              is the connection and are the model keys in place\n",
 				"  ##sandbox move [<pane>] [--yes]  move an agent pane's repo + session into a sandbox (shows what leaves first)\n",

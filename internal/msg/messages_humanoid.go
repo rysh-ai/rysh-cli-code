@@ -275,6 +275,11 @@ type ChannelConfig struct {
 	// default is set to closed, `rysh doctor` WARNs for each such channel.
 	Allowlist     []string `json:"allowlist,omitempty" yaml:"allowlist"`
 	PairingPolicy string   `json:"pairing_policy,omitempty" yaml:"pairing_policy"`
+
+	// OwnerSync marks a block `rysh assistant --sync-owner` wrote: Allowlist is
+	// the one owner, and a changed owner replaces the store's allowlist at
+	// spawn instead of joining it (design 155 section 3a).
+	OwnerSync bool `json:"owner_sync,omitempty" yaml:"owner_sync"`
 }
 
 // ChannelStatus reports the state of one communication channel.

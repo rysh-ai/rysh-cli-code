@@ -288,6 +288,9 @@ type HumanoidActor struct {
 	// goroutine-safe (channels package), so pairingLoop goroutines may call it —
 	// the actor holds no locks of its own.
 	pairing *channels.PairingStore
+	// ownerSyncErrs are the owner_sync channels whose store reset failed at
+	// this spawn; startChannel refuses them (humanoid_owner_sync.go).
+	ownerSyncErrs map[string]error
 
 	// chatTask is the profile's `chat_task` block and chatTaskLaunch starts a
 	// task's worktree pane (CHAT-TASK, design 073 § Chat task).
@@ -1184,6 +1187,11 @@ func (h *HumanoidActor) startChannel(channelType string, cc msg.ChannelConfig) {
 	// Stop existing adapter if running.
 	h.stopChannel(channelType)
 
+	if err := h.ownerSyncErr(channelType); err != nil {
+		h.reportChannelStatus(channelType, false, err.Error())
+		return
+	}
+
 	cc, refused := h.resolveChannelCredentialsFromUpstream(channelType, cc)
 	if refused != nil {
 		h.reportChannelStatus(channelType, false, refused.Error())
@@ -1945,12 +1953,17 @@ func (h *HumanoidActor) buildPairListReply(channel string) *msg.MsgChannelPairLi
 
 // mergeDeclaredAllowlists seeds the store with each channel's declared
 // allowlist (skill-file `allowlist:` block). Runs at spawn; additive and
-// idempotent, so re-spawns and store-held approvals are never clobbered.
+// idempotent, so re-spawns and store-held approvals are never clobbered. An
+// owner_sync block is the exception: a changed owner replaces the old one.
 func (h *HumanoidActor) mergeDeclaredAllowlists() {
 	if h.pairing == nil {
 		return
 	}
 	for channelType, cc := range h.contacts {
+		if cc.OwnerSync {
+			h.syncChannelOwner(channelType, cc)
+			continue
+		}
 		for _, sender := range cc.Allowlist {
 			if sender == "" {
 				continue

@@ -47,12 +47,12 @@ person has not asked for it.
   file you copy in, or a prompt. If a job needs one, ask the person to put it
   in the workspace's secret store.
 - **Delete the sandboxes you created** when the work is done, after copying
-  out what the person needs (forks and snapshots too).
+  out what the person needs (snapshots too).
 
 ## Create, use, delete
 
 ```sh
-rysh sandbox create --name tests --size default --json   # prints the new sandbox, with its id
+rysh sandbox create --name tests --json                  # prints the new sandbox, with its id
 rysh sandbox list
 rysh sandbox get <id>
 rysh sandbox exec <id> --cwd /tmp/work -- make test      # exits with the command's own exit code
@@ -64,8 +64,7 @@ rysh sandbox resume <id>
 rysh sandbox delete <id>                                 # cannot be undone
 ```
 
-- Sizes are `small`, `default`, `large` and `xlarge`; use `default` unless the
-  person asks for more.
+- Leave `--size` out: a choice of sizes is not available yet.
 - `exec` runs one command (no shell unless you call one, as above), with
   `--timeout` in seconds for long jobs. Its output is capped at 1 MiB, and
   `--stdin` input too.
@@ -91,6 +90,10 @@ which sandbox and pane need them.
 
 ## Secrets, variables and network
 
+By default, a sandbox cannot reach the internet. On the rysh-operated host,
+`--allow`, `--allow-git`, `--secret` and environments can be turned off: a create
+that asks for one is refused (400). Tell the person and stop.
+
 ```sh
 rysh sandbox create --name tests --secret GITHUB_TOKEN --env CI=1 --allow api.github.com:443 --json
 rysh sandbox create --name app --environment staging --json   # an environment a workspace admin keeps
@@ -107,22 +110,21 @@ rysh sandbox env get staging
 - **Never pass a secret with --env**: `--env K=V` puts the value on the command line, so
   it is only for plain settings.
 - `--allow host:port` is the sandbox's outbound allow-list; ask before widening it.
-- `--allow-git github` adds `github.com:443` and `codeload.github.com:443` to that list, so
-  `git clone https://github.com/...` works. It is not read-only: the sandbox can reach any
+- `--allow-git github` adds `github.com:443` and `codeload.github.com:443` to that list.
+  It is not read-only: the sandbox can reach any
   github.com repository and push to any repository it can sign in to. Use it only when the
   person wants GitHub reached from the sandbox.
 
 ## Reach it, show it, copy it
 
+Ports and snapshots are not available in the limited preview.
+
 ```sh
-rysh sandbox create --ssh --name dev --json      # a fresh key; the sandbox's host key is pinned here
-rysh sandbox ssh <id> -- uname -a                # ssh with that key and pinned host key only
 rysh sandbox port <id> ls
 rysh sandbox port <id> url 3000                  # a link that works for about 10 minutes
 rysh sandbox port <id> public 3000 off
 rysh sandbox screenshot <id> screen.png
 rysh sandbox desktop <id>                        # a one-time link to watch the desktop in a browser
-rysh sandbox fork <id> --count 2                 # copies of a sandbox, disk included
 rysh sandbox snapshot create <id> clean-install
 rysh sandbox snapshot ls
 rysh sandbox create --from-snapshot <snap> --name retry
@@ -133,8 +135,17 @@ rysh sandbox create --from-snapshot <snap> --name retry
   anyone on the internet who has the URL.
 - A desktop link (`desktop`, and `--control` to drive it) works once; give it
   to the person, never paste it anywhere public.
-- Forks and snapshots are new sandboxes and stored disks: delete the ones you
-  made (`delete`, `snapshot rm`) when the work is done.
+- A snapshot is a stored disk, and a sandbox made from one is a new sandbox:
+  delete the ones you made (`snapshot rm`, `delete`) when the work is done.
+
+## Self-hosted servers only: ssh
+
+On the rysh-operated host these answer 501; use `exec` and `cp`.
+
+```sh
+rysh sandbox create --ssh --name dev --json      # a fresh key; the sandbox's host key is pinned here
+rysh sandbox ssh <id> -- uname -a                # ssh with that key and pinned host key only
+```
 
 ## When something fails
 

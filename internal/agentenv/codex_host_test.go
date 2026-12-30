@@ -32,12 +32,14 @@ func fakeCodexBin(t *testing.T, bind bool) (bin, record string) {
 	bin, record = filepath.Join(dir, "codex"), filepath.Join(dir, "record")
 	serve := "exit 1\n"
 	if bind {
+		// The handler comes before the socket: the host may stop the server as
+		// soon as the socket is there.
 		serve = `exec python3 -I -c '
 import os, signal, socket, sys
-s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1][len("unix://"):]); s.listen(1)
 def stop(*a):
     open(sys.argv[2], "a").write("stopped\n"); os._exit(0)
 signal.signal(signal.SIGTERM, stop)
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1][len("unix://"):]); s.listen(1)
 while True: signal.pause()
 ' "$3" ` + record + "\n"
 	}

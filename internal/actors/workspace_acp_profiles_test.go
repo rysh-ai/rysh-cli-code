@@ -3,7 +3,6 @@
 package actors
 
 import (
-	"bytes"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -229,7 +228,7 @@ func TestACPProfileTrustCheckedAtRunTime(t *testing.T) {
 // security-lead row 16128: a workspace-file profile started with a typed
 // --no-sandbox leaves a log line; one without it, and a built-in profile, do not.
 func TestACPProfileNoSandboxIsLogged(t *testing.T) {
-	var logs bytes.Buffer
+	var logs logBuf
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(old) })

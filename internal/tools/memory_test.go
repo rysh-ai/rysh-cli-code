@@ -3,7 +3,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -157,7 +156,7 @@ func TestRememberForwardsOnlyTheToolInput(t *testing.T) {
 // 35150 H-2: the block is read at every turn start, so an API delete or a
 // member join reaches the next hosted turn; H-3: no block or fact is logged.
 func TestMemoryBlockReadEveryTurn(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logBuf
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })

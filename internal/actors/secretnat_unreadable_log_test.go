@@ -5,7 +5,6 @@
 package actors
 
 import (
-	"bytes"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -41,7 +40,7 @@ func TestUnreadableSecretsAreLoggedByNameNeverValue(t *testing.T) {
 		_ = os.Chmod(scopeDir, 0o700)
 		_ = os.Chmod(filepath.Join(scopeDir, "LOCKED_TOKEN"), 0o600)
 	})
-	var logs bytes.Buffer
+	var logs logBuf
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(old) })
@@ -89,7 +88,7 @@ func TestUnreadableHomeSecretSourceIsLoggedUnderHOME(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(scopeDir, 0o700) })
-	var logs bytes.Buffer
+	var logs logBuf
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(old) })

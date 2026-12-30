@@ -77,9 +77,21 @@ var (
 // the like): a menu at the bottom of the screen is waiting on a choice.
 const attentionMenuFooter = "Enter to select"
 
+// attentionConfirmFooter (lower case) ends claude's folder-trust question and
+// codex's menus.
+const attentionConfirmFooter = "enter to confirm"
+
 // detectAgentPrompt reports whether the bottom of a screen shows an agent CLI
 // waiting on the user.
 func detectAgentPrompt(rows []string) bool {
+	return agentPromptShown(rows, false)
+}
+
+// agentPromptShown is detectAgentPrompt; guard makes it lean towards "open",
+// for a caller about to press Enter: the working marker does not rule a prompt
+// out (it may be part of the command being asked about), and a menu that says
+// Enter confirms counts too.
+func agentPromptShown(rows []string, guard bool) bool {
 	var nonBlank []string
 	for _, r := range rows {
 		if strings.TrimSpace(strings.Trim(r, "│|╭╮╰╯─ ")) != "" {
@@ -92,12 +104,15 @@ func detectAgentPrompt(rows []string) bool {
 	window := lastN(nonBlank, attentionWindow)
 	tail := lastN(nonBlank, attentionTail)
 	for _, r := range window {
-		if strings.Contains(r, "esc to i") { // still working (ansaScreenIsWorking's marker)
+		if !guard && strings.Contains(r, "esc to i") { // still working (ansaScreenIsWorking's marker)
 			return false
 		}
 	}
 	for _, r := range tail {
 		if strings.Contains(r, attentionMenuFooter) {
+			return true
+		}
+		if guard && strings.Contains(strings.ToLower(r), attentionConfirmFooter) {
 			return true
 		}
 	}

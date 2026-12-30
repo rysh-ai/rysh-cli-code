@@ -8,7 +8,6 @@ package channels
 // message, so no line names the number.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -24,13 +23,13 @@ import (
 
 const waLogPhone = "447700900123" // the sender in sampleWAPayload and every case below
 
-func captureSlog(t *testing.T) *bytes.Buffer {
+func captureSlog(t *testing.T) *saLogBuf {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &saLogBuf{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return buf
 }
 
 func relayInboundFrom(t *testing.T, id string, ts int64) []byte {
@@ -43,7 +42,7 @@ func relayInboundFrom(t *testing.T, id string, ts int64) []byte {
 	return data
 }
 
-func noPhoneInLog(t *testing.T, buf *bytes.Buffer, wantLines ...string) {
+func noPhoneInLog(t *testing.T, buf *saLogBuf, wantLines ...string) {
 	t.Helper()
 	log := buf.String()
 	for _, w := range wantLines {

@@ -21,6 +21,10 @@ package main
 //	0  done          2  paused/partial     4  budget exhausted
 //	1  error         3  gate-blocked       5  timeout
 //
+// A prompt that no agent turn answered exits 1 with status "no_turn" (see
+// prompt_turn.go): the pane runs claude or another agent, which a prompt never
+// reaches, or no run started for it before the timeout.
+//
 // Fail-closed on approval gates matches `rysh run` and is the safe default for
 // a script: even when a human happens to be attached to the session, nothing
 // guarantees they are watching, and a script that blocks forever on an
@@ -33,6 +37,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/rysh-ai/rysh-cli-code/internal/cli"
 	"github.com/rysh-ai/rysh-cli-code/internal/config"
@@ -144,7 +150,7 @@ func runPromptCmd(cfg config.Config, args []string) error {
 }
 
 // awaitPromptTurn subscribes first, submits second, and waits for a terminal
-// phase.
+// phase of the run that answers this prompt (promptTurn).
 //
 // The ordering is not incidental: a fast turn can reach "done" before a
 // subscription registered afterwards would see anything, and the command would
@@ -164,11 +170,26 @@ func awaitPromptTurn(store *session.Store, sessName, paneID, text string, timeou
 		}
 	}
 
-	var collected strings.Builder
+	turn := &promptTurn{push: pushEvent, print: func(out *msg.MsgAgenticOutput) {
+		switch {
+		case quiet:
+		case out.Type == "text":
+			fmt.Print(out.Content)
+		case out.Type == "error":
+			fmt.Fprintf(os.Stderr, "[agent error] %s\n", strings.TrimSpace(out.Content))
+		}
+	}}
+	watch := "*" // the workspace picks the pane
+	if paneID != "" {
+		if refused := probePromptPane(c, paneID); refused != nil {
+			return *refused, ""
+		}
+		watch, turn.reqID = paneID, uuid.NewString()
+	}
 
-	subStatus, err := c.Subscribe(msg.T("pane", "*", "llm_prompt_execution", "status"), func(decoded interface{}) {
+	subStatus, err := c.Subscribe(msg.T("pane", watch, "llm_prompt_execution", "status"), func(decoded interface{}) {
 		if st, ok := decoded.(*msg.MsgAgenticStatus); ok {
-			pushEvent(runEvent{Kind: runEvPhase, Phase: st.Phase})
+			turn.status(st)
 		}
 	})
 	if err != nil {
@@ -176,21 +197,9 @@ func awaitPromptTurn(store *session.Store, sessName, paneID, text string, timeou
 	}
 	defer func() { _ = subStatus.Unsubscribe() }()
 
-	subOutput, err := c.Subscribe(msg.T("pane", "*", "llm_prompt_execution", "output"), func(decoded interface{}) {
-		out, ok := decoded.(*msg.MsgAgenticOutput)
-		if !ok {
-			return
-		}
-		switch out.Type {
-		case "text":
-			collected.WriteString(out.Content)
-			if !quiet {
-				fmt.Print(out.Content)
-			}
-		case "error":
-			if !quiet {
-				fmt.Fprintf(os.Stderr, "[agent error] %s\n", strings.TrimSpace(out.Content))
-			}
+	subOutput, err := c.Subscribe(msg.T("pane", watch, "llm_prompt_execution", "output"), func(decoded interface{}) {
+		if out, ok := decoded.(*msg.MsgAgenticOutput); ok {
+			turn.output(out)
 		}
 	})
 	if err != nil {
@@ -198,12 +207,9 @@ func awaitPromptTurn(store *session.Store, sessName, paneID, text string, timeou
 	}
 	defer func() { _ = subOutput.Unsubscribe() }()
 
-	subApproval, err := c.Subscribe(msg.T("pane", "*", "approval", "request"), func(decoded interface{}) {
+	subApproval, err := c.Subscribe(msg.T("pane", watch, "approval", "request"), func(decoded interface{}) {
 		if req, ok := decoded.(*msg.MsgApprovalRequest); ok {
-			pushEvent(runEvent{
-				Kind:   runEvApproval,
-				Detail: fmt.Sprintf("approval requested (%s): %s", req.Type, req.Description),
-			})
+			turn.approval(req)
 		}
 	})
 	if err != nil {
@@ -216,21 +222,22 @@ func awaitPromptTurn(store *session.Store, sessName, paneID, text string, timeou
 		return runOutcome{Status: "error", ExitCode: runExitError, Detail: "flush subscriptions: " + err.Error()}, ""
 	}
 
-	if err := submitPrompt(c, paneID, text, literal); err != nil {
+	if err := submitPrompt(c, paneID, text, literal, turn.reqID); err != nil {
 		return runOutcome{Status: "error", ExitCode: runExitError, Detail: err.Error()}, ""
 	}
 
-	outcome := decideRunOutcome(events, time.After(timeout))
-	return outcome, collected.String()
+	return turn.result(decideRunOutcome(events, time.After(timeout)), timeout)
 }
 
 // submitPrompt routes the prompt to a specific pane, or to the workspace (which
 // forwards to the active pane) when none is named. This mirrors PaneSendInput —
 // the PaneActor only understands the typed exec messages, so a MsgSubmitInput
 // sent straight to a pane inbox would be dropped.
-func submitPrompt(c *cli.Client, paneID, text string, literal bool) error {
+func submitPrompt(c *cli.Client, paneID, text string, literal bool, reqID string) error {
 	if paneID != "" {
-		if err := c.SendToSubject(msg.T("pane", paneID, "inbox"), promptMessage(text, literal)); err != nil {
+		m := promptMessage(text, literal)
+		m.RequestID = reqID // comes back on the run's planning status
+		if err := c.SendToSubject(msg.T("pane", paneID, "inbox"), m); err != nil {
 			return fmt.Errorf("submit prompt to pane %s: %w", paneID, err)
 		}
 		return nil
@@ -247,7 +254,8 @@ func promptResultJSON(o runOutcome, sessName, output string) string {
 		Status   string `json:"status"`
 		ExitCode int    `json:"exit_code"`
 		Session  string `json:"session"`
+		Sent     *bool  `json:"sent,omitempty"`
 		Detail   string `json:"detail,omitempty"`
 		Output   string `json:"output,omitempty"`
-	}{o.Status, o.ExitCode, sessName, o.Detail, output})
+	}{o.Status, o.ExitCode, sessName, o.Sent, o.Detail, output})
 }

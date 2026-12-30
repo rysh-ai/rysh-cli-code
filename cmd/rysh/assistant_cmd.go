@@ -117,6 +117,13 @@ func runAssistantWith(cfg config.Config, configPath string, args []string, env a
 		return err
 	}
 
+	// --sync-owner alone only writes the profile: a hosted start does that for
+	// every card first, so no channel starts while another has its old owner.
+	if hasFlag(args, "--sync-owner") && !hasFlag(args, "--start") {
+		fmt.Println("profile written, nothing started (add --start)")
+		return nil
+	}
+
 	// The channel is checked BEFORE the daemon step, so a token that cannot
 	// work is not started and the summary never says PASS for it (E33 G4).
 	chk := checkAssistantChannel(profilePath, channel, env.deps)
@@ -160,6 +167,9 @@ func printAssistantUsage() {
 	fmt.Println("  --relay                  WhatsApp through rysh-server: it serves Meta's webhook and keeps")
 	fmt.Println("                           the token; needs the [upstream] config, takes no WhatsApp credential")
 	fmt.Println("  --overwrite-profile      regenerate an existing SKILL.md (never done implicitly)")
+	fmt.Println("  --sync-owner             make --owner the channel's ONLY allowed contact: replaces its block in the")
+	fmt.Println("                           profile, and drops the previous owner and the people they let in; without")
+	fmt.Println("                           --start nothing is started; with a daemon already running, add --restart")
 	fmt.Println("  --start                  spawn the session daemon + assistant now (headless consent)")
 	fmt.Println("  --restart                with --start: stop this directory's live session daemon first, so a")
 	fmt.Println("                           fresh one reads the current environment (a hosted run's new model key)")
@@ -380,16 +390,28 @@ func ensureAssistantProfile(cfg config.Config, args []string, in *bufio.Reader, 
 		hooks = &profileHooks{}
 	}
 	overwrite := hasFlag(args, "--overwrite-profile")
+	syncOwner := hasFlag(args, "--sync-owner")
 	path = assistantSkillPath()
+	if syncOwner && flagVal(args, "--channel") == "" {
+		return "", "", path, false, errors.New("--sync-owner needs --channel: it replaces that channel's block")
+	}
 
+	// addTo is an existing profile that gets --channel's block (design 155):
+	// a hosted assistant runs one line per chat channel. With --sync-owner the
+	// block it has is replaced.
+	addTo := false
 	if skillFileExists(assistantName) && !overwrite {
 		// Idempotent re-run: reuse, never clobber an edited profile.
-		channel, owner = assistantProfileFacts(path)
 		fmt.Printf("\nassistant profile: %s (existing — reused; pass --overwrite-profile to regenerate)\n", path)
-		if fc := flagVal(args, "--channel"); fc != "" && fc != channel {
-			fmt.Printf("note: --channel %s ignored — the existing profile bridges %q; edit %s to add channels\n", fc, channel, path)
+		want := flagVal(args, "--channel")
+		if p, ok := assistantPresetByChannel(want); ok {
+			want = p.Channel // the preset lookup ignores case, the profile's keys do not
 		}
-		return channel, owner, path, false, nil
+		var known bool
+		if channel, owner, known = assistantProfileFacts(path, want); known && !syncOwner {
+			return channel, owner, path, false, nil
+		}
+		addTo = true
 	}
 
 	preset, err := pickPresetFrom(hooks.presets, hooks.heading, args, in, tty)
@@ -448,9 +470,20 @@ func ensureAssistantProfile(cfg config.Config, args []string, in *bufio.Reader, 
 		return "", "", path, false, err
 	}
 
-	content, err := buildAssistantSkill(provName, model, channel, fields, fileValues, owner)
+	content, err := buildAssistantSkillFor(provName, model, channel, fields, fileValues, owner, syncOwner)
 	if err != nil {
 		return "", "", path, false, err
+	}
+	if addTo {
+		if err := addAssistantChannel(path, content, channel, syncOwner); err != nil {
+			return "", "", path, false, err
+		}
+		fmt.Printf("\nassistant profile: wrote the %s channel to %s\n", channel, path)
+		if assistantAutoApprove(path) {
+			fmt.Printf("  the profile has auto_approve on: tool calls asked for over %s run without asking, except host tools\n", channel)
+		}
+		fmt.Printf("  %s\n", preset.Note)
+		return channel, owner, path, false, nil
 	}
 	path, created, err = scaffoldAssistantProfile(content, overwrite)
 	if err != nil {
@@ -577,23 +610,31 @@ func collectAssistantCreds(channel string, args []string, in *bufio.Reader, tty 
 	return fields, values, nil
 }
 
-// assistantProfileFacts extracts the first bridged channel and its allowlist
-// seed from an existing profile, for idempotent re-runs and the summary.
-func assistantProfileFacts(path string) (channel, owner string) {
+// assistantProfileFacts extracts a bridged channel and its allowlist seed from
+// an existing profile, for idempotent re-runs and the summary: channel want,
+// or the first by name when want is "". known is false when want has no block.
+func assistantProfileFacts(path, want string) (channel, owner string, known bool) {
 	fm, _, err := parseSkillFile(path)
 	if err != nil || fm == nil || len(fm.Contacts) == 0 {
-		return "", ""
+		return "", "", want == ""
 	}
-	channels := make([]string, 0, len(fm.Contacts))
-	for ct := range fm.Contacts {
-		channels = append(channels, ct)
+	channel = want
+	if want == "" {
+		channels := make([]string, 0, len(fm.Contacts))
+		for ct := range fm.Contacts {
+			channels = append(channels, ct)
+		}
+		sort.Strings(channels)
+		channel = channels[0]
 	}
-	sort.Strings(channels)
-	channel = channels[0]
-	if cc := fm.Contacts[channel]; len(cc.Allowlist) > 0 {
+	cc, known := fm.Contacts[channel]
+	if !known {
+		return "", "", false
+	}
+	if len(cc.Allowlist) > 0 {
 		owner = cc.Allowlist[0]
 	}
-	return channel, owner
+	return channel, owner, true
 }
 
 // assistantAutoApprove reads the profile's `auto_approve:` field, defaulting to

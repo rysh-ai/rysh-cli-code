@@ -194,6 +194,13 @@ func ownerContactHint(channel string) ownerHint {
 // owner-only allowlist seed. values must already carry secrets as ${ENV}
 // references (extractFieldSecrets).
 func buildAssistantSkill(providerName, model, channel string, fields []credField, values []string, owner string) (string, error) {
+	return buildAssistantSkillFor(providerName, model, channel, fields, values, owner, false)
+}
+
+// buildAssistantSkillFor is buildAssistantSkill with the block's owner_sync
+// mark (--sync-owner): the daemon then replaces the previous owner in the
+// pairing store instead of adding to it.
+func buildAssistantSkillFor(providerName, model, channel string, fields []credField, values []string, owner string, ownerSync bool) (string, error) {
 	var allowlist []string
 	if owner = strings.TrimSpace(owner); owner != "" {
 		allowlist = []string{owner}
@@ -251,6 +258,7 @@ func buildAssistantSkill(providerName, model, channel string, fields []credField
 		ReplyMode:     "mentions",
 		PairingPolicy: "request", // unknown senders become pending requests, never auto-answered
 		Allowlist:     allowlist, // allowlist = the owner ONLY (WS3 gate active by construction)
+		OwnerSync:     ownerSync,
 		Body:          assistantSystemPrompt,
 	})
 }

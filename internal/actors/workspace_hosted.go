@@ -35,7 +35,8 @@ import (
 const hostedUsage = "##hosted [up] [--name N] [--llm anthropic|gemini|openai[/model]] [--prompt TEXT] [--from SNAPSHOT-ID] [--no-attach]"
 
 // hostedForms are the ##hosted subcommands besides `up`, for the usage text.
-var hostedForms = []string{"##hosted list", "##hosted board", "##hosted attach [run-id]", "##hosted stop [run-id]", "##hosted status", hostedForkUsage, hostedSnapshotUsage}
+// Fork is left out until 0.2.39 (its code stays; see workspace_hosted_fork.go).
+var hostedForms = []string{"##hosted list", "##hosted board", "##hosted attach [run-id]", "##hosted stop [run-id]", "##hosted status", hostedSnapshotUsage}
 
 // hostedKeyNames maps a model provider to the ##secret name that holds its key.
 var hostedKeyNames = map[string]string{
